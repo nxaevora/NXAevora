@@ -651,7 +651,8 @@ void RowEnd() {
     ImGui::Dummy(ImVec2(0.0f, 0.0f));
 }
 
-bool Combo(const char* id, int* index, const char* const* items, int count) {
+bool Combo(const char* id, int* index, const char* const* items, int count, const int* disabled,
+           int disabled_count) {
     if (id == nullptr || index == nullptr || items == nullptr || count <= 0) return false;
     const Theme& theme = CurrentTheme();
     const float s = theme.scale;
@@ -819,10 +820,13 @@ bool Combo(const char* id, int* index, const char* const* items, int count) {
                 const ImRect item_box(
                     item_origin, ImVec2(item_origin.x + item_width, item_origin.y + item_height));
                 const ImGuiID item_id = ImGui::GetID("##item");
+                const bool item_disabled = menu_combo_item_disabled(i, disabled, disabled_count) != 0;
+                if (item_disabled) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
                 ItemState item_state = RunItem(item_box, item_id);
+                if (item_disabled) ImGui::PopItemFlag();
                 if (closing) item_state = ItemState{};
                 const bool selected = i == current;
-                const float layer = TweenLayerAlpha(item_id, item_state);
+                const float layer = item_disabled ? 0.0f : TweenLayerAlpha(item_id, item_state);
                 ImDrawList* menu_draw = ImGui::GetWindowDrawList();
                 if (selected) {
                     menu_draw->AddRectFilled(
@@ -838,8 +842,10 @@ bool Combo(const char* id, int* index, const char* const* items, int count) {
                 DrawTextAt(items[i],
                            ImVec2(item_box.Min.x + kMenuItemPaddingPx * s,
                                   item_box.Min.y + (item_height - item_text_size.y) * 0.5f),
-                           theme.body_large, selected ? selected_text : on_surface, menu_alpha);
-                if (item_state.pressed) {
+                           theme.body_large,
+                           item_disabled ? on_surface_variant : (selected ? selected_text : on_surface),
+                           menu_alpha);
+                if (item_state.pressed && !item_disabled) {
                     if (!selected) {
                         *index = i;
                         changed = true;

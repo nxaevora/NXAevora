@@ -38,6 +38,9 @@ void menu_performance_groups(const ImguiSettingRow* rows, int count, int main[ME
 /* 1 and the number in out when text is a whole number in lo to hi, else 0. An int overflow is a failure. */
 int menu_parse_number(const char* text, int lo, int hi, int* out);
 
+/* 1 when index is one of the count indexes of disabled, else 0. A NULL list or a count of 0 disables none. */
+int menu_combo_item_disabled(int index, const int* disabled, int disabled_count);
+
 #ifdef __cplusplus
 }
 #endif

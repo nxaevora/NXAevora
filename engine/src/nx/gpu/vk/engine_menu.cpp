@@ -143,9 +143,10 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
 #include "nx/gpu/vk/menu_settings.h"
-// log.h holds C functions and has no extern "C" guard: a C++ unit needs the block.
+// log.h and arceus_graphics.h hold C functions and have no extern "C" guard: a C++ unit needs the block.
 extern "C" {
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/arceus_graphics.h"
 }
 
 namespace {
@@ -574,8 +575,23 @@ void DrawIntWordsRow(const ImguiSettingRow& row) {
         items[i] = labels[i];
         if (value == row.ivalue) index = i;
     }
+    int disabled[kMenuComboMax];
+    int disabled_count = 0;
+    const bool quality_row = row.key != nullptr && std::strcmp(row.key, "upscaling_quality") == 0;
+    int render_choice = 1; /* 1080p, the row's default */
+    if (quality_row) {
+        ImguiSettingRow render_row{};
+        if (imgui_settings_row_key("render_resolution", &render_row)) render_choice = render_row.ivalue;
+    }
+    for (int i = 0; i < count; ++i) {
+        const int value = lo + i * step;
+        const bool dlss = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
+                          value == ARCEUS_UPSCALER_DLSS;
+        const bool quality = quality_row && !arceus_graphics_quality_usable(value, render_choice);
+        if (dlss || quality) disabled[disabled_count++] = i;
+    }
     int chosen = index;
-    if (!md3::Combo("##value", &chosen, items, count) || chosen == index) return;
+    if (!md3::Combo("##value", &chosen, items, count, disabled, disabled_count) || chosen == index) return;
     SetSettingInt(row, lo + chosen * step);
 }
 

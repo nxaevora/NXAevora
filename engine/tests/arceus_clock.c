@@ -3535,11 +3535,17 @@ static void test_scene_scale(void) {
     assert(!arceus_scene_scale_took(0x3f400000u, 0x3f400000u, 0x3f800000u));
     assert(!arceus_scene_scale_took(0x3f400000u, 0x3f800000u, 0x3f400000u));
 
-    /* The install itself. The module's base is chosen so that the table lies at 256 in the test's memory. */
+    /* The install itself. The module's base is chosen so that the table lies at 256 in the test's memory. main_base
+       stays 0: the scene scale finds the module itself, as it must with the timing layer off. */
     const u64 saved_base = main_base, at = 256, pair = at + 4 * ARCEUS_SCENE_SCALE_PAIR;
     const int saved_active = fixed_resolution_active;
+    const SnxModule* const saved_mod = g_mod;
+    SnxModInfo info = {.name = "main", .base = at - ARCEUS_SCENE_SCALE_TABLE};
+    memcpy(info.build_id, arceus_main_id, sizeof info.build_id < sizeof arceus_main_id ? sizeof info.build_id
+                                                                                        : sizeof arceus_main_id);
+    const SnxModule module = {.nmods = 1, .mods = &info};
     u8 before[sizeof memory];
-    main_base = at - ARCEUS_SCENE_SCALE_TABLE;
+    g_mod = &module, main_base = 0;
     /* 0: all in order. Then what must leave every byte as it was: 1 the switch unset, 2 at 1.0, 3 not a number,
        4 below 0.5, 5 the governor not off, 6 and 7 one word of the pair not 1.0, 8 the pair after it not 0.5,
        9 the table outside mapped memory. */
@@ -3551,10 +3557,10 @@ static void test_scene_scale(void) {
         if (kind == 6) guest_float_write(pair, 0.9f);
         if (kind == 7) guest_float_write(pair + 4, 0.9f);
         if (kind == 8) guest_float_write(pair + 8, 1.0f);
-        if (kind == 9) main_base = sizeof memory - 8 - ARCEUS_SCENE_SCALE_TABLE;
+        if (kind == 9) info.base = sizeof memory - 8 - ARCEUS_SCENE_SCALE_TABLE;
         memcpy(before, memory, sizeof memory);
         scene_scale_init();
-        if (kind == 9) main_base = at - ARCEUS_SCENE_SCALE_TABLE;
+        if (kind == 9) info.base = at - ARCEUS_SCENE_SCALE_TABLE;
         if (kind) {
             assert(!memcmp(before, memory, sizeof memory));
             continue;
@@ -3573,10 +3579,42 @@ static void test_scene_scale(void) {
     flag("SNX_ARCEUS_SCENE_SCALE", "0.5");
     scene_scale_init();
     assert(guest_float(pair) == 0.75f && guest_float(pair + 4) == 0.75f);
+    /* another main build, and no main module: nothing is written, with main_base still 0 */
+    scene_table(at);
+    flag("SNX_ARCEUS_SCENE_SCALE", "0.75");
+    info.build_id[0] ^= 1;
+    scene_scale_init();
+    assert(guest_float(pair) == 1.0f && guest_float(pair + 4) == 1.0f);
+    info.build_id[0] ^= 1;
+    g_mod = NULL;
+    scene_scale_init();
+    assert(guest_float(pair) == 1.0f && guest_float(pair + 4) == 1.0f);
+    g_mod = &module;
     unset_flag("SNX_ARCEUS_SCENE_SCALE");
-    main_base = saved_base;
+    main_base = saved_base, g_mod = saved_mod;
     fixed_resolution_active = saved_active;
     memset(memory, 0, sizeof memory);
+}
+/* find_arceus_main: the main module by name and build id, or NULL. No timing state, no side effect. */
+static void test_find_arceus_main(void) {
+    SnxModInfo main_mod = {.name = "main", .base = 4096}, other = {.name = "sub", .base = 8192};
+    memcpy(main_mod.build_id, arceus_main_id, sizeof main_mod.build_id);
+    memcpy(other.build_id, arceus_main_id, sizeof other.build_id);
+    const SnxModInfo mods[2] = {other, main_mod};
+    const SnxModule module = {.nmods = 2, .mods = mods}, empty = {.nmods = 0, .mods = mods};
+    const SnxModule* const saved_mod = g_mod;
+    g_mod = &module;
+    assert(find_arceus_main() == &mods[1]);
+    main_mod.build_id[0] ^= 1;
+    const SnxModInfo bad[2] = {other, main_mod};
+    const SnxModule changed = {.nmods = 2, .mods = bad};
+    g_mod = &changed;
+    assert(find_arceus_main() == NULL);
+    g_mod = &empty;
+    assert(find_arceus_main() == NULL);
+    g_mod = NULL;
+    assert(find_arceus_main() == NULL);
+    g_mod = saved_mod;
 }
 static unsigned throw_original_calls;
 static void throw_original(CPU* c, u64 entry) {
@@ -5182,6 +5220,7 @@ int main(void) {
     test_mon_read();
     test_battle_mon();
     test_scene_scale();
+    test_find_arceus_main();
     test_throw_guard();
     test_throw_guard_init();
     test_probe_master_switch();

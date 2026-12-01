@@ -194,8 +194,26 @@ setting Anti-aliasing
     help FXAA smooths the frame along its edges after the game has drawn it, before the on-screen controls and the
     help menus, in one pass. SMAA finds the edges and their shapes, in three passes. TAA is the engine's temporal
     help anti-aliasing: it moves the scene camera and resolves the scene with a history, and it runs when the scene is
-    help the whole target. TAA is exclusive with FXAA and SMAA. A change applies at the next start. FXAA and SMAA do
-    help not change the game's own frame, the render targets or the guest memory.
+    help the whole target. TAA is exclusive with FXAA and SMAA, but an upscaler turns TAA on with either. A change
+    help applies at the next start. FXAA and SMAA do not change the game's own frame, the render targets or the
+    help guest memory.
+setting Upscaler
+    key upscaler
+    int 0 4
+    default 0
+    startup
+    words Off|DLSS|FSR|XeSS|Spatial
+    help An upscaler scales the scene up to the render resolution. It uses TAA, so TAA is on with it. DLSS is not
+    help available in this build. A change applies at the next start. Spatial is this engine's own scaler.
+setting Upscaling quality
+    key upscaling_quality
+    int 0 4
+    default 0
+    startup
+    words Native|Quality|Balanced|Performance|Ultra Performance
+    help How much the active upscaler scales the scene: Native no scale, Quality 2/3, Balanced 3/5, Performance 1/2.
+    help Ultra Performance is not available in this build. Native gives no scene scale. A change applies at the next
+    help start. A value that the upscaler cannot take at the render resolution is greyed out and counts as Native.
 setting Ambient occlusion
     key ambient_occlusion
     int 0 1

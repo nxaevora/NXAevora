@@ -47,6 +47,10 @@ void CheckNumber(const char* text, int lo, int hi, bool ok, int expected, const 
     if (ok) Check(value == expected, what);
 }
 
+void CheckDisabled(int index, const int* disabled, int count, bool expected, const char* what) {
+    Check((menu_combo_item_disabled(index, disabled, count) != 0) == expected, what);
+}
+
 } // namespace
 
 int main() {
@@ -130,6 +134,17 @@ int main() {
     CheckNumber("12a", 10, 1000, false, 0, "a letter");
     CheckNumber("-5", 0, 1000, false, 0, "a negative number");
     CheckNumber("99999999999", 0, 1000, false, 0, "an int overflow");
+
+    // A combo's disabled list: an index in it is disabled, and no list disables none.
+    {
+        const int disabled[2] = {1, 4};
+        CheckDisabled(1, disabled, 2, true, "an item in the disabled list");
+        CheckDisabled(4, disabled, 2, true, "the last item in the disabled list");
+        CheckDisabled(0, disabled, 2, false, "an item not in the disabled list");
+        CheckDisabled(2, disabled, 2, false, "a missing item of the disabled list");
+        CheckDisabled(1, nullptr, 0, false, "no disabled list");
+        CheckDisabled(1, disabled, 0, false, "an empty disabled list");
+    }
 
     std::puts("menu_settings: ok");
     return 0;

@@ -169,8 +169,11 @@ RowLayout RowBegin(const char* id, const char* label, const char* supporting, bo
                    float right_width, float right_height);
 void RowEnd();
 
-// A dropdown field. The items are shown in a popup. Returns true on a change.
-bool Combo(const char* id, int* index, const char* const* items, int count);
+// A dropdown field. The items are shown in a popup. disabled holds the count
+// indexes of the items that are greyed out and take no press; it may be null.
+// Returns true on a change.
+bool Combo(const char* id, int* index, const char* const* items, int count, const int* disabled = nullptr,
+           int disabled_count = 0);
 
 // A slider with an optional step. Returns true on a change.
 bool SliderInt(const char* id, int* value, int min, int max, int step, const char* format);

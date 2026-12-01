@@ -847,8 +847,7 @@ Scripts/disasm/shaders: [DEVELOPMENT](DEVELOPMENT.md).
 
 ## Anti-aliasing and upscaling (Arceus)
 
-Temporal anti-aliasing (TAA) and the upscalers are experimental. Environment variables turn them on, not `Game.ini`
-settings, and they work in Pokemon Legends: Arceus only. Set the variables before you start the game.
+Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler and Upscaling quality. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/ui/engine-menu.md#display-graphics-and-performance-pages) describes the rows.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |

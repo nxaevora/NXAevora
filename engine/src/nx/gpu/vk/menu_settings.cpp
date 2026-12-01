@@ -78,6 +78,13 @@ extern "C" void menu_performance_groups(const ImguiSettingRow* rows, int count,
     if (advanced_count != nullptr) *advanced_count = advanced_n;
 }
 
+extern "C" int menu_combo_item_disabled(int index, const int* disabled, int disabled_count) {
+    if (disabled == nullptr || disabled_count <= 0) return 0;
+    for (int i = 0; i < disabled_count; ++i)
+        if (disabled[i] == index) return 1;
+    return 0;
+}
+
 extern "C" int menu_parse_number(const char* text, int lo, int hi, int* out) {
     if (text == nullptr || out == nullptr || lo > hi) return 0;
     int at = 0;

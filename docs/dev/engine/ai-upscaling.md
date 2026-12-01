@@ -7,18 +7,18 @@
 
 `SNX_ARCEUS_UPSCALER` gives the frame to a library (FSR, XeSS or DLSS), or to our spatial hand-over, in place of the temporal
 resolve. The base of this feature is [motion-vector.md](motion-vector.md), which provides the vectors, the rectangle and the
-projection. The option needs `SNX_ARCEUS_TEMPORAL=taa`, and it is refused when `SNX_ARCEUS_TEMPORAL_REJECT=1` is set. The feature
-is experimental and works for Pokemon Legends: Arceus only. Like the other temporal options, it uses environment switches only.
+projection. The option needs `SNX_ARCEUS_TEMPORAL=taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The feature
+is experimental and works for Pokemon Legends: Arceus only. The Upscaler and Upscaling quality rows of the Graphics page of the [engine menu](../ui/engine-menu.md#display-graphics-and-performance-pages) set its switches, and the environment wins for each one.
 See [arceus-timing.md](arceus-timing.md).
 
 ## Switches
 
 | Switch | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `SNX_ARCEUS_UPSCALER=fsr` | `fsr`, `xess`, `dlss`, `spatial` | off | Selects a named library, or our spatial hand-over. `0`, `off` and unset all mean off. The option needs `taa`, and it is refused with `SNX_ARCEUS_TEMPORAL_REJECT=1`. |
+| `SNX_ARCEUS_UPSCALER=fsr` | `fsr`, `xess`, `dlss`, `spatial` | off | Selects a named library, or our spatial hand-over. `0`, `off` and unset all mean off. The Upscaler row sets `fsr`, `xess` or `spatial` and does not offer `dlss`, so only the environment sets `dlss`. The option needs `taa`, and it is refused when the environment sets `SNX_ARCEUS_TEMPORAL_REJECT=1`. The Spatial value of the Upscaler row also sets `SNX_ARCEUS_TEMPORAL_RECT=1`, unless the environment sets it, because the spatial hand-over refuses to start without a rectangle. An environment `spatial` does not set it, so set `SNX_ARCEUS_TEMPORAL_RECT=1` too. |
 | `SNX_ARCEUS_UPSCALER_SELFTEST=<adapter>` | `fsr`, `dlss`, `xess` | off | Runs the adapter self-test instead of the game. `0`, `off` and unset all mean off. |
-| `SNX_ARCEUS_FIXED_RESOLUTION` | `1`, other | on | Needed below native size. It is on unless it is set to another value (`gpu/vk/temporal.c:333`). |
-| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. See `docs/records/game/arceus-timing.md`, "Scene scale". |
+| `SNX_ARCEUS_FIXED_RESOLUTION` | `1`, other | on | Needed below native size. It is on unless it is set to another value (`fixed_resolution_on` in `gpu/vk/temporal.c`). The Upscaling quality row sets it to `1` when it gives a scale, and Native leaves it alone, since it is on by default. |
+| `SNX_ARCEUS_SCENE_SCALE` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5` | unset | Sets a scene scale below native size. The rectangle is the render size. With an active upscaler, the Upscaling quality row sets it to the scale of its value, when that value fits the render resolution (see [engine-menu.md](../ui/engine-menu.md)). See `docs/records/game/arceus-timing.md`, "Scene scale". |
 | `SNX_ARCEUS_TARGET_FPS` | a number | unset | Sets the nominal frame time. It is 1 divided by the number, when that is at most 0.25 second. Otherwise, and when the switch is unset, it is a sixtieth of a second (`temporal.c:3929`, `temporal_math.h:1449`). |
 | `SNX_ARCEUS_XESS_OUTPUT=b10g11r11` | `b10g11r11` | four 32 bit floats | A test override for the XeSS output format. No run uses it. |
 | `SNX_ARCEUS_DLSS_JITTER_SIGN` | `--`, `-+`, `+-`, `++`, `mm`, `mp`, `pm`, `pp` | protocol (+1, +1) | Forces the DLSS jitter sign. This is an experiment. |

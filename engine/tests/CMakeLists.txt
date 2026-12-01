@@ -652,13 +652,16 @@ snx_test_target(snx-test-arceus-timing 11)
 target_link_libraries(snx-test-arceus-timing PRIVATE m)
 add_test(NAME arceus_timing COMMAND snx-test-arceus-timing)
 
-add_executable(snx-test-arceus-clock arceus_clock.c)
+add_executable(snx-test-arceus-clock arceus_clock.c
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/arceus_graphics.c")
 snx_test_target(snx-test-arceus-clock 11)
 target_link_libraries(snx-test-arceus-clock PRIVATE m)
 add_test(NAME arceus_clock COMMAND snx-test-arceus-clock)
 
-add_executable(snx-test-arceus-graphics arceus_graphics.c)
+add_executable(snx-test-arceus-graphics arceus_graphics.c arceus_graphics_unit.c
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/arceus_graphics.c")
 snx_test_target(snx-test-arceus-graphics 11)
+target_link_libraries(snx-test-arceus-graphics PRIVATE m)
 add_test(NAME arceus_graphics COMMAND snx-test-arceus-graphics)
 
 add_executable(snx-test-discord-presence discord_presence.c)

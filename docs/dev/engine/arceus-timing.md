@@ -19,7 +19,7 @@ Pokemon Legends Arceus runs its world at 30 updates per second. Most of its cloc
 
 The install has these checks in order:
 
-1. `SNX_ARCEUS_TIMING_FIXES` must be on. It is on by default. The fixed resolution and the bare Discord path act also with it off (they are outside the layer).
+1. `SNX_ARCEUS_TIMING_FIXES` must be on. It is on by default. The fixed resolution, the scene scale and the bare Discord path act also with it off (they are outside the layer).
 2. An invalid `SNX_ARCEUS_TARGET_FPS` value logs one line and installs nothing.
 3. A target (`60`, `120`, `unlocked` or `game`) installs at any rate. With no target, the frame limit must be above 30 FPS or unlimited. A runtime limit of `game` or 1 to 30 FPS then logs one line and installs nothing.
 4. The game must have a module named `main` with build id `ae e8 f1 50 dd a1 b5 a8 38 80 6e 1a 5e a6 82 7a d9 f3 c5 1e` and 12 zero bytes. This is build 1.1.1. Another build logs `arceus-clock: refused unsupported main build` and nothing is installed. The code does not read the title ID.
@@ -30,7 +30,7 @@ A sub-fix installs only when the clocks installed. `arceus_clock_post_jit` start
 
 ### The switches
 
-Every Arceus switch is an environment variable. Most switches use `arceus_switch_enabled`, which reads the variable with `getenv` and is on when the variable is unset or exactly `1`. The value switches (`SNX_ARCEUS_TARGET_FPS`, `SNX_ARCEUS_MOVEMENT_SITES`, `SNX_ARCEUS_CLIMB_STEP`, `SNX_ARCEUS_CAMERA_SPEED`, `SNX_ARCEUS_BATTLE_SEQUENCE_FIX`, `SNX_ARCEUS_CLOUD_FIX`, `SNX_ARCEUS_WAZA_SHOT_FIX`, `SNX_ARCEUS_SCRIPT_TICK` and `SNX_ARCEUS_SCRIPT_WINDOWS`) read `getenv` directly, as do `SNX_ARCEUS_SCENE_SCALE`, the `SNX_ARCEUS_TEMPORAL*` switches, `SNX_ARCEUS_UPSCALER` and the eight `SNX_ARCEUS_PERF_*` levels (`perf_level`). No Arceus switch is an `.ini` setting. `engine/src/nx/runtime/settings.txt` has no `SNX_ARCEUS` row, so a settings UI cannot list or validate these switches.
+Every Arceus switch is an environment variable. Most switches use `arceus_switch_enabled`, which reads the variable with `getenv` and is on when the variable is unset or exactly `1`. The value switches (`SNX_ARCEUS_TARGET_FPS`, `SNX_ARCEUS_MOVEMENT_SITES`, `SNX_ARCEUS_CLIMB_STEP`, `SNX_ARCEUS_CAMERA_SPEED`, `SNX_ARCEUS_BATTLE_SEQUENCE_FIX`, `SNX_ARCEUS_CLOUD_FIX`, `SNX_ARCEUS_WAZA_SHOT_FIX`, `SNX_ARCEUS_SCRIPT_TICK` and `SNX_ARCEUS_SCRIPT_WINDOWS`) read `getenv` directly, as do the eight `SNX_ARCEUS_PERF_*` levels (`perf_level`) and the other `SNX_ARCEUS_TEMPORAL*` switches. `SNX_ARCEUS_SCENE_SCALE`, `SNX_ARCEUS_FIXED_RESOLUTION`, `SNX_ARCEUS_UPSCALER`, `SNX_ARCEUS_TEMPORAL_RECT` and the TAA switches that the Graphics rows set (`SNX_ARCEUS_TEMPORAL`, `_VECTORS`, `_REJECT`, `_NEAREST`, `_CLAMP` and `_BLEND`) read `arceus_graphics` (`arceus_graphics.h`) instead. It gives the environment's value when one is set, and otherwise the value that the Graphics rows give, as [engine-menu.md](../ui/engine-menu.md) describes. No Arceus switch is an `.ini` setting, although the Graphics rows set some of them. `engine/src/nx/runtime/settings.txt` has no `SNX_ARCEUS` row, so a settings UI cannot list or validate these switches.
 
 The main switches:
 

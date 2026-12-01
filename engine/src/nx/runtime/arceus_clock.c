@@ -6,6 +6,7 @@
 #include "nx/runtime/arceus_step.h"
 #include "nx/runtime/arceus_camera.h"
 #include "nx/runtime/arceus_scene_scale.h"
+#include "nx/runtime/arceus_graphics.h"
 #include "nx/runtime/guest_jit.h"
 #include "nx/runtime/discord_presence.h"
 #include "nx/memory/mem.h"
@@ -1588,6 +1589,16 @@ static void timing_research_init(void) {
     }
 }
 
+/* The Arceus 1.1.1 main module, by name and build id, or NULL. It needs no timing state, so it also works with the
+   timing layer off, where main_base stays 0. */
+static const SnxModInfo* find_arceus_main(void) {
+    const SnxModInfo* mod = NULL;
+    for (u32 i = 0; g_mod && i < g_mod->nmods; i++)
+        if (!strcmp(g_mod->mods[i].name, "main")) mod = &g_mod->mods[i];
+    if (!mod || memcmp(mod->build_id, arceus_main_id, sizeof arceus_main_id)) return NULL;
+    return mod;
+}
+
 /* Arceus 1.1.1's 3D resolution governor (3DBufferWidthScale/HeightScale).
    The update averages GPU duration against 33.333 ms and chooses the 0.90/0.85,
    0.85/0.80 and 0.80/0.70 scene scales. Its mode setter is separate (CC3888):
@@ -1597,11 +1608,10 @@ static void timing_research_init(void) {
    clocks, so it finds the main module itself and runs at every rate, the game's own 30 FPS included */
 static int fixed_resolution_active; /* the governor's patch went in */
 static void fixed_resolution_init(void) {
-    if (!arceus_switch_enabled("SNX_ARCEUS_FIXED_RESOLUTION", 1)) return;
-    const SnxModInfo* mod = NULL;
-    for (u32 i = 0; g_mod && i < g_mod->nmods; i++)
-        if (!strcmp(g_mod->mods[i].name, "main")) mod = &g_mod->mods[i];
-    if (!mod || memcmp(mod->build_id, arceus_main_id, sizeof arceus_main_id)) return;
+    const char* fixed = arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION");
+    if (fixed && strcmp(fixed, "1")) return;
+    const SnxModInfo* mod = find_arceus_main();
+    if (!mod) return;
     const u64 pc = mod->base + 0xcc35a4;
     int covered = 0;
     if (!g_mod->fn_lo || !g_mod->fn_len || !g_mod->stale || !g_mod->entry_fn) return;
@@ -1628,18 +1638,21 @@ static void fixed_resolution_init(void) {
 
 /* SNX_ARCEUS_SCENE_SCALE=<0.5 to below 1.0, p/q or pofq>: the game's own 3D buffer scale for its default mode. The mode
    setter (CC3888) takes the default pair from a table in the game's data, and this puts the number there, both ways the
-   same. Run before any guest code, so before the setter's first use. Rules and refusals: arceus_scene_scale.h. */
+   same. Run before any guest code, so before the setter's first use. Needs nothing of the clocks: it finds the main
+   module itself, so it runs at every rate, the game's own 30 FPS included. Rules and refusals: arceus_scene_scale.h. */
 static void scene_scale_init(void) {
     float scale;
-    const char* text = getenv("SNX_ARCEUS_SCENE_SCALE");
+    const char* text = arceus_graphics("SNX_ARCEUS_SCENE_SCALE");
     const int asked = arceus_scene_scale_parse(text, &scale);
-    if (!main_base || asked == ARCEUS_SCENE_SCALE_OFF) return;
+    if (asked == ARCEUS_SCENE_SCALE_OFF) return;
+    const SnxModInfo* mod = find_arceus_main();
+    if (!mod) return;
     if (asked == ARCEUS_SCENE_SCALE_BAD) {
         WARN("arceus-scene-scale: refused, \"%s\" is not a number from 0.5 to below 1.0, nor p/q or pofq in that "
              "range with whole numbers 1 <= p < q <= %d. Nothing changed\n", text, ARCEUS_SCENE_SCALE_PARTS);
         return;
     }
-    const u64 table = main_base + ARCEUS_SCENE_SCALE_TABLE, pair = table + 4 * ARCEUS_SCENE_SCALE_PAIR;
+    const u64 table = mod->base + ARCEUS_SCENE_SCALE_TABLE, pair = table + 4 * ARCEUS_SCENE_SCALE_PAIR;
     /* Whether the host can write there is settled before anything is written. The table is in the game's read-only
        data, but that is the guest's permission: the host commits every mapped guest page readable and writable
        (mem.c commit_nl, plat_vm_commit), as the patches to the game's code here rely on. So mapped is writable,
@@ -6248,6 +6261,7 @@ void arceus_clock_post_jit(void) {
     throw_guard_init(); /* before the master's return: the guard does not depend on it */
     waza_circle_probe_init();
     fixed_resolution_init(); /* at every rate, outside the timing layer and its master switch */
+    scene_scale_init(); /* after the governor's patch above, at every rate, outside the timing layer */
     /* ahead of the master's return: presence without the layer, or the line saying it is off (DISCORD-30) */
     if (!timing_enabled || !clocks_installed) discord_layer_off();
     if (!arceus_switch_enabled("SNX_ARCEUS_TIMING_FIXES", 1)) return;
@@ -6259,7 +6273,6 @@ void arceus_clock_post_jit(void) {
     camera_trace_only = main_base && !target_fps_explicit && probe && !strcmp(probe, "1");
     timer_carry_fix = arceus_switch_enabled("SNX_ARCEUS_TIMER_CARRY_FIX", 1);
     if (timer_carry_fix) LOG("arceus-timer-carry: integer timer catch-up enabled, backlog capped at 1 second\n");
-    scene_scale_init(); /* after the governor's patch (top of this function), which it needs */
     /* Before the research probe, which compiles and keeps this wrapper's body. */
     physics_timestep_init();
     navigation_timestep_init();
