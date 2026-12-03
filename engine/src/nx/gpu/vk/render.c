@@ -18,6 +18,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/ao.h"
+#include "nx/gpu/vk/foliage.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/gpu/vk/temporal_spatial.h"
 #include "nx/gpu/vk/scale.h"
@@ -3283,7 +3284,8 @@ retry:
     Surf* zt = NULL;
     u32 n = 0;
     const int ao_on = vk_ao_on();
-    const int targets_early = g_vk_watch != NULL || ao_on;
+    const int foliage_on = vk_foliage_on();
+    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on;
     if (targets_early) read_targets(ch, rt, &zt, &n);
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
@@ -3291,6 +3293,9 @@ retry:
         for (u32 i = 0; i < n; i++) slot_blend(r, i, rt[i], &blends[i]);
         vk_ao_before(ch, sh.fs0, rt, n, zt, blends);
     }
+    /* the foliage light runs after the AO, on the first later pass with the lit draw's colour 0 and depth; it is
+       called also when off, so that it restarts its stats period */
+    vk_foliage_before(ch, sh.fs0, rt, n, zt);
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
     if (sh.fs0) {

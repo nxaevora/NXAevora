@@ -259,6 +259,26 @@ setting AO debug view
     words Off|AO mask
     help AO mask shows the AO value as grey in place of the scene (white = no occlusion), the effects, the water and
     help the menus are still drawn over it, and the strength still applies.
+setting Foliage light
+    key foliage_light
+    int 0 1
+    default 0
+    words Off|On
+    help Adds a small back light to thin leaves and grass when the sun is behind them, before the effects, the water
+    help and the menus are drawn. It reads the scene colour inputs and adds one fullscreen pass.
+setting Foliage light strength
+    key foliage_light_strength
+    float 0.0 2.0
+    default 1.0
+    help How strong the back light is. 0 = no light, 2 = the strongest.
+setting Foliage debug view
+    key foliage_debug_view
+    int 0 4
+    default 0
+    words Off|Mask|Back light|Shadow|Light
+    help Shows a grey value in place of the scene colour: Mask marks a leaf or grass pixel, Back light shows the
+    help view lobe and the transmission, Shadow shows the sun visibility that the lit shader reads, and Light shows
+    help the final light. The effects, the water and the menus are still drawn over it.
 setting Scaling filter
     key scaling_filter
     int 0 1

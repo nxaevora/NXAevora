@@ -100,7 +100,7 @@ snx_shaderdec(snx_shader)
 snx_component(vk gpu/vk/landing.c gpu/vk/land_sections.c gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/rt_group.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c
                  gpu/vk/pending_pages.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c
-                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/ao.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
+                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
                  "${volk_SOURCE_DIR}/volk.c"
                  "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
                  "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
@@ -169,6 +169,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/xegtao_denoise.comp NAME xegtao_deno
                HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_temporal.comp NAME ao_temporal_spv HEADER nx/gpu/vk/ao_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/ao_apply.frag NAME ao_apply_spv HEADER nx/gpu/vk/ao_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/foliage_apply.frag NAME foliage_apply_spv HEADER nx/gpu/vk/foliage.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_edges_fs_spv HEADER nx/gpu/vk/post_spv.h
                DEFINES SMAA_PASS_EDGES)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_weights_fs_spv HEADER nx/gpu/vk/post_spv.h

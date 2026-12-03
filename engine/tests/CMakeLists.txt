@@ -692,6 +692,13 @@ snx_test_target(snx-test-ao-math 11)
 target_link_libraries(snx-test-ao-math PRIVATE m)
 add_test(NAME ao_math COMMAND snx-test-ao-math)
 
+# The rules of the foliage light pass (src/nx/gpu/vk/foliage_math.h): the material mask and the class weights, the id
+# of an alpha byte, the bank sizes, the sun direction and the injection point.
+add_executable(snx-test-foliage-math foliage_math.c)
+snx_test_target(snx-test-foliage-math 11)
+target_link_libraries(snx-test-foliage-math PRIVATE m)
+add_test(NAME foliage_math COMMAND snx-test-foliage-math)
+
 # The boundary to an upscaler's module (src/nx/gpu/vk/upscaler.h), no SDK, no GPU: five stand-ins, loaded through the
 # runtime's own loader by a host that sends sentinels through every call. The stand-ins use nothing of the C++
 # library, so they depend on system files only. The host is named in the temporal family, which the PC's tests run.
