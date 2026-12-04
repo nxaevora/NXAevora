@@ -383,7 +383,7 @@ static void run_remove_nl(u32 i) {
     g_nrun--;
 }
 /* the lowest free offset with size bytes free: 0 with it in off, -1 when the pool is full */
-static int pool_alloc_nl(u64 size, u64* off) {
+static int pool_alloc_nl(u64 size, u64* off, int zero) {
     u64 at = 0;
     u32 i;
     for (i = 0; i < g_nrun && g_run[i].off - at < size; i++) at = g_run[i].off + g_run[i].size;
@@ -399,9 +399,11 @@ static int pool_alloc_nl(u64 size, u64* off) {
         g_run[i].size += size;
     } else
         run_insert_nl(i, at, size);
+    if (zero) plat_alias_zero(*off, size);
     return 0;
 }
-/* gives back what pool_alloc_nl handed out (all or part of it); the pages read zero when handed out again */
+/* gives back what pool_alloc_nl handed out (all or part of it); its content is not defined until the next write
+   or zero */
 static void pool_free_nl(u64 off, u64 size) {
     u64 end = off + size;
     u32 i;
@@ -505,7 +507,7 @@ static int promote_nl(u64 a, u64 size) {
     /* the copy goes through the kernel, which can't wait on trapped pages: what the GPU holds there lands first (the
        caller holds the renderer's lock, which landing takes on this thread) */
     own_acquire(a, size);
-    if (pool_alloc_nl(size, &off)) return MEM_NOMEM;
+    if (pool_alloc_nl(size, &off, 0)) return MEM_NOMEM;
     if (plat_alias_write(off, GP(a), size)) {
         pool_free_nl(off, size);
         return MEM_NOMEM;
@@ -991,7 +993,7 @@ u8* mem_pool_host(u64 size, u64* off) {
     if (!g_pool_on || !size) return NULL;
     size = (size + PAGE - 1) & ~(PAGE - 1);
     mem_lock();
-    r = pool_alloc_nl(size, off);
+    r = pool_alloc_nl(size, off, 1);
     mem_unlock();
     if (r) return NULL;
     p = plat_alias_host(*off, size);
@@ -1392,7 +1394,7 @@ int mem_restore_begin(void) {
 }
 u64 mem_restore_alloc(u64 size) {
     u64 off;
-    return pool_alloc_nl(size, &off) ? ~0ull : off;
+    return pool_alloc_nl(size, &off, 1) ? ~0ull : off;
 }
 int mem_restore_write(u64 off, const void* p, u64 size) { return plat_alias_write(off, p, size) ? -1 : 0; }
 /* the state's list covers the address space in order, and its code is the code mapped now: 0, or -1. Under the lock */

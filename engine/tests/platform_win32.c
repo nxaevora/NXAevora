@@ -122,6 +122,88 @@ int main(void) {
     errno = 0;
     CHECK(plat_vm_reserve(4096) == NULL && errno == EBUSY, "a second reservation was not refused with EBUSY");
 
+    printf("alias pool gate\n");
+    _putenv("SNX_WIN_ALIAS_POOL=");
+    CHECK(plat_alias_init((u64)4 * UNIT_BYTES) == -1, "init without the gate did not return -1");
+    _putenv("SNX_WIN_ALIAS_POOL=1");
+    CHECK(!plat_alias_init((u64)4 * UNIT_BYTES), "init with the gate failed");
+    CHECK(plat_alias_mirror() != NULL, "no mirror after init");
+    if (plat_alias_mirror()) {
+        u8* mirror = plat_alias_mirror();
+        u32 a = 0x11223344u, b = 0x55667788u, c = 0x99aabbu;
+        u8 marker[16];
+        u8* host;
+        u64 rec7;
+
+        printf("alias pool views\n");
+        CHECK(!plat_alias_map(base + 3 * UNIT_BYTES, 0, 2 * UNIT_BYTES), "map of units 3 and 4 failed");
+        CHECK(!plat_alias_map(base + 10 * UNIT_BYTES, 0, UNIT_BYTES), "map of unit 10 failed");
+        CHECK(unit_state(g_unit_table[3]) == UNIT_VIEW && unit_section(g_unit_table[3]) == 0,
+              "unit 3 is not a view at pool offset 0");
+        CHECK(unit_state(g_unit_table[4]) == UNIT_VIEW && unit_section(g_unit_table[4]) == 16,
+              "unit 4 is not a view at pool page 16");
+        CHECK(unit_commit(g_unit_table[3]) == 0xFFFF, "unit 3 does not record all 16 committed pages");
+        CHECK(!plat_alias_write(0, &a, sizeof a), "pool write at offset 0 failed");
+        CHECK(*(volatile u32*)(void*)(base + 3 * UNIT_BYTES) == a, "unit 3 does not show the pool write");
+        CHECK(*(volatile u32*)(void*)(base + 10 * UNIT_BYTES) == a, "unit 10 does not show the pool write");
+        CHECK(((volatile u32*)(void*)mirror)[0] == a, "the mirror does not show the pool write");
+        CHECK(!plat_alias_write(UNIT_BYTES, &b, sizeof b), "pool write at one unit failed");
+        CHECK(*(volatile u32*)(void*)(base + 4 * UNIT_BYTES) == b, "unit 4 does not show its pool write");
+        CHECK(((volatile u32*)(void*)(mirror + UNIT_BYTES))[0] == b, "the mirror does not show the unit 4 write");
+        *(volatile u32*)(void*)(base + 10 * UNIT_BYTES) = c;
+        CHECK(*(volatile u32*)(void*)(base + 3 * UNIT_BYTES) == c, "a write at unit 10 does not show at unit 3");
+        CHECK(((volatile u32*)(void*)mirror)[0] == c, "the mirror does not show the write at unit 10");
+
+        printf("alias pool host view\n");
+        host = plat_alias_host(0, UNIT_BYTES);
+        CHECK(host != NULL, "host view of offset 0 failed");
+        if (host) {
+            CHECK(((volatile u32*)(void*)host)[0] == c, "the host view does not show the pool data");
+            plat_alias_host_free(host, UNIT_BYTES);
+        }
+
+        printf("alias pool unit rule\n");
+        rec7 = g_unit_table[7];
+        CHECK(plat_alias_map(base + 7 * UNIT_BYTES, 0, 4096) == -1, "a 4 KiB map size was accepted");
+        CHECK(g_unit_table[7] == rec7, "the record changed after a refused map size");
+        CHECK(plat_alias_map(base + 7 * UNIT_BYTES, 4096, UNIT_BYTES) == -1, "a 4 KiB map offset was accepted");
+        CHECK(g_unit_table[7] == rec7, "the record changed after a refused map offset");
+
+        printf("alias pool over a private unit\n");
+        /* the whole unit: a partly committed one is split out with the same release the map must do */
+        CHECK(!plat_vm_commit(base + 8 * UNIT_BYTES, UNIT_BYTES), "commit of unit 8 failed");
+        base[8 * UNIT_BYTES] = 0x5a;
+        CHECK(unit_state(g_unit_table[8]) == UNIT_PRIVATE, "unit 8 is not private before the map");
+        CHECK(!plat_alias_map(base + 8 * UNIT_BYTES, 0, UNIT_BYTES), "map over the private unit 8 failed");
+        CHECK(unit_state(g_unit_table[8]) == UNIT_VIEW, "unit 8 is not a view after the map");
+        CHECK(base[8 * UNIT_BYTES] == (u8)c, "the private data survived the map");
+
+        printf("alias pool unmap\n");
+        CHECK(!plat_alias_unmap(base + 3 * UNIT_BYTES, UNIT_BYTES), "unmap of unit 3 failed");
+        CHECK(unit_state(g_unit_table[3]) == UNIT_PLACEHOLDER && unit_commit(g_unit_table[3]) == 0 &&
+                  unit_section(g_unit_table[3]) == 0,
+              "unit 3 is not a placeholder with an empty record after the unmap");
+        CHECK(!plat_vm_commit(base + 3 * UNIT_BYTES, 4096), "commit after the unmap failed");
+        CHECK(base[3 * UNIT_BYTES] == 0, "the page is not zero after the unmap and commit");
+
+        printf("alias pool free and zero\n");
+        CHECK(!plat_alias_map(base + 11 * UNIT_BYTES, 2 * UNIT_BYTES, UNIT_BYTES), "map of unit 11 failed");
+        memset(marker, 0xAB, sizeof marker);
+        CHECK(!plat_alias_write(2 * UNIT_BYTES, marker, sizeof marker), "the marker write failed");
+        CHECK(((volatile u8*)(void*)(mirror + 2 * UNIT_BYTES))[0] == 0xAB, "the marker did not land in the pool");
+        plat_alias_free(2 * UNIT_BYTES, 4096);
+        plat_alias_zero(2 * UNIT_BYTES, 4096);
+        CHECK(((volatile u8*)(void*)(mirror + 2 * UNIT_BYTES))[0] == 0, "the mirror is not zero after free and zero");
+        CHECK(*(volatile u8*)(void*)(base + 11 * UNIT_BYTES) == 0, "the view is not zero after free and zero");
+
+        printf("alias pool zero without a free\n");
+        CHECK(!plat_alias_map(base + 12 * UNIT_BYTES, 3 * UNIT_BYTES, UNIT_BYTES), "map of unit 12 failed");
+        CHECK(!plat_alias_write(3 * UNIT_BYTES, marker, sizeof marker), "the second marker write failed");
+        plat_alias_zero(3 * UNIT_BYTES, 4096);
+        CHECK(((volatile u8*)(void*)(mirror + 3 * UNIT_BYTES))[0] == 0, "the mirror is not zero after zero");
+        CHECK(*(volatile u8*)(void*)(base + 12 * UNIT_BYTES) == 0, "the view is not zero after zero");
+    }
+
     printf("%u checks, %u failed\n", checks, failures);
     return failures != 0;
 }

@@ -559,6 +559,15 @@ void plat_alias_free(u64 off, u64 size) {
     (void)size;
 #endif
 }
+void plat_alias_zero(u64 off, u64 size) {
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE)
+    if (g_alias >= 0 && fallocate(g_alias, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)size))
+        fatal("Could not zero %llu KiB of the alias pool (error %d)", (unsigned long long)(size >> 10), errno);
+#else
+    (void)off;
+    (void)size;
+#endif
+}
 u8* plat_alias_host(u64 off, u64 size) {
     void* p;
     if (g_alias < 0) return NULL;

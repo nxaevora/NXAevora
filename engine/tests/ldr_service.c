@@ -95,6 +95,7 @@ int plat_alias_read(u64 off, void* dst, u64 size) {
     return -1;
 }
 void plat_alias_free(u64 off, u64 size) { (void)off, (void)size; }
+void plat_alias_zero(u64 off, u64 size) { (void)off, (void)size; }
 u8* plat_alias_host(u64 off, u64 size) {
     (void)off, (void)size;
     return NULL;

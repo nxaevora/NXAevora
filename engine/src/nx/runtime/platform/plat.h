@@ -87,19 +87,21 @@ void plat_thread_cpu(u64* kernel_ns, u64* user_ns);
 u64 plat_page_faults(void);
 /* The alias pool: one host memory object whose pages can be mapped at several addresses of the reservation at once,
    and outside it, so two guest addresses (MapMemory's view and its source, code memory's owner and slave, shared
-   memory and its service) are the same pages. Linux (a memfd); elsewhere plat_alias_init says -1 and
-   mem.c copies instead. Offsets and sizes are whole 4 KiB pages, and mem.c hands the offsets out. mem.c only uses the
-   pool with 4 KiB host pages: a view of other pages needs its address and its pool offset at the same place in a host
-   page, and the game picks its addresses in 4 KiB steps */
+   memory and its service) are the same pages. Linux a memfd, Windows one pagefile SEC_RESERVE section; elsewhere
+   plat_alias_init says -1 and mem.c copies. mem.c only uses it with 4 KiB host pages and hands the offsets out */
 int plat_alias_init(u64 size); /* 0, or -1 when the host has no pool */
-/* the pool's [off, off + size) at p in the reservation, readable and writable, written-page tracking kept: 0, or -1 */
+/* the pool's [off, off + size) at p in the reservation: 0, or -1. On Windows off and size are whole units of
+   plat_alias_unit(), and a view has no write watch yet */
 int plat_alias_map(u8* p, u64 off, u64 size);
 /* p back to the reservation's own memory, decommitted as plat_vm_decommit leaves it: 0, or -1 */
 int plat_alias_unmap(u8* p, u64 size);
 /* copies between host memory and the pool: 0, or -1 */
 int plat_alias_write(u64 off, const void* src, u64 size);
 int plat_alias_read(u64 off, void* dst, u64 size);
-void plat_alias_free(u64 off, u64 size); /* the range reads as zero again and uses no memory */
+/* gives the memory back; the content of the range is not defined until the next write or plat_alias_zero */
+void plat_alias_free(u64 off, u64 size);
+/* the range reads as zero after it: host memory, the pool and every view see it */
+void plat_alias_zero(u64 off, u64 size);
 /* the pool's range mapped outside the reservation (a service's side of shared memory): NULL on failure */
 u8* plat_alias_host(u64 off, u64 size);
 void plat_alias_host_free(u8* p, u64 size);

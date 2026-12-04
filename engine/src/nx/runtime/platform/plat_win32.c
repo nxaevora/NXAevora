@@ -192,20 +192,33 @@ static SRWLOCK g_unit_lock = SRWLOCK_INIT;
 typedef LPVOID(WINAPI* VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
 typedef PVOID(WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
                                         MEM_EXTENDED_PARAMETER*, ULONG);
+typedef BOOL(WINAPI* UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
+typedef DWORD(WINAPI* DiscardVirtualMemoryFn)(PVOID, SIZE_T);
 static VirtualAlloc2Fn g_virtual_alloc2;
 static MapViewOfFile3Fn g_map_view_of_file3;
+static UnmapViewOfFile2Fn g_unmap_view_of_file2;
+static DiscardVirtualMemoryFn g_discard_virtual_memory;
 static int g_memory_apis_loaded;
 
-/* Find the two newer APIs by name, so the build needs no new import library (tests/win32_placeholder_probe.c did this) */
+/* Find a newer API by name in kernelbase.dll, then kernel32.dll, so the build needs no new import library */
+static FARPROC load_module_proc(HMODULE base, HMODULE kernel, const char* name) {
+    FARPROC f = base ? GetProcAddress(base, name) : NULL;
+    if (!f && kernel) f = GetProcAddress(kernel, name);
+    return f;
+}
+/* Find the newer APIs by name, so the build needs no new import library (tests/win32_placeholder_probe.c did this) */
 static void load_memory_apis(void) {
-    HMODULE base;
+    HMODULE base, kernel;
     if (g_memory_apis_loaded) return;
     g_memory_apis_loaded = 1;
     base = GetModuleHandleW(L"kernelbase.dll");
     if (!base) base = LoadLibraryW(L"kernelbase.dll");
-    if (!base) return;
-    g_virtual_alloc2 = (VirtualAlloc2Fn)(void*)GetProcAddress(base, "VirtualAlloc2");
-    g_map_view_of_file3 = (MapViewOfFile3Fn)(void*)GetProcAddress(base, "MapViewOfFile3");
+    kernel = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel) kernel = LoadLibraryW(L"kernel32.dll");
+    g_virtual_alloc2 = (VirtualAlloc2Fn)(void*)load_module_proc(base, kernel, "VirtualAlloc2");
+    g_map_view_of_file3 = (MapViewOfFile3Fn)(void*)load_module_proc(base, kernel, "MapViewOfFile3");
+    g_unmap_view_of_file2 = (UnmapViewOfFile2Fn)(void*)load_module_proc(base, kernel, "UnmapViewOfFile2");
+    g_discard_virtual_memory = (DiscardVirtualMemoryFn)(void*)load_module_proc(base, kernel, "DiscardVirtualMemory");
 }
 
 u64 plat_vm_page(void) {
@@ -510,50 +523,268 @@ void plat_vm_decommit(u8* p, u64 size) {
              (unsigned long long)(err_size >> 10), (unsigned long)err);
 }
 
-/* No alias pool yet: views of the same pages need the reservation made of placeholders (VirtualAlloc2 and
-   MapViewOfFile3, Windows 10 1803), and whether the write watch survives that is untested. mem.c copies instead */
+/* ================================================================ the alias pool */
+/* One pagefile section in SEC_RESERVE pages, mapped once outside the reservation as the mirror, and into the
+   reservation's placeholder units on demand. The pool waits for units 3 and 4: mem.c does not round a view to
+   units yet, and a view has no write watch until unit 4, so the runtime must not use it. Unit 4 removes this gate */
+#define ALIAS_POOL_ENV "SNX_WIN_ALIAS_POOL"
+static HANDLE g_alias_section;
+static u8* g_alias_mirror;
+static u64 g_alias_size;
+
+/* [off, off + size) is inside the section, without wrapping */
+static int alias_in_section(u64 off, u64 size) {
+    return g_alias_mirror && off <= g_alias_size && size <= g_alias_size - off;
+}
+/* [off, off + size) is whole units, inside the section */
+static int alias_units(u64 off, u64 size) {
+    if (!size || size % UNIT_BYTES || off % UNIT_BYTES) return 0;
+    return alias_in_section(off, size);
+}
+/* [p, p + size) is whole units inside the placeholder reservation */
+static int alias_place(u8* p, u64 size) {
+    u64 base, at;
+    if (!g_placeholder || !g_ww_base || !size || size % UNIT_BYTES) return 0;
+    base = (u64)(uintptr_t)g_ww_base;
+    at = (u64)(uintptr_t)p;
+    if (at < base || at > base + g_ww_size || size > base + g_ww_size - at) return 0;
+    return (at - base) % UNIT_BYTES == 0;
+}
+
 int plat_alias_init(u64 size) {
-    (void)size;
-    return -1;
+    const char* gate;
+    DWORD high, low, err;
+    load_memory_apis();
+    if (!g_placeholder) {
+        WARN("memory: refused the alias pool: the placeholder reservation is not on\n");
+        return -1;
+    }
+    if (!g_map_view_of_file3 || !g_unmap_view_of_file2 || !g_discard_virtual_memory) {
+        WARN("memory: refused the alias pool: MapViewOfFile3, UnmapViewOfFile2 or DiscardVirtualMemory is missing\n");
+        return -1;
+    }
+    if (!size || size % UNIT_BYTES) {
+        WARN("memory: refused an alias pool of %llu KB: the size is not whole units of %llu KB\n",
+             (unsigned long long)(size >> 10), (unsigned long long)(UNIT_BYTES >> 10));
+        return -1;
+    }
+    gate = getenv(ALIAS_POOL_ENV);
+    if (!gate || strcmp(gate, "1")) {
+        WARN("memory: refused the alias pool: %s is not 1 (units 3 and 4 enable it)\n", ALIAS_POOL_ENV);
+        return -1;
+    }
+    high = (DWORD)(size >> 32);
+    low = (DWORD)size;
+    g_alias_section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, high, low, NULL);
+    if (!g_alias_section) {
+        err = GetLastError();
+        WARN("memory: could not create the alias pool section of %llu KB (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long)err);
+        return -1;
+    }
+    g_alias_mirror = (u8*)g_map_view_of_file3(g_alias_section, GetCurrentProcess(), NULL, 0, (SIZE_T)size, 0,
+                                              PAGE_READWRITE, NULL, 0);
+    if (!g_alias_mirror) {
+        err = GetLastError();
+        CloseHandle(g_alias_section);
+        g_alias_section = NULL;
+        WARN("memory: could not map the alias pool mirror of %llu KB (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long)err);
+        return -1;
+    }
+    g_alias_size = size;
+    LOG("memory: %llu KB alias pool ready\n", (unsigned long long)(size >> 10));
+    return 0;
 }
 int plat_alias_map(u8* p, u64 off, u64 size) {
-    (void)p;
-    (void)off;
-    (void)size;
+    u64 i, count, mapped = 0, base = (u64)(uintptr_t)g_ww_base;
+    DWORD err = 0;
+    u64 err_unit = 0;
+    if (!g_alias_section || !alias_place(p, size) || !alias_units(off, size)) {
+        WARN("memory: refused a pool map of %llu KB at %p from offset %llu: not whole units in the reservation\n",
+             (unsigned long long)(size >> 10), (void*)p, (unsigned long long)off);
+        return -1;
+    }
+    count = size / UNIT_BYTES;
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (i = 0; i < count; i++) {
+        u64 unit = (u64)(uintptr_t)p + i * UNIT_BYTES;
+        u64 idx = unit_index(base, unit);
+        u64 rec = g_unit_table[idx];
+        u64 state = unit_state(rec);
+        if (state == UNIT_PRIVATE) {
+            if (!VirtualFree((void*)(uintptr_t)unit, UNIT_BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                err = GetLastError();
+                err_unit = unit;
+                goto rollback;
+            }
+            rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+            g_unit_table[idx] = rec;
+        } else if (state == UNIT_VIEW) {
+            if (!g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER)) {
+                err = GetLastError();
+                err_unit = unit;
+                goto rollback;
+            }
+            rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+            g_unit_table[idx] = rec;
+        } else if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
+            /* a replace needs a placeholder of exactly the view's size */
+            err = GetLastError();
+            err_unit = unit;
+            goto rollback;
+        }
+        if (!g_map_view_of_file3(g_alias_section, GetCurrentProcess(), (void*)(uintptr_t)unit, off + i * UNIT_BYTES,
+                                 UNIT_BYTES, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0)) {
+            err = GetLastError();
+            err_unit = unit;
+            goto rollback;
+        }
+        rec = unit_set_state(rec, UNIT_VIEW);
+        rec = unit_set_commit(rec, (1ull << UNIT_PAGES) - 1);
+        rec = unit_set_section(rec, (off + i * UNIT_BYTES) >> UNIT_PAGE_SHIFT);
+        g_unit_table[idx] = rec;
+        mapped = i + 1;
+        if (!VirtualAlloc((void*)(uintptr_t)unit, UNIT_BYTES, MEM_COMMIT, PAGE_READWRITE)) {
+            err = GetLastError();
+            err_unit = unit;
+            goto rollback;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    return 0;
+
+rollback:
+    for (i = 0; i < mapped; i++) {
+        u64 unit = (u64)(uintptr_t)p + i * UNIT_BYTES;
+        u64 idx = unit_index(base, unit);
+        if (unit_state(g_unit_table[idx]) == UNIT_VIEW)
+            g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER);
+        g_unit_table[idx] =
+            unit_set_section(unit_set_commit(unit_set_state(g_unit_table[idx], UNIT_PLACEHOLDER), 0), 0);
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    WARN("memory: could not map unit %llu of the alias pool (error %lu)\n",
+         (unsigned long long)((err_unit - base) / UNIT_BYTES), (unsigned long)err);
     return -1;
 }
 int plat_alias_unmap(u8* p, u64 size) {
-    (void)p;
-    (void)size;
-    return -1;
+    u64 i, count, base = (u64)(uintptr_t)g_ww_base;
+    if (!g_alias_section || !alias_place(p, size)) {
+        WARN("memory: refused a pool unmap of %llu KB at %p: not whole units in the reservation\n",
+             (unsigned long long)(size >> 10), (void*)p);
+        return -1;
+    }
+    count = size / UNIT_BYTES;
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (i = 0; i < count; i++) {
+        u64 unit = (u64)(uintptr_t)p + i * UNIT_BYTES;
+        u64 idx = unit_index(base, unit);
+        u64 rec = g_unit_table[idx];
+        if (unit_state(rec) != UNIT_VIEW) continue;
+        if (!g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER)) {
+            DWORD err = GetLastError();
+            ReleaseSRWLockExclusive(&g_unit_lock);
+            WARN("memory: could not unmap unit %llu of the alias pool (error %lu)\n", (unsigned long long)i,
+                 (unsigned long)err);
+            return -1;
+        }
+        rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+        g_unit_table[idx] = rec;
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    return 0;
 }
 int plat_alias_write(u64 off, const void* src, u64 size) {
-    (void)off;
-    (void)src;
-    (void)size;
-    return -1;
+    if (!size) return 0;
+    if (!alias_in_section(off, size)) {
+        WARN("memory: refused a pool write of %llu KB at offset %llu: outside the section\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off);
+        return -1;
+    }
+    if (!VirtualAlloc(g_alias_mirror + off, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) {
+        DWORD err = GetLastError();
+        WARN("memory: could not commit %llu KB of the alias pool for a write (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long)err);
+        return -1;
+    }
+    memcpy(g_alias_mirror + off, src, (size_t)size);
+    return 0;
 }
 int plat_alias_read(u64 off, void* dst, u64 size) {
-    (void)off;
-    (void)dst;
-    (void)size;
-    return -1;
+    if (!size) return 0;
+    if (!alias_in_section(off, size)) {
+        WARN("memory: refused a pool read of %llu KB at offset %llu: outside the section\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off);
+        return -1;
+    }
+    if (!VirtualAlloc(g_alias_mirror + off, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) {
+        DWORD err = GetLastError();
+        WARN("memory: could not commit %llu KB of the alias pool for a read (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long)err);
+        return -1;
+    }
+    memcpy(dst, g_alias_mirror + off, (size_t)size);
+    return 0;
 }
 void plat_alias_free(u64 off, u64 size) {
-    (void)off;
-    (void)size;
+    DWORD r;
+    if (!size) return;
+    if (!alias_in_section(off, size) || !g_discard_virtual_memory) {
+        WARN("memory: refused to free %llu KB at offset %llu of the alias pool\n", (unsigned long long)(size >> 10),
+             (unsigned long long)off);
+        return;
+    }
+    r = g_discard_virtual_memory(g_alias_mirror + off, (SIZE_T)size);
+    if (r != ERROR_SUCCESS)
+        WARN("memory: could not free %llu KB at offset %llu of the alias pool (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off, (unsigned long)r);
+}
+void plat_alias_zero(u64 off, u64 size) {
+    if (!size) return;
+    if (!alias_in_section(off, size)) {
+        WARN("memory: refused to zero %llu KB at offset %llu of the alias pool: outside the section\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off);
+        return;
+    }
+    if (!VirtualAlloc(g_alias_mirror + off, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) {
+        DWORD err = GetLastError();
+        WARN("memory: could not commit %llu KB of the alias pool for zeroing (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long)err);
+        return;
+    }
+    memset(g_alias_mirror + off, 0, (size_t)size);
 }
 u8* plat_alias_host(u64 off, u64 size) {
-    (void)off;
-    (void)size;
-    return NULL;
+    u8* p;
+    if (!g_alias_section || !alias_units(off, size)) {
+        WARN("memory: refused a host view of %llu KB at offset %llu: not whole units in the section\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off);
+        return NULL;
+    }
+    p = (u8*)g_map_view_of_file3(g_alias_section, GetCurrentProcess(), NULL, off, (SIZE_T)size, 0, PAGE_READWRITE,
+                                 NULL, 0);
+    if (!p) {
+        DWORD err = GetLastError();
+        WARN("memory: could not map a host view of %llu KB at offset %llu (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off, (unsigned long)err);
+        return NULL;
+    }
+    if (!VirtualAlloc(p, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) {
+        DWORD err = GetLastError();
+        UnmapViewOfFile(p);
+        WARN("memory: could not commit a host view of %llu KB at offset %llu (error %lu)\n",
+             (unsigned long long)(size >> 10), (unsigned long long)off, (unsigned long)err);
+        return NULL;
+    }
+    return p;
 }
 void plat_alias_host_free(u8* p, u64 size) {
-    (void)p;
     (void)size;
+    if (p) UnmapViewOfFile(p);
 }
-/* no pool, so no mirror and no traps yet: a GPU result lands at its own fence (docs/GPU_OWNERSHIP.md) */
-u8* plat_alias_mirror(void) { return NULL; }
+/* the whole pool, mapped once outside the reservation; NULL without a pool */
+u8* plat_alias_mirror(void) { return g_alias_mirror; }
 u32 plat_tid(void) { return (u32)GetCurrentThreadId(); }
 int plat_thread_in_fault(u32 tid) {
     (void)tid;
