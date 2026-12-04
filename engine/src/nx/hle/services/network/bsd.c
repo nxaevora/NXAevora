@@ -14,6 +14,7 @@
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "hle/services/network/bsd.swipc.inc"
 #include <time.h>
 
@@ -559,10 +560,13 @@ static int64_t do_recv(Bsd* b, IpcBuf message, i32 fd, u32 gflags, IpcBuf addr, 
         r = 0; /* Eden: nothing to receive into, and a datagram stays queued */
     else if (!a)
         r = -SNX_EFAULT;
-    else if (c)
+    else if (c) {
+        if (g_readwatch_on) readwatch_host_access(a, n);
         r = recv_either(s, c, GP(a), n, msg_in(gflags), &from);
-    else
+    } else {
+        if (g_readwatch_on) readwatch_host_access(a, n);
         r = snx_socket_recv(s, GP(a), n, msg_in(gflags), addrlen ? &from : NULL, NULL);
+    }
     snx_socket_unref(c);
     if (r > 0 && from.family && g_settings.log_level >= 2) {
         char t[64];
@@ -598,6 +602,7 @@ static int64_t do_send(Bsd* b, IpcBuf message, i32 fd, u32 gflags, const SnxSock
             to = &mapped;
         }
         if (a) own_acquire(a, n); /* the kernel reads the buffer, and can't wait on memory the GPU holds */
+        if (g_readwatch_on) readwatch_host_access(a, n);
         r = snx_socket_send(s, a ? GP(a) : NULL, n, msg_in(gflags), to);
     }
     if (guest_to && g_settings.log_level >= 2) {

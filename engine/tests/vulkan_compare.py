@@ -55,6 +55,14 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 typedef int VkBuffer;
 typedef void* VmaAllocation;
+/* the read probe is off here: buffer.c's landing hook still compiles and does nothing */
+int g_readwatch_on = 0;
+static void readwatch_arm(u64 addr, u64 size, unsigned kind) { (void)addr; (void)size; (void)kind; }
+static void readwatch_skip(u64 size, unsigned kind) { (void)size; (void)kind; }
+static u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
+}
 typedef struct {
     u32 from, to;
 } ChgRun;

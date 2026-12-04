@@ -24,6 +24,7 @@
 #include "nx/gpu/vk/scale.h"
 #include "nx/gpu/vk/pass_guest.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
@@ -2161,11 +2162,13 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         VkBuffer b;
         u64 o;
         perf_bind(PBK_STORAGE, 0);
+        readwatch_bind(RW_DRAW_STORAGE); /* PERF-READ: the kind of a writable draw storage result */
         int ok = gb->aliased            ? (b = gb->buf, o = gb->off, 1)
                  : addr && gb->writable ? vk_buf_copy_writable(addr, size, &b, &o)
                  : addr && gb->bare     ? vk_buf_get_window(addr, size, &b, &o)
                  : addr                 ? vk_buf_get(addr, size, &b, &o)
                                         : vk_buf_copy(0, size, &b, &o);
+        readwatch_bind(RW_OTHER);
         perf_bind(PBK_OTHER, 0);
         if (!ok) return VK_NULL_HANDLE;
         dw_buffer(&d, set, SNX_VKB_SSBO + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b, o, gb->aliased ? gb->range : size);
@@ -3732,7 +3735,9 @@ retry:
             perf_xfb(gs || tes, (ch->xfb_started & ~ch->xfb_reload) >> i & 1, topology, indexed && r[0x591], count,
                      instances, r[0x1C2 + 4 * i], (u64)size);
         perf_bind(PBK_XFB, 0);
+        readwatch_bind(RW_XFB); /* PERF-READ: a transform feedback result */
         const int got = vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i]);
+        readwatch_bind(RW_OTHER);
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             draw_images_discard(&images);

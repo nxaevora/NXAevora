@@ -11,6 +11,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
@@ -255,6 +256,7 @@ typedef struct GfxOut {
     u64 seq, wstamp;
     u64 gw0; /* PERF-35 (PERF_PROBES): the write generation before org was read */
     u8 in_out; /* in g_out (from its commit until a landing takes it out): what gfx_gpu_src's walks go over */
+    u8 kind;   /* RW_*: the maker of this result, for the read probe (SNX_ARCEUS_PERF_READ) */
     struct GfxOut* next;
 } GfxOut;
 static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
@@ -827,6 +829,13 @@ int vk_buf_frame_land_one(u64 frame) {
             g_chg_for = o;
     } else
         vk_write_changed(o->addr, o->ptr, o->org, o->size);
+    if (g_readwatch_on) { /* PERF-READ: the bytes are in guest memory, watch their pages for a first CPU access */
+        u64 cpu = 0;
+        if (gmmu_run(o->addr, o->size, &cpu) == o->size)
+            readwatch_arm(cpu, o->size, o->kind);
+        else
+            readwatch_skip(o->size, o->kind);
+    }
     if (t) cap_step(&t, ns, PCL_WRITE);
     out_pages(o, -1);
     if (t) cap_step(&t, ns, PCL_PAGES);
@@ -2053,6 +2062,10 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     unlocked_note(VKU_COPY_WRITABLE);
     out_wrote(); /* every way out that hands a buffer is a write (SNX_ARCEUS_PERF_INPLACE=3), the zero one too */
     if (!gva) return vk_buf_copy(0, len, buf, off);
+    if (g_readwatch_on) { /* PERF-READ: a new result over a landed range rewrites it before the CPU reads it */
+        u64 cpu = 0;
+        if (gmmu_run(gva, len, &cpu) == len) readwatch_rewrite(cpu, len);
+    }
     /* Repeated bindings of one writable range in the same draw must name the same storage. */
     for (GfxOut* p = g_prep; p; p = p->next)
         if (p->addr == gva && p->size == len) {
@@ -2113,6 +2126,7 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     wr_step(&wr_t, st, PWS_OVERLAY);
     o->addr = gva;
     o->size = len;
+    o->kind = (u8)readwatch_output_kind();
     o->buf = *buf;
     o->off = *off;
     o->frame = vk_submit_number();
@@ -2256,8 +2270,10 @@ static int draw_output_page(const DrawPage* p, u8* ptr, VkBuffer buf, u64 off, V
     o->composed = composed;
     o->addr = p->gva;
     o->size = 4096;
+    o->kind = RW_ATLAS;
     o->frame = vk_submit_number();
     o->frame_id = vk_frame_id();
+    if (g_readwatch_on) readwatch_rewrite((u64)p->key << 12, 4096); /* PERF-READ: the atlas page's guest range */
     o->buf = buf;
     o->off = off;
     o->mem = mem;

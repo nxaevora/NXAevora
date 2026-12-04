@@ -18,6 +18,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/perf_sample.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/main.h"
@@ -7109,6 +7110,7 @@ static void frame_run(void* arg) {
     frame_finish(job);
     frame_line(job, &stats, shown, fences, list_count, frame_number, dispatches, dispatch_refusals);
     if (perf_start && !flush) perf_line();
+    if (!flush) readwatch_present(); /* PERF-READ: its own present count, outside the timing line's switch */
     if (g_frame_log && !flush) frame_log_flush();
     free(job->init_words);
     free(job);

@@ -25,6 +25,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/backing.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/memory/own.h"
 
 typedef struct CsPipe {
@@ -1159,9 +1160,11 @@ rebind:
             /* written: a pending result of its own, from its original bytes; read: the bytes draws would read,
                which may be an earlier draw's or dispatch's result on the GPU */
             perf_bind((p->si.gbuf_wmask >> i) & 1 ? PBK_DISPATCH : PBK_STORAGE, 0); /* SNX_ARCEUS_PERF_TIMES */
+            readwatch_bind((p->si.gbuf_wmask >> i) & 1 ? RW_DISPATCH : RW_OTHER); /* PERF-READ */
             int ok = (p->si.gbuf_wmask >> i) & 1 ? vk_buf_copy_writable(sa[i], ss[i], &sbuf, &o)
                      : sa[i]                     ? vk_buf_get_strict(sa[i], ss[i], &sbuf, &o)
                                                  : vk_buf_copy(0, ss[i], &sbuf, &o);
+            readwatch_bind(RW_OTHER);
             perf_bind(PBK_OTHER, 0);
             if (!ok) {
                 vk_buf_writable_abort();
@@ -1321,7 +1324,9 @@ rebind:
                 if (bimg[i].bytes > bimg[alias].bytes) bimg[i].bytes = bimg[alias].bytes;
             } else if (deferred) { /* a pending result, like a written storage buffer */
                 perf_bind(PBK_DISPATCH, 0);
+                readwatch_bind(RW_DISPATCH); /* PERF-READ: a written buffer image */
                 const int got = vk_buf_copy_writable(bimg[i].gva, (u32)bimg[i].bytes, &bufimg_buf[i], &bufimg_off[i]);
+                readwatch_bind(RW_OTHER);
                 perf_bind(PBK_OTHER, 0);
                 if (!got) {
                     for (k = 0; k < i; k++)

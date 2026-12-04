@@ -17,6 +17,7 @@
 #include "hle/filesystem/fs.swipc.inc"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -1089,6 +1090,7 @@ static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i6
     if (!data) { /* the RomFS */
         R_UNLESS(sz <= (u64)INT64_MAX - off && romfs_in(off, sz), FS_OUT_OF_RANGE);
         R_UNLESS(buffer_valid(a, sz), FS_OUT_OF_RANGE);
+        if (g_readwatch_on) readwatch_host_access(a, sz);
         return romfs_read(off, GP(a), sz, 0) ? FS_OUT_OF_RANGE : 0;
     }
     R_UNLESS(sz <= (u64)INT64_MAX - off && buffer_valid(a, sz), FS_OUT_OF_RANGE);
@@ -1097,8 +1099,11 @@ static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i6
         rc = FS_OUT_OF_RANGE;
     else if (node_in_memory(data->node)) {
         if (sz) memcpy(GP(a), node_memory(data->node) + off, (size_t)sz);
-    } else if (file_seek(data->f, off) || fread(GP(a), 1, (size_t)sz, data->f) != sz) {
+    } else if (file_seek(data->f, off)) {
         rc = FS_OUT_OF_RANGE;
+    } else {
+        if (g_readwatch_on) readwatch_host_access(a, sz);
+        if (fread(GP(a), 1, (size_t)sz, data->f) != sz) rc = FS_OUT_OF_RANGE;
     }
     pm_unlock(&g_hle.fs.tree.lock);
     return rc;
@@ -1187,6 +1192,7 @@ static int nn_fssrv_sf_IFile_Read(SvcObj* self, nn_fs_ReadOption option, i64 off
     } else {
         R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
         clearerr(f->f);
+        if (g_readwatch_on) readwatch_host_access(a, sz);
         n = fread(GP(a), 1, (size_t)sz, f->f);
         R_UNLESS(!ferror(f->f), FS_OUT_OF_RANGE);
     }
@@ -1206,6 +1212,7 @@ static int nn_fssrv_sf_IFile_Write(SvcObj* self, nn_fs_WriteOption option, i64 o
     if (off + sz > f->node->size && !(f->mode & 4)) R_THROW(FS_NO_APPEND);
     R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
     own_acquire(a, sz); /* write() can't wait on memory the GPU holds: it lands first */
+    if (g_readwatch_on) readwatch_host_access(a, sz);
     SNX_ZONE_TV(z, "fs write", sz, "%s", f->node->name);
     size_t n = fwrite(GP(a), 1, (size_t)sz, f->f);
     __atomic_add_fetch(&g_fs_bytes_written, n, __ATOMIC_RELAXED);

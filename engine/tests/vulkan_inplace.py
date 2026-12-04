@@ -58,8 +58,18 @@ typedef struct GfxOut {
     u64 pages[1], vmap[1];
     u32 npages;
     int in_out;
+    u8 kind;
     struct GfxOut* next;
 } GfxOut;
+/* the read probe is off here: buffer.c's hooks still compile and do nothing */
+enum { RW_XFB, RW_DRAW_STORAGE, RW_DISPATCH, RW_ATLAS, RW_OTHER, RW_N };
+int g_readwatch_on = 0;
+static void readwatch_rewrite(u64 addr, u64 size) { (void)addr; (void)size; }
+static int readwatch_output_kind(void) { return RW_OTHER; }
+static u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (cpu) *cpu = gva;
+    return max;
+}
 typedef struct {
     u64 addr;
     u32 size;

@@ -18,6 +18,7 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
 #include "nx/gpu/renderer.h"
@@ -916,6 +917,10 @@ int snx_main(int argc, char** argv) {
         /* the frame's timing line (gpu/perf_times.h), 2 also PERF-23's record of every byte as written (it halved
            T23's frame rate) */
         g_perf_times = times && !strcmp(times, "1") ? 1 : times && !strcmp(times, "2") ? 2 : 0;
+        const char* perf_read = getenv("SNX_ARCEUS_PERF_READ"); /* PERF-READ: the landed results the CPU reads */
+        readwatch_start(perf_read && !strcmp(perf_read, "1"));
+        if (g_readwatch_on)
+            LOG("perf-read: on, a line every %u presents (SNX_ARCEUS_PERF_READ)\n", READWATCH_WINDOW);
         const char* probes = getenv("SNX_ARCEUS_PERF_PROBES"); /* PERF-29's line, only with the timing line */
         g_perf_probes = g_perf_times && probes && !strcmp(probes, "1");
         if (g_perf_probes) {
