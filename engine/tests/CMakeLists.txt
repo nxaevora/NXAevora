@@ -1821,19 +1821,6 @@ if(UNIX)
     snx_test_target(snx-test-memory 11)
         add_test(NAME memory_accounting COMMAND snx-test-memory)
     set_tests_properties(memory_accounting PROPERTIES TIMEOUT 60)
-    # views through the alias pool, with the real POSIX platform layer (77 where the host has no pool)
-    add_executable(snx-test-memory-alias memory_alias.c
-        "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
-    snx_test_target(snx-test-memory-alias 11)
-    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
-    add_test(NAME memory_alias COMMAND snx-test-memory-alias)
-    set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-    # the same calls with the alias pool off (alias_pool=0): views are copies, as on Windows
-    add_test(NAME memory_alias_copies COMMAND snx-test-memory-alias --copies)
-    set_tests_properties(memory_alias_copies PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     # GPU-owned memory over the real pool and traps, owners whose GPU copy is host memory (77 without traps)
     add_executable(snx-test-memory-own memory_own.c
         "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
@@ -1843,6 +1830,34 @@ if(UNIX)
     target_link_libraries(snx-test-memory-own PRIVATE Threads::Threads SDL3::SDL3 ${CMAKE_DL_LIBS})
     add_test(NAME memory_own COMMAND snx-test-memory-own)
     set_tests_properties(memory_own PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
+# views through the alias pool: the POSIX memfd or the Windows pagefile section (77 where the host has no pool)
+if(WIN32)
+    add_executable(snx-test-memory-alias memory_alias.c
+        "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_win32.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+    snx_test_target(snx-test-memory-alias 11)
+    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 advapi32 psapi)
+    add_test(NAME memory_alias COMMAND snx-test-memory-alias)
+    set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 ENVIRONMENT "SNX_WIN_ALIAS_POOL=1")
+    # the same calls with the alias pool off (alias_pool=0): views are copies, as on Windows
+    add_test(NAME memory_alias_copies COMMAND snx-test-memory-alias --copies)
+    set_tests_properties(memory_alias_copies PROPERTIES TIMEOUT 60)
+elseif(UNIX)
+    add_executable(snx-test-memory-alias memory_alias.c
+        "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+    snx_test_target(snx-test-memory-alias 11)
+    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    add_test(NAME memory_alias COMMAND snx-test-memory-alias)
+    set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    add_test(NAME memory_alias_copies COMMAND snx-test-memory-alias --copies)
+    set_tests_properties(memory_alias_copies PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
 endif() # SNX_BUILD_NX

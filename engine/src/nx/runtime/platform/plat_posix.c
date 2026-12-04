@@ -442,6 +442,11 @@ u64 plat_vm_page(void) {
     return page;
 }
 u64 plat_alias_unit(void) { return plat_vm_page(); }
+int plat_alias_offset(const u8* p, u64* off) {
+    (void)p;
+    (void)off;
+    return -1; /* the unit is the page: the block's pool field stays the source */
+}
 /* mmap aligns to the host's own page: a larger plat_vm_page (SNX_HOST_PAGE) takes a page more and trims the rest, so
    guest addresses sit at the same place in a page as their host addresses */
 int plat_address_space(u64* mapped, u64* largest_free) {

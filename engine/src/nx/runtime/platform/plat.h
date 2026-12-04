@@ -69,6 +69,9 @@ i64 plat_tz_offset(void); /* local time minus UTC, in seconds */
 u64 plat_vm_page(void);
 /* The unit that a pool view and a placeholder split use: 64 KiB on Windows, the host's page on POSIX */
 u64 plat_alias_unit(void);
+/* The pool offset of p when p is inside a view, whole units of plat_alias_unit(): 0 with the offset in off, 1 when
+   p is not inside a view, -1 when the host keeps no unit table (POSIX, where the block's pool field is the source) */
+int plat_alias_offset(const u8* p, u64* off);
 u8* plat_vm_reserve(u64 size); /* aligned to plat_vm_page, inaccessible until committed; NULL, the reason in errno */
 /* The process's address space now: what is mapped or reserved in all, and its largest free run between them, for a
    run that fails for want of it (a thread's stack, a mapping). Whether the system told it (Linux and

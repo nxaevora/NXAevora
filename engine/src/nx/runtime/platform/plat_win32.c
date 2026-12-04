@@ -231,6 +231,21 @@ u64 plat_vm_page(void) {
     return page;
 }
 u64 plat_alias_unit(void) { return WIN_UNIT; }
+int plat_alias_offset(const u8* p, u64* off) {
+    u64 base, at, idx, rec;
+    if (!g_unit_table) return -1; /* no unit table: the reservation is not a placeholder */
+    if (!p || !off) return -1;
+    base = (u64)(uintptr_t)g_ww_base;
+    at = (u64)(uintptr_t)p;
+    if (at < base || at >= base + g_ww_size) return 1;
+    idx = unit_index(base, at);
+    AcquireSRWLockShared(&g_unit_lock);
+    rec = g_unit_table[idx];
+    ReleaseSRWLockShared(&g_unit_lock);
+    if (unit_state(rec) != UNIT_VIEW) return 1;
+    *off = (unit_section(rec) << UNIT_PAGE_SHIFT) + (at - (base + idx * UNIT_BYTES));
+    return 0;
+}
 
 /* Split one unit out of a larger placeholder, so a replace can take exactly one unit */
 static int split_placeholder_unit(u8* unit) {

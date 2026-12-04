@@ -186,6 +186,15 @@ int main(void) {
         CHECK(!plat_vm_commit(base + 3 * UNIT_BYTES, 4096), "commit after the unmap failed");
         CHECK(base[3 * UNIT_BYTES] == 0, "the page is not zero after the unmap and commit");
 
+        printf("alias pool offset\n");
+        {
+            u64 off = ~0ull;
+            CHECK(plat_alias_offset(base + 4 * UNIT_BYTES + 0x123, &off) == 0 && off == UNIT_BYTES + 0x123,
+                  "unit 4's view offset is not one unit plus 0x123");
+            CHECK(plat_alias_offset(base, &off) == 1, "a placeholder unit is reported as a view");
+            CHECK(plat_alias_offset(base + 3 * UNIT_BYTES + 0x123, &off) == 1, "unit 3 is a view after the unmap");
+        }
+
         printf("alias pool free and zero\n");
         CHECK(!plat_alias_map(base + 11 * UNIT_BYTES, 2 * UNIT_BYTES, UNIT_BYTES), "map of unit 11 failed");
         memset(marker, 0xAB, sizeof marker);
