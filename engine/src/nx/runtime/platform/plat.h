@@ -67,6 +67,8 @@ i64 plat_tz_offset(void); /* local time minus UTC, in seconds */
    AArch64 distributions (mem.c). SNX_HOST_PAGE in the environment, a larger power of two up to 1 MiB, makes a host
    with smaller pages work in those, to test the larger pages' paths on any machine */
 u64 plat_vm_page(void);
+/* The unit that a pool view and a placeholder split use: 64 KiB on Windows, the host's page on POSIX */
+u64 plat_alias_unit(void);
 u8* plat_vm_reserve(u64 size); /* aligned to plat_vm_page, inaccessible until committed; NULL, the reason in errno */
 /* The process's address space now: what is mapped or reserved in all, and its largest free run between them, for a
    run that fails for want of it (a thread's stack, a mapping). Whether the system told it (Linux and

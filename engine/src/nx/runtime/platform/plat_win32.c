@@ -8,6 +8,7 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat_unit.h"
 #include <SDL3/SDL_thread.h>
 #include <errno.h>
 #include <io.h>
@@ -179,6 +180,34 @@ void plat_exit_now(int code) {
 static u8* g_ww_base;
 static u64 g_ww_size;
 
+/* The placeholder layout needs VirtualAlloc2 and MapViewOfFile3 (Windows 10 1803 on): the reservation is one
+   placeholder, split into WIN_UNIT units at their first commit, and g_unit_table keeps one record per unit (plat_unit.h) */
+#define WIN_UNIT UNIT_BYTES /* the unit of the placeholder layout */
+static u64* g_unit_table;
+static u64 g_unit_count;
+static int g_placeholder; /* the placeholder layout owns the reservation */
+static int g_unit_ww;      /* the placeholder units carry a write watch */
+static SRWLOCK g_unit_lock = SRWLOCK_INIT;
+
+typedef LPVOID(WINAPI* VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+typedef PVOID(WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
+                                        MEM_EXTENDED_PARAMETER*, ULONG);
+static VirtualAlloc2Fn g_virtual_alloc2;
+static MapViewOfFile3Fn g_map_view_of_file3;
+static int g_memory_apis_loaded;
+
+/* Find the two newer APIs by name, so the build needs no new import library (tests/win32_placeholder_probe.c did this) */
+static void load_memory_apis(void) {
+    HMODULE base;
+    if (g_memory_apis_loaded) return;
+    g_memory_apis_loaded = 1;
+    base = GetModuleHandleW(L"kernelbase.dll");
+    if (!base) base = LoadLibraryW(L"kernelbase.dll");
+    if (!base) return;
+    g_virtual_alloc2 = (VirtualAlloc2Fn)(void*)GetProcAddress(base, "VirtualAlloc2");
+    g_map_view_of_file3 = (MapViewOfFile3Fn)(void*)GetProcAddress(base, "MapViewOfFile3");
+}
+
 u64 plat_vm_page(void) {
     u64 page = 4096; /* VirtualAlloc commits and protects 4 KiB pages on every Windows system */
     const char* forced = getenv("SNX_HOST_PAGE");
@@ -187,6 +216,21 @@ u64 plat_vm_page(void) {
         if (v > page && v <= (1u << 20) && !(v & (v - 1))) page = v;
     }
     return page;
+}
+u64 plat_alias_unit(void) { return WIN_UNIT; }
+
+/* Split one unit out of a larger placeholder, so a replace can take exactly one unit */
+static int split_placeholder_unit(u8* unit) {
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery(unit, &info, sizeof info) != sizeof info) return -1;
+    if ((u8*)info.AllocationBase == unit && info.RegionSize == WIN_UNIT) return 0;
+    return VirtualFree(unit, WIN_UNIT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ? 0 : -1;
+}
+/* Replace one placeholder unit with a private allocation, watched for writes unless SNX_NO_WW is set */
+static void* replace_placeholder_unit(u8* unit) {
+    ULONG flags = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER;
+    if (g_unit_ww) flags |= MEM_WRITE_WATCH;
+    return g_virtual_alloc2(NULL, unit, WIN_UNIT, flags, PAGE_NOACCESS, NULL, 0);
 }
 /* VirtualAlloc places a reservation at its 64 KiB allocation granularity, which covers SNX_HOST_PAGE up to that */
 int plat_address_space(u64* mapped, u64* largest_free) {
@@ -211,6 +255,51 @@ int plat_address_space(u64* mapped, u64* largest_free) {
 }
 u8* plat_vm_reserve(u64 size) {
     void* p = NULL;
+    u64 rounded, units, table_bytes;
+    load_memory_apis();
+    if (g_virtual_alloc2 && g_map_view_of_file3) {
+        if (g_placeholder) {
+            errno = EBUSY;
+            WARN("memory: refused a second reservation: the placeholder reservation exists\n");
+            return NULL;
+        }
+        if (size > ~0ull - (WIN_UNIT - 1)) {
+            errno = ENOMEM;
+            WARN("memory: refused a reservation of %llu KB: the size overflows\n", (unsigned long long)(size >> 10));
+            return NULL;
+        }
+        rounded = (size + WIN_UNIT - 1) & ~(u64)(WIN_UNIT - 1);
+        p = g_virtual_alloc2(NULL, NULL, (SIZE_T)rounded, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+        if (!p) {
+            DWORD why = GetLastError();
+            errno = why == ERROR_NOT_ENOUGH_MEMORY || why == ERROR_COMMITMENT_LIMIT ? ENOMEM : EINVAL;
+            WARN("memory: could not reserve the placeholder of %llu KB (error %lu)\n",
+                 (unsigned long long)(rounded >> 10), (unsigned long)why);
+            return NULL;
+        }
+        units = rounded / WIN_UNIT;
+        table_bytes = units * sizeof *g_unit_table;
+        g_unit_table = (units > (u64)SIZE_MAX / sizeof *g_unit_table)
+                           ? NULL
+                           : VirtualAlloc(NULL, (SIZE_T)table_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!g_unit_table) {
+            DWORD why = GetLastError();
+            VirtualFree(p, 0, MEM_RELEASE);
+            errno = ENOMEM;
+            WARN("memory: could not allocate the unit table of %llu units (error %lu)\n",
+                 (unsigned long long)units, (unsigned long)why);
+            return NULL;
+        }
+        memset(g_unit_table, 0, (size_t)table_bytes); /* placeholder in every unit */
+        g_unit_ww = getenv("SNX_NO_WW") == NULL;
+        g_ww_base = (u8*)p;
+        g_ww_size = rounded;
+        g_unit_count = units;
+        g_placeholder = 1;
+        LOG("memory: %llu KB reserved as a placeholder in %llu units\n", (unsigned long long)(rounded >> 10),
+            (unsigned long long)units);
+        return (u8*)p;
+    }
     if (!getenv("SNX_NO_WW")) p = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
     if (p) {
         g_ww_base = (u8*)p; /* mem_init runs before any thread that scans */
@@ -238,33 +327,188 @@ u64 plat_page_faults(void) {
 }
 
 int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
-    void* pages[1024]; /* on the stack: two threads may scan at once */
-    u64 start, end, calls, i;
+    u64 start, end, first, last, i, k;
+    if (g_placeholder && !g_unit_ww) return -1;
     if (!g_ww_base || !size) return g_ww_base ? 0 : -1;
-    start = (u64)(uintptr_t)p & ~(u64)4095;
-    end = ((u64)(uintptr_t)p + size + 4095) & ~(u64)4095;
+    start = (u64)(uintptr_t)p & ~(u64)UNIT_PAGE_MASK;
+    end = ((u64)(uintptr_t)p + size + UNIT_PAGE_MASK) & ~(u64)UNIT_PAGE_MASK;
     if (start < (u64)(uintptr_t)g_ww_base || end > (u64)(uintptr_t)g_ww_base + g_ww_size) return -1;
-    /* each call reports and resets up to 1024 pages, so the range needs at most this many */
-    calls = (end - start) / (4u << 20) + 2;
-    for (i = 0; i < calls; i++) {
-        ULONG_PTR n = sizeof pages / sizeof *pages, k;
-        ULONG gran = 4096;
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)(uintptr_t)start, (SIZE_T)(end - start), pages, &n, &gran))
-            return -1;
-        for (k = 0; k < n; k++) cb((u8*)pages[k], gran);
-        if (n < sizeof pages / sizeof *pages) return 0;
+    if (!g_placeholder) {
+        void* pages[1024]; /* on the stack: two threads may scan at once */
+        u64 calls;
+        /* each call reports and resets up to 1024 pages, so the range needs at most this many */
+        calls = (end - start) / (4u << 20) + 2;
+        for (i = 0; i < calls; i++) {
+            ULONG_PTR n = sizeof pages / sizeof *pages;
+            ULONG gran = 4096;
+            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)(uintptr_t)start, (SIZE_T)(end - start), pages, &n,
+                              &gran))
+                return -1;
+            for (k = 0; k < n; k++) cb((u8*)pages[k], gran);
+            if (n < sizeof pages / sizeof *pages) return 0;
+        }
+        return -1; /* pages may be left unreported: the caller compares contents */
     }
-    return -1; /* pages may be left unreported: the caller compares contents */
+    first = (start - (u64)(uintptr_t)g_ww_base) / WIN_UNIT;
+    last = (end - 1 - (u64)(uintptr_t)g_ww_base) / WIN_UNIT;
+    if (last >= g_unit_count) return -1;
+    for (i = first; i <= last; i++) {
+        u64 unit = (u64)(uintptr_t)g_ww_base + i * WIN_UNIT;
+        u64 lo, hi;
+        void* pages[UNIT_PAGES]; /* on the stack: at most the unit's 4 KiB pages */
+        ULONG_PTR n;
+        ULONG gran = 4096;
+        AcquireSRWLockShared(&g_unit_lock);
+        if (unit_state(g_unit_table[i]) != UNIT_PRIVATE) {
+            ReleaseSRWLockShared(&g_unit_lock);
+            continue;
+        }
+        lo = start > unit ? start : unit;
+        hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
+        n = sizeof pages / sizeof *pages;
+        /* one call can't cross two allocations (error 87), so it stays inside this unit */
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)(uintptr_t)lo, (SIZE_T)(hi - lo), pages, &n, &gran)) {
+            ReleaseSRWLockShared(&g_unit_lock);
+            return -1;
+        }
+        ReleaseSRWLockShared(&g_unit_lock);
+        for (k = 0; k < n; k++) cb((u8*)pages[k], gran);
+    }
+    return 0;
+}
+
+/* Commit the pages of [start, end) that are inside the reservation, one unit at a time; the units keep their state */
+static int commit_units(u64 start, u64 end) {
+    u64 base = (u64)(uintptr_t)g_ww_base;
+    u64 first = (start - base) / WIN_UNIT, last = (end - 1 - base) / WIN_UNIT;
+    u64 count = last - first + 1;
+    u64* old = malloc((size_t)(count * sizeof *old));
+    u64 i, j, err_addr = 0, err_size = 0;
+    DWORD err = 0;
+    const char* stage = NULL;
+    if (!old) {
+        WARN("memory: could not record %llu units before a commit (out of memory)\n", (unsigned long long)count);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (i = first; i <= last; i++) {
+        u64 unit = base + i * WIN_UNIT;
+        u64 rec = g_unit_table[i], lo, hi, mask;
+        old[i - first] = rec;
+        if (unit_state(rec) == UNIT_PLACEHOLDER) {
+            if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
+                err = GetLastError();
+                stage = "split";
+                err_addr = unit;
+                err_size = WIN_UNIT;
+                goto rollback;
+            }
+            if (!replace_placeholder_unit((u8*)(uintptr_t)unit)) {
+                err = GetLastError();
+                stage = "replace";
+                err_addr = unit;
+                err_size = WIN_UNIT;
+                goto rollback;
+            }
+            rec = unit_set_state(rec, UNIT_PRIVATE);
+            g_unit_table[i] = rec;
+        }
+        lo = start > unit ? start : unit;
+        hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
+        mask = unit_range_pages(lo - unit, hi - lo);
+        if (mask && !VirtualAlloc((void*)(uintptr_t)lo, (SIZE_T)(hi - lo), MEM_COMMIT, PAGE_READWRITE)) {
+            err = GetLastError();
+            stage = "commit";
+            err_addr = lo;
+            err_size = hi - lo;
+            goto rollback;
+        }
+        g_unit_table[i] = unit_set_commit(g_unit_table[i], unit_commit(g_unit_table[i]) | mask);
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    free(old);
+    return 0;
+
+rollback:
+    for (j = first; j < i; j++) { /* the units that this call committed: undo only their new pages */
+        u64 unit = base + j * WIN_UNIT;
+        u64 lo = start > unit ? start : unit;
+        u64 hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
+        u64 mask = unit_range_pages(lo - unit, hi - lo);
+        u64 newly = mask & ~unit_commit(old[j - first]);
+        u64 page;
+        for (page = 0; page < UNIT_PAGES; page++)
+            if (newly & (1ull << page)) VirtualFree((void*)(uintptr_t)(unit + page * 4096), 4096, MEM_DECOMMIT);
+        g_unit_table[j] = unit_set_commit(g_unit_table[j], unit_commit(old[j - first]));
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    free(old);
+    WARN("memory: could not %s the unit at %p (%llu KB, error %lu)\n", stage, (void*)(uintptr_t)err_addr,
+         (unsigned long long)(err_size >> 10), (unsigned long)err);
+    return -1;
 }
 
 int plat_vm_commit(u8* p, u64 size) {
-    /* MEM_COMMIT charges the whole range to the commit limit at once */
-    if (VirtualAlloc(p, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) return 0;
-    WARN("memory: could not commit %llu KB (error %lu): out of memory or page file\n", (unsigned long long)(size >> 10),
-         (unsigned long)GetLastError());
-    return -1;
+    u64 start, end;
+    if (!g_placeholder) {
+        /* MEM_COMMIT charges the whole range to the commit limit at once */
+        if (VirtualAlloc(p, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) return 0;
+        WARN("memory: could not commit %llu KB (error %lu): out of memory or page file\n",
+             (unsigned long long)(size >> 10), (unsigned long)GetLastError());
+        return -1;
+    }
+    if (!size) return 0;
+    start = (u64)(uintptr_t)p & ~(u64)UNIT_PAGE_MASK;
+    end = ((u64)(uintptr_t)p + size + UNIT_PAGE_MASK) & ~(u64)UNIT_PAGE_MASK;
+    if (start < (u64)(uintptr_t)g_ww_base || end > (u64)(uintptr_t)g_ww_base + g_ww_size) {
+        WARN("memory: refused to commit a range outside the reservation\n");
+        return -1;
+    }
+    return commit_units(start, end);
 }
-void plat_vm_decommit(u8* p, u64 size) { VirtualFree(p, (SIZE_T)size, MEM_DECOMMIT); }
+
+void plat_vm_decommit(u8* p, u64 size) {
+    u64 base, start, end, first, last, i, err_addr = 0, err_size = 0;
+    int failed = 0;
+    DWORD err = 0;
+    if (!g_placeholder) {
+        VirtualFree(p, (SIZE_T)size, MEM_DECOMMIT);
+        return;
+    }
+    if (!size) return;
+    base = (u64)(uintptr_t)g_ww_base;
+    start = (u64)(uintptr_t)p & ~(u64)UNIT_PAGE_MASK;
+    end = ((u64)(uintptr_t)p + size + UNIT_PAGE_MASK) & ~(u64)UNIT_PAGE_MASK;
+    if (start < base || end > base + g_ww_size) {
+        WARN("memory: refused to decommit a range outside the reservation\n");
+        return;
+    }
+    first = (start - base) / WIN_UNIT;
+    last = (end - 1 - base) / WIN_UNIT;
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (i = first; i <= last; i++) {
+        u64 unit = base + i * WIN_UNIT;
+        u64 rec = g_unit_table[i], lo, hi, mask;
+        if (unit_state(rec) != UNIT_PRIVATE) continue; /* the unit stays private even with an empty mask */
+        lo = start > unit ? start : unit;
+        hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
+        mask = unit_range_pages(lo - unit, hi - lo);
+        if (!VirtualFree((void*)(uintptr_t)lo, (SIZE_T)(hi - lo), MEM_DECOMMIT)) {
+            if (!failed) {
+                failed = 1;
+                err = GetLastError();
+                err_addr = lo;
+                err_size = hi - lo;
+            }
+            continue;
+        }
+        g_unit_table[i] = unit_set_commit(rec, unit_commit(rec) & ~mask);
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    if (failed)
+        WARN("memory: could not decommit the unit at %p (%llu KB, error %lu)\n", (void*)(uintptr_t)err_addr,
+             (unsigned long long)(err_size >> 10), (unsigned long)err);
+}
 
 /* No alias pool yet: views of the same pages need the reservation made of placeholders (VirtualAlloc2 and
    MapViewOfFile3, Windows 10 1803), and whether the write watch survives that is untested. mem.c copies instead */
