@@ -350,6 +350,19 @@ int main(void) {
     check(!fake_has(0x11000), "a page with no open entry is not guarded at the end");
     check(readwatch_fault(0x11000000ull, 0, 1) == RW_FAULT_DONE, "the page's record is gone after the end");
 
+    /* a page record stays while the runtime's bracket is open, also after its last entry closed: an arm during
+       the pause adds the entry without a guard, and the end guards the page */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x16000000ull, 0x100, RW_XFB);
+    readwatch_runtime_begin(0x16000000ull, 0x100);
+    readwatch_rewrite(0x16000000ull, 0x100);
+    readwatch_arm(0x16000040ull, 0x10, RW_XFB);
+    check(!fake_has(0x16000), "an arm on a paused page guards nothing");
+    readwatch_runtime_end(0x16000000ull, 0x100);
+    check(fake_has(0x16000), "the end guards the page the record kept");
+    check(open_count() == 1, "the armed entry is open after the end");
+
     /* nested brackets on one page: each end keeps the guard off until the last */
     fake_clear();
     readwatch_reset();
