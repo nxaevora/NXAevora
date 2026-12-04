@@ -11,12 +11,22 @@
 enum { RW_XFB, RW_DRAW_STORAGE, RW_DISPATCH, RW_ATLAS, RW_OTHER, RW_N };
 
 #define READWATCH_ENTRIES 8192u /* the open landed results the table holds; a landing past it counts ignored */
+#define READWATCH_PAGES 16384u  /* the page records of the page table: open addressed, no tombstone */
+#define READWATCH_PAGE_ENTRIES 64u /* the open entries one page record holds */
+#define READWATCH_STEP_PAGES 4u    /* the pages one thread re-guards after one instruction */
 #define READWATCH_WINDOW 600u   /* the presents between two perf-read lines */
 #define READWATCH_PAGE_SIZE 4096u
 #define READWATCH_LINE_SIZE 1024u
 
 extern int g_readwatch_on;   /* 1 with SNX_ARCEUS_PERF_READ=1 on Windows, else 0 */
 extern int g_readwatch_bind; /* the kind of the output a maker makes now, RW_OTHER when none */
+
+/* what a guard fault was: not ours, handled with no re-guard, or handled and the page re-guards after one instruction */
+typedef enum ReadWatchFault {
+    RW_FAULT_NOT_OURS = 0,
+    RW_FAULT_DONE,
+    RW_FAULT_STEP
+} ReadWatchFault;
 
 void readwatch_start(int on);        /* the switch's start: the handler, the Windows check */
 void readwatch_bind(int kind);       /* a maker: the kind of the result it makes next */
@@ -27,7 +37,8 @@ void readwatch_skip(uint64_t size, unsigned kind);               /* a result the
 void readwatch_host_access(uint64_t addr, uint64_t size);        /* a host OS call into guest CPU memory */
 void readwatch_present(void);        /* one present: the line every READWATCH_WINDOW of them */
 size_t readwatch_line(char* out, size_t size); /* the line now, then the window's counts start again */
-int readwatch_fault(uint64_t addr, int is_write, int runtime); /* 1 when the fault was ours */
+ReadWatchFault readwatch_fault(uint64_t addr, int is_write, int runtime); /* what a guard fault was */
+int readwatch_step(void); /* the Windows handler's single step: guard the thread's pending pages again, 1 if any */
 
 /* the backend: guard or unguard one 4 KiB guest page, named by its page NUMBER (guest CPU address >> 12); arm
    returns 0 on failure (readwatch.c: Windows) */
