@@ -198,10 +198,14 @@ typedef PVOID(WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, 
                                         MEM_EXTENDED_PARAMETER*, ULONG);
 typedef BOOL(WINAPI* UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
 typedef DWORD(WINAPI* DiscardVirtualMemoryFn)(PVOID, SIZE_T);
+typedef BOOL(WINAPI* WaitOnAddressFn)(volatile VOID*, PVOID, SIZE_T, DWORD);
+typedef VOID(WINAPI* WakeByAddressAllFn)(PVOID);
 static VirtualAlloc2Fn g_virtual_alloc2;
 static MapViewOfFile3Fn g_map_view_of_file3;
 static UnmapViewOfFile2Fn g_unmap_view_of_file2;
 static DiscardVirtualMemoryFn g_discard_virtual_memory;
+static WaitOnAddressFn g_wait_on_address;
+static WakeByAddressAllFn g_wake_by_address_all;
 static int g_memory_apis_loaded;
 
 /* Find a newer API by name in kernelbase.dll, then kernel32.dll, so the build needs no new import library */
@@ -223,6 +227,8 @@ static void load_memory_apis(void) {
     g_map_view_of_file3 = (MapViewOfFile3Fn)(void*)load_module_proc(base, kernel, "MapViewOfFile3");
     g_unmap_view_of_file2 = (UnmapViewOfFile2Fn)(void*)load_module_proc(base, kernel, "UnmapViewOfFile2");
     g_discard_virtual_memory = (DiscardVirtualMemoryFn)(void*)load_module_proc(base, kernel, "DiscardVirtualMemory");
+    g_wait_on_address = (WaitOnAddressFn)(void*)load_module_proc(base, kernel, "WaitOnAddress");
+    g_wake_by_address_all = (WakeByAddressAllFn)(void*)load_module_proc(base, kernel, "WakeByAddressAll");
 }
 
 u64 plat_vm_page(void) {
@@ -495,6 +501,7 @@ static int commit_units(u64 start, u64 end) {
         u64 unit = base + i * WIN_UNIT;
         u64 rec = g_unit_table[i], lo, hi, mask;
         old[i - first] = rec;
+        if (unit_state(rec) == UNIT_VIEW) continue; /* a view is committed whole, and a trap on it stays */
         if (unit_state(rec) == UNIT_PLACEHOLDER) {
             if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
                 err = GetLastError();
@@ -715,6 +722,7 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
                 goto rollback;
             }
             rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+            rec = unit_set_armed(rec, 0);
             g_unit_table[idx] = rec;
         } else if (state == UNIT_VIEW) {
             if (!g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER)) {
@@ -725,6 +733,7 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
             free(g_unit_hash[idx]);
             g_unit_hash[idx] = NULL;
             rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+            rec = unit_set_armed(rec, 0);
             g_unit_table[idx] = rec;
         } else if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
             /* a replace needs a placeholder of exactly the view's size */
@@ -741,6 +750,7 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
         rec = unit_set_state(rec, UNIT_VIEW);
         rec = unit_set_commit(rec, (1ull << UNIT_PAGES) - 1);
         rec = unit_set_section(rec, (off + i * UNIT_BYTES) >> UNIT_PAGE_SHIFT);
+        rec = unit_set_armed(rec, 0);
         g_unit_table[idx] = rec;
         mapped = i + 1;
         if (!VirtualAlloc((void*)(uintptr_t)unit, UNIT_BYTES, MEM_COMMIT, PAGE_READWRITE)) {
@@ -768,7 +778,8 @@ rollback:
         free(g_unit_hash[idx]);
         g_unit_hash[idx] = NULL;
         g_unit_table[idx] =
-            unit_set_section(unit_set_commit(unit_set_state(g_unit_table[idx], UNIT_PLACEHOLDER), 0), 0);
+            unit_set_armed(unit_set_section(unit_set_commit(unit_set_state(g_unit_table[idx], UNIT_PLACEHOLDER), 0), 0),
+                           0);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     for (i = 0; i < count; i++) free(hashes[i]);
@@ -799,6 +810,7 @@ int plat_alias_unmap(u8* p, u64 size) {
             return -1;
         }
         rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
+        rec = unit_set_armed(rec, 0);
         g_unit_table[idx] = rec;
         free(g_unit_hash[idx]);
         g_unit_hash[idx] = NULL;
@@ -897,36 +909,391 @@ void plat_alias_host_free(u8* p, u64 size) {
 /* the whole pool, mapped once outside the reservation; NULL without a pool */
 u8* plat_alias_mirror(void) { return g_alias_mirror; }
 u32 plat_tid(void) { return (u32)GetCurrentThreadId(); }
+/* ---- traps: an armed pool page faults on any access; one service thread answers it through fault, and a write to a
+   frozen page waits in the handler for the thaw */
+#define TRAP_SLOTS 64u /* faulting threads parked at once, so the handler never allocates */
+#define TRAP_PAGE_BYTES (UNIT_BYTES / UNIT_PAGES)
+
+typedef struct {
+    volatile LONG state; /* 0 free, 1 queued, 2 being answered */
+    volatile LONG ready; /* 1 once its fields are written: the service claims only a ready slot */
+    u8* page;
+    int write;
+    u32 tid;
+    u32 infault; /* g_infault index plus one, 0 when none */
+    HANDLE done;
+} TrapSlot;
+
+static void (*g_trap_fault)(u8* p, int write, u32 tid);
+static TrapSlot g_trap_slots[TRAP_SLOTS];
+static volatile u32 g_infault[TRAP_SLOTS];
+static HANDLE g_trap_free; /* a count for each free slot */
+static HANDLE g_trap_work; /* a count for each queued fault */
+static u32 g_trap_service_tid;
+static PVOID g_trap_veh;
+static u8 *g_frz_lo, *g_frz_hi;
+static volatile LONG g_frozen;
+static __thread u8* t_frz_retried; /* an address a thawed write was let go again at once */
+static __thread u64 t_trap_retried; /* an address a fault was let go again at once after its page became accessible */
+
+/* the table entry a tid waits in: 0 when none is free, which one entry per slot prevents */
+static u32 infault_add(u32 tid) {
+    u32 i;
+    if (!tid) return 0;
+    for (i = 0; i < (u32)TRAP_SLOTS; i++) {
+        u32 none = 0;
+        if (__atomic_compare_exchange_n(&g_infault[i], &none, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return i + 1;
+    }
+    return 0;
+}
+static void infault_del(u32 slot) {
+    if (slot) __atomic_store_n(&g_infault[slot - 1], 0, __ATOMIC_RELEASE);
+}
 int plat_thread_in_fault(u32 tid) {
-    (void)tid;
-    return -1; /* no traps here */
+    u32 i;
+    for (i = 0; i < (u32)TRAP_SLOTS; i++) {
+        u32 v = __atomic_load_n(&g_infault[i], __ATOMIC_ACQUIRE);
+        if (v && v == tid) return 1;
+    }
+    return 0;
 }
 void plat_dump_fault_thread(u32 tid) {
     WARN("ownership-fault: host context unavailable for thread %u on this platform\n", tid);
 }
-int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
-    (void)fault;
-    return -1;
+
+/* whether the armed mask of the page's unit holds its bit; the handler reads the record without g_unit_lock */
+static int trap_page_armed(u8* page) {
+    u64 base, at, idx, rec, mask, bit;
+    if (!g_unit_table || !g_ww_base) return 0;
+    base = (u64)(uintptr_t)g_ww_base;
+    at = (u64)(uintptr_t)page;
+    if (at < base) return 0;
+    idx = unit_index(base, at);
+    if (idx >= g_unit_count) return 0;
+    rec = __atomic_load_n(&g_unit_table[idx], __ATOMIC_ACQUIRE);
+    if (unit_state(rec) != UNIT_VIEW) return 0;
+    mask = unit_armed(rec);
+    if (!mask) return 0;
+    bit = 1ull << ((at - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
+    return (mask & bit) != 0;
 }
+
+/* 1 when protect allows an access of the given kind; the guard and the cache modifier bits grant no right */
+static int trap_access_allowed(DWORD protect, int write) {
+    switch (protect & ~(DWORD)(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) {
+    case PAGE_READONLY:
+    case PAGE_EXECUTE_READ:
+        return !write;
+    case PAGE_READWRITE:
+    case PAGE_WRITECOPY:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 1 when the write at a may go on: it waited for the thaw, or lies in the range the freeze kept from an earlier run. A
+   write that faults again at the same address after the thaw is not the freeze's */
+static int freeze_retry(u64 a) {
+    u8* lo = __atomic_load_n(&g_frz_lo, __ATOMIC_ACQUIRE);
+    LONG one = 1;
+    if (!lo) return 0;
+    if ((u8*)(uintptr_t)a < lo || (u8*)(uintptr_t)a >= __atomic_load_n(&g_frz_hi, __ATOMIC_ACQUIRE)) {
+        if (t_frz_retried == (u8*)(uintptr_t)a) return 0;
+        t_frz_retried = (u8*)(uintptr_t)a;
+        return 1;
+    }
+    if (!__atomic_load_n(&g_frozen, __ATOMIC_SEQ_CST)) {
+        if (t_frz_retried == (u8*)(uintptr_t)a) return 0;
+        t_frz_retried = (u8*)(uintptr_t)a;
+        return 1;
+    }
+    t_frz_retried = NULL;
+    while (__atomic_load_n(&g_frozen, __ATOMIC_SEQ_CST)) {
+        if (!g_wait_on_address) break;
+        g_wait_on_address((PVOID)&g_frozen, &one, sizeof one, INFINITE);
+    }
+    return 1;
+}
+
+/* the service thread: own_fault, as the POSIX trap thread calls it */
+static DWORD WINAPI trap_service(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        int i;
+        WaitForSingleObject(g_trap_work, INFINITE);
+        for (;;) {
+            TrapSlot* s = NULL;
+            for (i = 0; i < (int)TRAP_SLOTS; i++)
+                if (__atomic_load_n(&g_trap_slots[i].ready, __ATOMIC_ACQUIRE) &&
+                    InterlockedCompareExchange(&g_trap_slots[i].state, 2, 1) == 1) {
+                    s = &g_trap_slots[i];
+                    break;
+                }
+            if (!s) break;
+            g_trap_fault(s->page, s->write, s->tid);
+            SetEvent(s->done);
+        }
+    }
+}
+
+/* The vectored handler: only an access to the reservation is ours. It calls no allocator and takes no lock; a fault of
+   the service thread is a runtime bug and goes to the crash path. A fault on a page that was armed when it rose, but is
+   accessible and disarmed by the time the handler reads the mask (a continue and disarm of an arm/unmap race), goes on
+   once: the access is valid, and a real bad access still fails the check */
+static LONG WINAPI trap_handler(EXCEPTION_POINTERS* e) {
+    EXCEPTION_RECORD* r = e->ExceptionRecord;
+    u64 a;
+    u8* page;
+    u32 tid, i, slot = 0;
+    int write;
+    TrapSlot* s = NULL;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    if (r->ExceptionInformation[0] != 0 && r->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    write = (int)r->ExceptionInformation[0];
+    a = (u64)r->ExceptionInformation[1];
+    if (!g_ww_base || a < (u64)(uintptr_t)g_ww_base || a >= (u64)(uintptr_t)g_ww_base + g_ww_size)
+        return EXCEPTION_CONTINUE_SEARCH;
+    tid = (u32)GetCurrentThreadId();
+    if (tid == g_trap_service_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (write && freeze_retry(a)) return EXCEPTION_CONTINUE_EXECUTION;
+    page = (u8*)(uintptr_t)(a & ~(u64)(TRAP_PAGE_BYTES - 1));
+    if (!trap_page_armed(page)) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (t_trap_retried == a) return EXCEPTION_CONTINUE_SEARCH;
+        if (VirtualQuery((void*)(uintptr_t)a, &mi, sizeof mi) != sizeof mi || mi.State != MEM_COMMIT ||
+            !trap_access_allowed(mi.Protect, write))
+            return EXCEPTION_CONTINUE_SEARCH;
+        t_trap_retried = a;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    WaitForSingleObject(g_trap_free, INFINITE);
+    for (i = 0; i < (u32)TRAP_SLOTS; i++)
+        if (InterlockedCompareExchange(&g_trap_slots[i].state, 1, 0) == 0) {
+            s = &g_trap_slots[i];
+            slot = i + 1;
+            break;
+        }
+    if (!slot) { /* the free count promised one slot */
+        ReleaseSemaphore(g_trap_free, 1, NULL);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    s->page = page;
+    s->write = write;
+    s->tid = tid;
+    s->infault = infault_add(tid);
+    __atomic_store_n(&s->ready, 1, __ATOMIC_RELEASE);
+    ReleaseSemaphore(g_trap_work, 1, NULL);
+    t_trap_retried = 0;
+    WaitForSingleObject(s->done, INFINITE);
+    infault_del(s->infault);
+    __atomic_store_n(&s->ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->state, 0, __ATOMIC_RELEASE);
+    ReleaseSemaphore(g_trap_free, 1, NULL);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
+    DWORD tid = 0;
+    HANDLE th;
+    u32 i;
+    if (g_trap_veh) return -1;
+    load_memory_apis();
+    if (!fault || !g_placeholder || !g_unit_table || !g_alias_mirror) {
+        WARN("memory: refused traps: no fault callback, pool or placeholder reservation\n");
+        return -1;
+    }
+    for (i = 0; i < (u32)TRAP_SLOTS; i++) {
+        g_trap_slots[i].state = 0;
+        g_trap_slots[i].ready = 0;
+        g_trap_slots[i].done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!g_trap_slots[i].done) {
+            DWORD err = GetLastError();
+            while (i) CloseHandle(g_trap_slots[--i].done);
+            WARN("memory: could not create trap event %u (error %lu)\n", (unsigned)i, (unsigned long)err);
+            return -1;
+        }
+    }
+    g_trap_free = CreateSemaphoreW(NULL, (LONG)TRAP_SLOTS, (LONG)TRAP_SLOTS, NULL);
+    g_trap_work = CreateSemaphoreW(NULL, 0, (LONG)TRAP_SLOTS, NULL);
+    if (!g_trap_free || !g_trap_work) {
+        DWORD err = GetLastError();
+        for (i = 0; i < (u32)TRAP_SLOTS; i++) CloseHandle(g_trap_slots[i].done);
+        if (g_trap_free) CloseHandle(g_trap_free);
+        if (g_trap_work) CloseHandle(g_trap_work);
+        g_trap_free = g_trap_work = NULL;
+        WARN("memory: could not create the trap semaphores (error %lu)\n", (unsigned long)err);
+        return -1;
+    }
+    g_trap_fault = fault;
+    th = CreateThread(NULL, 0, trap_service, NULL, 0, &tid);
+    if (!th) {
+        DWORD err = GetLastError();
+        for (i = 0; i < (u32)TRAP_SLOTS; i++) CloseHandle(g_trap_slots[i].done);
+        CloseHandle(g_trap_free);
+        CloseHandle(g_trap_work);
+        g_trap_free = g_trap_work = NULL;
+        WARN("memory: could not start the trap service thread (error %lu)\n", (unsigned long)err);
+        return -1;
+    }
+    g_trap_service_tid = (u32)tid;
+    CloseHandle(th);
+    g_trap_veh = AddVectoredExceptionHandler(1, trap_handler);
+    if (!g_trap_veh) {
+        DWORD err = GetLastError();
+        WARN("memory: could not add the trap handler (error %lu)\n", (unsigned long)err);
+        return -1;
+    }
+    LOG("memory: traps ready in %u slots\n", (unsigned)TRAP_SLOTS);
+    return 0;
+}
+
+/* the unit of at, clamped to the range end */
+static u64 trap_range_hi(u64 at, u64 end) {
+    u64 hi = (at & ~(u64)(UNIT_BYTES - 1)) + UNIT_BYTES;
+    return hi < end ? hi : end;
+}
+/* change the protection of [p, p+size), one unit at a time: VirtualProtect refuses a range over two placeholder
+   replacements */
+static int trap_protect(u8* p, u64 size, DWORD prot) {
+    u64 at = (u64)(uintptr_t)p, end = at + size;
+    while (at < end) {
+        u64 hi = trap_range_hi(at, end);
+        DWORD old;
+        if (!VirtualProtect((void*)(uintptr_t)at, (SIZE_T)(hi - at), prot, &old)) {
+            DWORD err = GetLastError();
+            WARN("memory: could not protect %llu KB at %p (error %lu)\n", (unsigned long long)((hi - at) >> 10),
+                 (void*)(uintptr_t)at, (unsigned long)err);
+            return -1;
+        }
+        at = hi;
+    }
+    return 0;
+}
+
 int plat_trap_arm(u8* p, u64 size) {
-    (void)p;
-    (void)size;
-    return -1;
+    u64 base, at, end, a;
+    if (!g_unit_table || !p || !size || ((uint64_t)(uintptr_t)p & (TRAP_PAGE_BYTES - 1)) ||
+        (size & (TRAP_PAGE_BYTES - 1))) {
+        WARN("memory: refused to arm %llu bytes at %p: not whole pages\n", (unsigned long long)size, (void*)p);
+        return -1;
+    }
+    base = (u64)(uintptr_t)g_ww_base;
+    at = (u64)(uintptr_t)p;
+    end = at + size;
+    if (!g_ww_base || at < base || end < at || end > base + g_ww_size) {
+        WARN("memory: refused to arm %llu KB at %p: outside the reservation\n", (unsigned long long)(size >> 10),
+             (void*)p);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (a = at; a < end; a += TRAP_PAGE_BYTES) {
+        u64 idx = unit_index(base, a);
+        if (idx >= g_unit_count || unit_state(g_unit_table[idx]) != UNIT_VIEW) {
+            ReleaseSRWLockExclusive(&g_unit_lock);
+            WARN("memory: refused to arm %llu KB at %p: a unit is not a pool view\n", (unsigned long long)(size >> 10),
+                 (void*)p);
+            return -1;
+        }
+    }
+    /* the mask before the protection: a fault sees the page armed as soon as it is inaccessible */
+    for (a = at; a < end; a += TRAP_PAGE_BYTES) {
+        u64 idx = unit_index(base, a);
+        u64 rec = g_unit_table[idx];
+        u64 bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
+        g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) | bit);
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
+    if (trap_protect(p, size, PAGE_NOACCESS)) {
+        AcquireSRWLockExclusive(&g_unit_lock);
+        for (a = at; a < end; a += TRAP_PAGE_BYTES) {
+            u64 idx = unit_index(base, a);
+            u64 rec = g_unit_table[idx];
+            u64 bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
+            g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) & ~bit);
+        }
+        ReleaseSRWLockExclusive(&g_unit_lock);
+        return -1;
+    }
+    return 0;
 }
 int plat_trap_continue(u8* p, u64 size) {
-    (void)p;
-    (void)size;
-    return -1;
+    if (!p || !size || ((uint64_t)(uintptr_t)p & (TRAP_PAGE_BYTES - 1)) || (size & (TRAP_PAGE_BYTES - 1))) {
+        WARN("memory: refused to let go %llu bytes at %p: not whole pages\n", (unsigned long long)size, (void*)p);
+        return -1;
+    }
+    return trap_protect(p, size, PAGE_READWRITE);
 }
 void plat_trap_disarm(u8* p, u64 size) {
-    (void)p;
-    (void)size;
+    u64 base, at, end, a;
+    if (!p || !size || ((uint64_t)(uintptr_t)p & (TRAP_PAGE_BYTES - 1)) || (size & (TRAP_PAGE_BYTES - 1))) {
+        WARN("memory: refused to disarm %llu bytes at %p: not whole pages\n", (unsigned long long)size, (void*)p);
+        return;
+    }
+    if (trap_protect(p, size, PAGE_READWRITE)) return;
+    if (!g_unit_table || !g_ww_base) return;
+    base = (u64)(uintptr_t)g_ww_base;
+    at = (u64)(uintptr_t)p;
+    end = at + size;
+    if (at < base || end < at || end > base + g_ww_size) return;
+    AcquireSRWLockExclusive(&g_unit_lock);
+    for (a = at; a < end; a += TRAP_PAGE_BYTES) {
+        u64 idx = unit_index(base, a);
+        u64 rec, bit;
+        if (idx >= g_unit_count) continue;
+        rec = g_unit_table[idx];
+        if (unit_state(rec) != UNIT_VIEW) continue;
+        bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
+        g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) & ~bit);
+    }
+    ReleaseSRWLockExclusive(&g_unit_lock);
 }
+
+/* the freeze: the range is recorded and its committed, accessible pages are read only; a write waits for the thaw.
+   Armed (PAGE_NOACCESS) and uncommitted pages are left as they are */
 void plat_freeze(u8* p, u64 size) {
-    (void)p;
-    (void)size;
+    u64 at, end;
+    int said = 0;
+    if (!p || !size || ((uint64_t)(uintptr_t)p & (TRAP_PAGE_BYTES - 1)) || (size & (TRAP_PAGE_BYTES - 1))) {
+        WARN("memory: refused to freeze %llu bytes at %p: not whole pages\n", (unsigned long long)size, (void*)p);
+        return;
+    }
+    __atomic_store_n(&g_frz_hi, p + size, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_frz_lo, p, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_frozen, 1, __ATOMIC_SEQ_CST);
+    at = (u64)(uintptr_t)p;
+    end = at + size;
+    for (; at < end; at += TRAP_PAGE_BYTES) {
+        MEMORY_BASIC_INFORMATION info;
+        DWORD old;
+        if (VirtualQuery((void*)(uintptr_t)at, &info, sizeof info) != sizeof info) continue;
+        if (info.State != MEM_COMMIT || (info.Protect & 0xff) == PAGE_NOACCESS) continue;
+        if (!VirtualProtect((void*)(uintptr_t)at, TRAP_PAGE_BYTES, PAGE_READONLY, &old) && !said) {
+            said = 1;
+            WARN("memory: could not freeze the page at %p (error %lu)\n", (void*)(uintptr_t)at,
+                 (unsigned long)GetLastError());
+        }
+    }
 }
-void plat_thaw(void) {}
+void plat_thaw(void) {
+    u64 at, end;
+    if (g_frz_lo) {
+        at = (u64)(uintptr_t)g_frz_lo;
+        end = (u64)(uintptr_t)g_frz_hi;
+        for (; at < end; at += TRAP_PAGE_BYTES) {
+            MEMORY_BASIC_INFORMATION info;
+            DWORD old;
+            if (VirtualQuery((void*)(uintptr_t)at, &info, sizeof info) != sizeof info) continue;
+            if (info.State != MEM_COMMIT || (info.Protect & 0xff) != PAGE_READONLY) continue;
+            VirtualProtect((void*)(uintptr_t)at, TRAP_PAGE_BYTES, PAGE_READWRITE, &old);
+        }
+    }
+    __atomic_store_n(&g_frozen, 0, __ATOMIC_SEQ_CST);
+    if (g_wake_by_address_all) g_wake_by_address_all((PVOID)&g_frozen);
+}
 
 /* ================================================================ environment */
 int plat_setenv(const char* name, const char* value) { return _putenv_s(name, value) ? -1 : 0; }

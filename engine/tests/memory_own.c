@@ -11,18 +11,22 @@
 #include "nx/memory/own.h"
 #include "nx/runtime/platform/plat.h"
 #include <errno.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <pthread.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
-#include <unistd.h>
 
 static unsigned checks;
 static int diagnostic_log;
@@ -62,6 +66,10 @@ void crash_report(void* host_pc, void* fault, int sig) {
     (void)fault;
     (void)sig;
 }
+#if defined(_WIN32)
+/* the profiler is not part of this test: plat_win32.c tells it of a thread */
+void plat_prof_add_thread(HANDLE h) { (void)h; }
+#endif
 /* the renderer's side of host memory changes: nothing to land here */
 void (*g_gpu_mapping_begin)(u64, u64, int);
 void (*g_gpu_mapping_end)(void);
@@ -95,9 +103,15 @@ static void release(void* res) {
 }
 static u32 busy_tid(void) { return g_busy_tid; }
 /* the producer's lock: recursive, as the renderer's */
+#if defined(_WIN32)
+static CRITICAL_SECTION g_producer;
+static void producer_lock(void) { EnterCriticalSection(&g_producer); }
+static void producer_unlock(void) { LeaveCriticalSection(&g_producer); }
+#else
 static pthread_mutex_t g_producer;
 static void producer_lock(void) { pthread_mutex_lock(&g_producer); }
 static void producer_unlock(void) { pthread_mutex_unlock(&g_producer); }
+#endif
 /* r's references once no landing is under way: a landing holds the producer's lock from before it cuts its entries
    until it has released them, so a thread it let go, or an own_acquire that found the entries cut already, can come
    back before the release */
@@ -190,33 +204,73 @@ static void* hammer(void* arg) {
     }
     return NULL;
 }
+#if defined(_WIN32)
+static DWORD WINAPI hammer_thread(LPVOID arg) { hammer(arg); return 0; }
+#endif
 static void test_freeze(void) {
-    u64 a = region(R0 + 0x100000, 0x80000), i;
+#if defined(_WIN32)
+    u64 stride = plat_alias_unit(); /* a whole unit: each trial a first move into the pool */
+#else
+    u64 stride = 0x4000; /* two pages, and two more before the next trial */
+#endif
+    u64 a = region(R0 + 0x100000, 32 * stride), i;
     Res* r = res_new(0x100, 0x40);
     for (i = 0; i < 32; i++) {
+#if defined(_WIN32)
+        HANDLE t;
+#else
         pthread_t t;
+#endif
         u32 k, v;
-        u64 pages = a + i * 0x4000; /* two pages, each trial a first move into the pool */
+        u64 pages = a + i * stride;
         g_hammer = pages;
         g_progress = 0;
+#if defined(_WIN32)
+        t = CreateThread(NULL, 0, hammer_thread, NULL, 0, NULL);
+        CHECK(t != NULL);
+#else
         pthread_create(&t, NULL, hammer, NULL);
+#endif
         /* on the owner's page (the second, the one that moves), early on it */
         while (__atomic_load_n(&g_progress, __ATOMIC_ACQUIRE) < 1024 + 64) {
         }
         CHECK(own_begin(pages + 0x2000 - 0x100, 0x100, r, 0) == 0);
+#if defined(_WIN32)
+        CHECK(WaitForSingleObject(t, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(t);
+#else
         pthread_join(t, NULL);
+#endif
         for (k = 0; k < SLOTS; k++) {
             memcpy(&v, GP(pages + 4ull * k), 4);
             CHECK(v == k + 1);
         }
         CHECK(GP(pages + 0x1F00)[0] == 0x40); /* and the owner's bytes */
     }
-    CHECK(mem_unmap(a, 0x80000) == 0 && refs(r) == 0);
+    CHECK(mem_unmap(a, 32 * stride) == 0 && refs(r) == 0);
     res_free(r);
 }
 
 /* the kernel can't fault owned memory in: a system call fails until the range is acquired */
 static void test_syscall(void) {
+#if defined(_WIN32)
+    u64 a = region(R0 + 0x200000, plat_alias_unit());
+    Res* r = res_new(0x1000, 0x30);
+    HANDLE read_end, write_end;
+    DWORD got = 0, put = 0;
+    u8 buf[16];
+    CHECK(CreatePipe(&read_end, &write_end, NULL, 0) != 0);
+    CHECK(own_begin(a + 0x1000, 0x1000, r, 0) == 0);
+    SetLastError(0);
+    CHECK(!WriteFile(write_end, GP(a + 0x1000), 16, &put, NULL) && GetLastError() == ERROR_NOACCESS);
+    own_acquire(a + 0x1000, 16);
+    CHECK(WriteFile(write_end, GP(a + 0x1000), 16, &put, NULL) && put == 16);
+    CHECK(ReadFile(read_end, buf, 16, &got, NULL) && got == 16 && buf[0] == 0x30 && buf[15] == 0x3F);
+    CloseHandle(read_end);
+    CloseHandle(write_end);
+    CHECK(mem_unmap(a, plat_alias_unit()) == 0);
+    res_free(r);
+#else
     u64 a = region(R0 + 0x200000, 0x4000);
     Res* r = res_new(0x1000, 0x30);
     int fd[2];
@@ -231,8 +285,10 @@ static void test_syscall(void) {
     close(fd[1]);
     CHECK(mem_unmap(a, 0x4000) == 0);
     res_free(r);
+#endif
 }
 
+#if !defined(_WIN32)
 /* dropping and unmapping let go without landing */
 static void test_drop(void) {
     u64 a = region(R0 + 0x300000, 0x4000);
@@ -268,24 +324,31 @@ static void test_stage(void) {
     CHECK(mem_unmap(a, 0x4000) == 0 && refs(r) == 0);
     res_free(r);
 }
+#endif
 
 /* a second mapping of owned memory lands it first: owned memory has one */
 static void test_view(void) {
-    u64 a = region(R0 + 0x400000, 0x4000), v = STACK_BASE + 0x100000;
+#if defined(_WIN32)
+    u64 size = plat_alias_unit();
+#else
+    u64 size = 0x4000;
+#endif
+    u64 a = region(R0 + 0x400000, size), v = (STACK_BASE + 0x100000) & ~(size - 1);
     Res* r = res_new(0x1000, 0x90);
     int lands = g_lands;
     CHECK(own_begin(a + 0x1000, 0x1000, r, 0) == 0);
-    CHECK(mem_alias_begin(a, 0x4000) == 0);
-    CHECK(mem_alias_map(v, a, 0x4000, MS_STACK, PERM_RW) == 0);
+    CHECK(mem_alias_begin(a, size) == 0);
+    CHECK(mem_alias_map(v, a, size, MS_STACK, PERM_RW) == 0);
     CHECK(g_lands == lands + 1 && refs(r) == 0 && GP(v)[0x1001] == 0x91 && GP(a)[0x1001] == 0x91);
     /* nor is a view's memory owned: own_begin refuses it, and the producer lands it itself */
     CHECK(own_begin(a + 0x1000, 0x1000, r, 0) == -1 && own_begin(v, 0x1000, r, 0) == -1);
-    CHECK(mem_alias_unmap(v, 0x4000, 0) == 0);
-    mem_alias_end(a, 0x4000);
-    CHECK(mem_unmap(a, 0x4000) == 0);
+    CHECK(mem_alias_unmap(v, size, 0) == 0);
+    mem_alias_end(a, size);
+    CHECK(mem_unmap(a, size) == 0);
     res_free(r);
 }
 
+#if !defined(_WIN32)
 /* a fault on the thread holding the producer's lock is the runtime's bug: it ends the process, not hangs. In a
    process of its own (this test run again: a forked one has no traps, which aren't inherited) */
 static int busy_child(int write, int restricted) {
@@ -337,25 +400,36 @@ static void test_busy(const char* self, int write, int restricted) {
     CHECK(strstr(report, "host-pc=") || strstr(report, "unavailable"));
     if (strstr(report, "host-pc=")) CHECK(strstr(report, "ownership-fault: pc[0] host="));
 }
+#endif
 
 /* a landing lets its pages go before it releases the resources: the trap thread lands this one (the main thread's
    read faults), and its release reads the landed page, which would fault on the trap thread itself, with nothing to
    answer it, if the page were still armed */
 static void test_release_order(void) {
-    u64 a = region(R0 + 0x700000, 0x2000);
+#if defined(_WIN32)
+    u64 size = plat_alias_unit();
+#else
+    u64 size = 0x2000;
+#endif
+    u64 a = region(R0 + 0x700000, size);
     Res* r = res_new(0x1000, 0x50);
     CHECK(own_begin(a, 0x1000, r, 0) == 0);
     g_release_touch = a + 7;
     CHECK(GP(a)[7] == 0x57 && refs(r) == 0 && g_release_read == 0x57);
     g_release_touch = 0;
-    CHECK(mem_unmap(a, 0x2000) == 0);
+    CHECK(mem_unmap(a, size) == 0);
     res_free(r);
 }
 
 /* the producer's lock holder faulting on a page that is armed with no entry on it (a landing's, cut and not let go
    yet) goes on: nothing has to land there */
 static void test_busy_unowned(void) {
-    u64 a = region(R0 + 0x800000, 0x2000);
+#if defined(_WIN32)
+    u64 size = plat_alias_unit();
+#else
+    u64 size = 0x2000;
+#endif
+    u64 a = region(R0 + 0x800000, size);
     Res* r = res_new(0x1000, 0x60);
     CHECK(own_begin(a, 0x1000, r, 0) == 0);
     own_drop(a, 0x1000); /* the pool keeps the CPU's bytes, and the page is let go */
@@ -364,10 +438,11 @@ static void test_busy_unowned(void) {
     CHECK(GP(a)[9] == 0x1A); /* the CPU's byte, 0x11 + 9 */
     g_busy_tid = 0;
     plat_trap_disarm(GP(a), 0x1000);
-    CHECK(mem_unmap(a, 0x2000) == 0);
+    CHECK(mem_unmap(a, size) == 0);
     res_free(r);
 }
 
+#if !defined(_WIN32)
 /* the write watch's scan over memory with an owned span in it: the span, in minor mode for its trap, is skipped and
    the scan goes on, reporting the pages written around it. A failed scan turns write tracking off for the run */
 static u64 g_scan_lo, g_scan_hi;
@@ -394,6 +469,7 @@ static void test_scan_owned(void) {
     CHECK(mem_unmap(a, 0x8000) == 0);
     res_free(r);
 }
+#endif
 
 /* many threads fault on many owned pages at once while the owners change between rounds */
 #define THREADS 8
@@ -410,8 +486,15 @@ static void* reader(void* arg) {
     }
     return NULL;
 }
+#if defined(_WIN32)
+static DWORD WINAPI reader_thread(LPVOID arg) { reader(arg); return 0; }
+#endif
 static void test_stress(void) {
+#if defined(_WIN32)
+    HANDLE t[THREADS];
+#else
     pthread_t t[THREADS];
+#endif
     u64 i;
     g_sa = region(R0 + 0x600000, 0x20000);
     for (g_round = 0; g_round < 20; g_round++) {
@@ -421,8 +504,16 @@ static void test_stress(void) {
             u64 n = 0x20000 - i < 0x1800 ? 0x20000 - i : 0x1800;
             CHECK(own_begin(g_sa + i, n, r, i) == 0);
         }
+#if defined(_WIN32)
+        for (i = 0; i < THREADS; i++) t[i] = CreateThread(NULL, 0, reader_thread, (void*)(uintptr_t)(i + 1), 0, NULL);
+        for (i = 0; i < THREADS; i++) {
+            CHECK(t[i] != NULL && WaitForSingleObject(t[i], INFINITE) == WAIT_OBJECT_0);
+            CloseHandle(t[i]);
+        }
+#else
         for (i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, reader, (void*)(uintptr_t)(i + 1));
         for (i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+#endif
         own_acquire(g_sa, 0x20000); /* what no reader touched */
         CHECK(refs(r) == 0);
         res_free(r);
@@ -437,35 +528,59 @@ int main(int argc, char** argv) {
                   .busy_tid = busy_tid,
                   .lock = producer_lock,
                   .unlock = producer_unlock};
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    InitializeCriticalSection(&g_producer);
+#else
     pthread_mutexattr_t recursive;
     pthread_mutexattr_init(&recursive);
     pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&g_producer, &recursive);
     pthread_mutexattr_destroy(&recursive);
+#endif
+#if defined(_WIN32)
+    if (plat_vm_page() != 4096) {
+        printf("skipped: this host's pages are %llu bytes, and the pool needs 4 KiB ones\n",
+               (unsigned long long)plat_vm_page());
+        return 77;
+    }
+#else
     if (sysconf(_SC_PAGESIZE) != 4096) {
         printf("skipped: this host's pages are %ld bytes, and the pool needs 4 KiB ones\n", sysconf(_SC_PAGESIZE));
         return 77;
     }
+#endif
     mem_init();
     if (own_init(&h)) {
-        printf("skipped: no traps on this host (userfaultfd minor faults on shared memory)\n");
+        printf("skipped: no traps on this host\n");
         return 77;
     }
+#if !defined(_WIN32)
     if (argc > 1 && !strcmp(argv[1], "--busy")) return busy_child(0, 0);
     if (argc > 1 && !strcmp(argv[1], "--busy-write")) return busy_child(1, 0);
     if (argc > 1 && !strcmp(argv[1], "--busy-private")) return busy_child(0, 1);
+#endif
     test_read_write();
     test_freeze();
     test_syscall();
+#if !defined(_WIN32)
     test_drop();
     test_stage();
+#endif
     test_view();
+#if defined(_WIN32)
+    printf("skipped: the busy tests need fork\n");
+#else
     test_busy("/proc/self/exe", 0, 0);
     test_busy("/proc/self/exe", 1, 0);
     test_busy("/proc/self/exe", 0, 1);
+#endif
     test_release_order();
     test_busy_unowned();
+#if !defined(_WIN32)
     test_scan_owned();
+#endif
     test_stress();
     CHECK(!g_own_any);
     printf("memory_own: %u checks passed (%d landings, %d bytes)\n", checks, g_lands, g_landed_bytes);

@@ -1295,7 +1295,7 @@ int mem_own_prepare(u64 a, u64 size, MemPoolRun* runs, u32 max, u32* n) {
             const MemBlock* b = &g_blk[blk_index_nl(hi)];
             hi = blk_end(b) < uend ? blk_end(b) : uend;
         }
-        plat_freeze(GP(lo), hi - lo);
+        plat_freeze(GP(unit_lo(lo)), unit_hi(hi - 1) - unit_lo(lo));
         r = promote_nl(lo, hi - lo);
         plat_thaw();
         if (r) {

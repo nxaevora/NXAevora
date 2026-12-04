@@ -15,6 +15,9 @@
 #define UNIT_SECTION_SHIFT 18
 #define UNIT_SECTION_WIDTH 24 /* the pool's offset, in 4 KiB pages, of a view's first page */
 #define UNIT_SECTION_MASK (((1ull << UNIT_SECTION_WIDTH) - 1) << UNIT_SECTION_SHIFT)
+#define UNIT_ARMED_SHIFT 42
+#define UNIT_ARMED_WIDTH 16 /* one bit for each 4 KiB page of the unit, a trapped page at its index */
+#define UNIT_ARMED_MASK (((1ull << UNIT_ARMED_WIDTH) - 1) << UNIT_ARMED_SHIFT)
 
 #define UNIT_PLACEHOLDER 0
 #define UNIT_PRIVATE 1
@@ -36,6 +39,10 @@ static inline uint64_t unit_set_commit(uint64_t record, uint64_t mask) {
 static inline uint64_t unit_section(uint64_t record) { return (record & UNIT_SECTION_MASK) >> UNIT_SECTION_SHIFT; }
 static inline uint64_t unit_set_section(uint64_t record, uint64_t page) {
     return (record & ~UNIT_SECTION_MASK) | ((page << UNIT_SECTION_SHIFT) & UNIT_SECTION_MASK);
+}
+static inline uint64_t unit_armed(uint64_t record) { return (record & UNIT_ARMED_MASK) >> UNIT_ARMED_SHIFT; }
+static inline uint64_t unit_set_armed(uint64_t record, uint64_t mask) {
+    return (record & ~UNIT_ARMED_MASK) | ((mask << UNIT_ARMED_SHIFT) & UNIT_ARMED_MASK);
 }
 /* The 4 KiB pages that [offset, offset + size), inside one unit, covers once its ends are rounded to whole pages */
 static inline uint64_t unit_range_pages(uint64_t offset, uint64_t size) {

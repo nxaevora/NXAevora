@@ -1832,6 +1832,18 @@ if(UNIX)
     set_tests_properties(memory_own PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
 
+# GPU-owned memory over the real pool and traps on Windows (77 without traps)
+if(WIN32)
+    add_executable(snx-test-memory-own memory_own.c
+        "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_win32.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+    snx_test_target(snx-test-memory-own 11)
+    target_link_libraries(snx-test-memory-own PRIVATE SDL3::SDL3 advapi32 psapi)
+    add_test(NAME memory_own COMMAND snx-test-memory-own)
+    set_tests_properties(memory_own PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
 # views through the alias pool: the POSIX memfd or the Windows pagefile section (77 where the host has no pool)
 if(WIN32)
     add_executable(snx-test-memory-alias memory_alias.c
