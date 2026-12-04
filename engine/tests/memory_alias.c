@@ -683,11 +683,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     mem_pool_host_free(p, off, 0x1000);
-#if defined(_WIN32)
-    g_ww = 0; /* the write watch of a view is unit 4: a view reports nothing yet */
-#else
     g_ww = plat_ww_scan(g_mem, 4096, on_written) == 0;
-#endif
     if (!g_ww) printf("written-page tracking unavailable here: not checking it\n");
     g_code_memory = 55 * MIB;
     g_main_stack_size = MIB;

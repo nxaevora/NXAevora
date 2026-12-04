@@ -81,8 +81,8 @@ int plat_vm_commit(u8* p, u64 size);       /* readable and writable; 0, or -1 */
 void plat_vm_decommit(u8* p, u64 size);    /* inaccessible again, and zero when committed next */
 /* Calls cb for each run of pages in [p, p + size) written since they were last scanned, and watches them again.
    -1 when the host can't tell (the caller then compares contents). Linux uses userfaultfd's asynchronous write
-   protection with PAGEMAP_SCAN, Windows the write watch of the reservation; SNX_NO_WW in the environment turns both
-   off */
+   protection with PAGEMAP_SCAN; Windows the write watch of private units and a page hash of views through the pool
+   mirror; SNX_NO_WW in the environment turns both off */
 int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size));
 /* SNX_ARCEUS_PERF_PROBES (PERF-31): the calling thread's CPU time so far in the kernel and in user mode, in ns (0 and 0
    where the host cannot tell), and the process's page faults so far */
@@ -94,7 +94,7 @@ u64 plat_page_faults(void);
    plat_alias_init says -1 and mem.c copies. mem.c only uses it with 4 KiB host pages and hands the offsets out */
 int plat_alias_init(u64 size); /* 0, or -1 when the host has no pool */
 /* the pool's [off, off + size) at p in the reservation: 0, or -1. On Windows off and size are whole units of
-   plat_alias_unit(), and a view has no write watch yet */
+   plat_alias_unit(), and plat_ww_scan reports a view's writes by page hashes through the pool mirror */
 int plat_alias_map(u8* p, u64 off, u64 size);
 /* p back to the reservation's own memory, decommitted as plat_vm_decommit leaves it: 0, or -1 */
 int plat_alias_unmap(u8* p, u64 size);

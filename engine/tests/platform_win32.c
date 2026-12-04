@@ -55,6 +55,10 @@ static int scan_all(u64 size) {
     g_count = 0;
     return plat_ww_scan(g_base, size, on_written);
 }
+static int scan_unit(u8* p) {
+    g_count = 0;
+    return plat_ww_scan(p, UNIT_BYTES, on_written);
+}
 
 int main(void) {
     MEMORY_BASIC_INFORMATION info;
@@ -122,11 +126,8 @@ int main(void) {
     errno = 0;
     CHECK(plat_vm_reserve(4096) == NULL && errno == EBUSY, "a second reservation was not refused with EBUSY");
 
-    printf("alias pool gate\n");
-    _putenv("SNX_WIN_ALIAS_POOL=");
-    CHECK(plat_alias_init((u64)4 * UNIT_BYTES) == -1, "init without the gate did not return -1");
-    _putenv("SNX_WIN_ALIAS_POOL=1");
-    CHECK(!plat_alias_init((u64)4 * UNIT_BYTES), "init with the gate failed");
+    printf("alias pool init\n");
+    CHECK(!plat_alias_init((u64)4 * UNIT_BYTES), "init failed");
     CHECK(plat_alias_mirror() != NULL, "no mirror after init");
     if (plat_alias_mirror()) {
         u8* mirror = plat_alias_mirror();
@@ -153,6 +154,21 @@ int main(void) {
         *(volatile u32*)(void*)(base + 10 * UNIT_BYTES) = c;
         CHECK(*(volatile u32*)(void*)(base + 3 * UNIT_BYTES) == c, "a write at unit 10 does not show at unit 3");
         CHECK(((volatile u32*)(void*)mirror)[0] == c, "the mirror does not show the write at unit 10");
+
+        printf("alias pool write tracking\n");
+        CHECK(!plat_alias_map(base + 9 * UNIT_BYTES, UNIT_BYTES, UNIT_BYTES), "map of the tracking unit 9 failed");
+        CHECK(!scan_unit(base + 9 * UNIT_BYTES) && g_count == 0, "the first scan after a map reported a page");
+        *(volatile u8*)(void*)(base + 9 * UNIT_BYTES) = 0x31;
+        CHECK(!scan_unit(base + 9 * UNIT_BYTES) && g_count == 1 && has_page(9 * UNIT_BYTES),
+              "a write through the view was not reported");
+        CHECK(!has_page(9 * UNIT_BYTES + 4096), "the neighbour page of the view was reported");
+        CHECK(!scan_unit(base + 9 * UNIT_BYTES) && g_count == 0, "a second scan reported a page again");
+        CHECK(!plat_alias_write(UNIT_BYTES, &a, sizeof a), "the mirror write failed");
+        CHECK(!scan_unit(base + 9 * UNIT_BYTES) && g_count == 1 && has_page(9 * UNIT_BYTES),
+              "a mirror write was not reported through the view");
+        CHECK(!plat_alias_unmap(base + 9 * UNIT_BYTES, UNIT_BYTES), "unmap of the tracking unit 9 failed");
+        CHECK(!plat_alias_map(base + 9 * UNIT_BYTES, UNIT_BYTES, UNIT_BYTES), "map of unit 9 again failed");
+        CHECK(!scan_unit(base + 9 * UNIT_BYTES) && g_count == 0, "the first scan after a remap reported a page");
 
         printf("alias pool host view\n");
         host = plat_alias_host(0, UNIT_BYTES);

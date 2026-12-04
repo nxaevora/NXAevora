@@ -1842,7 +1842,7 @@ if(WIN32)
     snx_test_target(snx-test-memory-alias 11)
     target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 advapi32 psapi)
     add_test(NAME memory_alias COMMAND snx-test-memory-alias)
-    set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 ENVIRONMENT "SNX_WIN_ALIAS_POOL=1")
+    set_tests_properties(memory_alias PROPERTIES TIMEOUT 120)
     # the same calls with the alias pool off (alias_pool=0): views are copies, as on Windows
     add_test(NAME memory_alias_copies COMMAND snx-test-memory-alias --copies)
     set_tests_properties(memory_alias_copies PROPERTIES TIMEOUT 60)

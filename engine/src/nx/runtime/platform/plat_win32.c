@@ -184,7 +184,11 @@ static u64 g_ww_size;
    placeholder, split into WIN_UNIT units at their first commit, and g_unit_table keeps one record per unit (plat_unit.h) */
 #define WIN_UNIT UNIT_BYTES /* the unit of the placeholder layout */
 static u64* g_unit_table;
+static u64** g_unit_hash; /* the per-page pool hashes of each view unit, NULL for the other units */
 static u64 g_unit_count;
+static HANDLE g_alias_section; /* the pool, made and mapped in the alias pool section below */
+static u8* g_alias_mirror;
+static u64 g_alias_size;
 static int g_placeholder; /* the placeholder layout owns the reservation */
 static int g_unit_ww;      /* the placeholder units carry a write watch */
 static SRWLOCK g_unit_lock = SRWLOCK_INIT;
@@ -319,6 +323,20 @@ u8* plat_vm_reserve(u64 size) {
             return NULL;
         }
         memset(g_unit_table, 0, (size_t)table_bytes); /* placeholder in every unit */
+        g_unit_hash = (units > (u64)SIZE_MAX / sizeof *g_unit_hash)
+                          ? NULL
+                          : VirtualAlloc(NULL, (SIZE_T)(units * sizeof *g_unit_hash), MEM_RESERVE | MEM_COMMIT,
+                                         PAGE_READWRITE);
+        if (!g_unit_hash) {
+            DWORD why = GetLastError();
+            VirtualFree(g_unit_table, 0, MEM_RELEASE);
+            VirtualFree(p, 0, MEM_RELEASE);
+            errno = ENOMEM;
+            WARN("memory: could not allocate the view hash table of %llu units (error %lu)\n",
+                 (unsigned long long)units, (unsigned long)why);
+            return NULL;
+        }
+        memset(g_unit_hash, 0, (size_t)(units * sizeof *g_unit_hash)); /* no view yet */
         g_unit_ww = getenv("SNX_NO_WW") == NULL;
         g_ww_base = (u8*)p;
         g_ww_size = rounded;
@@ -354,6 +372,52 @@ u64 plat_page_faults(void) {
     return GetProcessMemoryInfo(GetCurrentProcess(), &info, sizeof info) ? (u64)info.PageFaultCount : 0;
 }
 
+/* A 64-bit hash of one 4 KiB pool page, so a scan can tell a guest write through a view from no write: a golden-ratio
+   multiply and an xor fold per eight-byte word. Bytes restored to an earlier value are not seen, as the content
+   checks accept */
+#define VIEW_HASH_SEED 0x9e3779b97f4a7c15ull /* 64 bits of the golden ratio */
+static u64 view_page_hash(const u8* p) {
+    u64 h = VIEW_HASH_SEED, w, i;
+    for (i = 0; i < UNIT_BYTES / UNIT_PAGES; i += sizeof w) {
+        memcpy(&w, p + i, sizeof w);
+        h = (h ^ w) * VIEW_HASH_SEED;
+        h ^= h >> 32;
+    }
+    return h;
+}
+/* the most runs that one unit's changed pages can make: every other page */
+#define VIEW_RUNS_MAX ((UNIT_PAGES + 1) / 2)
+typedef struct {
+    u64 at, bytes;
+} ViewRun;
+/* Collects the pages of view unit i in [lo, hi) whose pool bytes changed since the last scan: the stored hash is
+   replaced, and consecutive pages make one run. The caller holds g_unit_lock shared, so the hash table stays
+   allocated, and calls cb after the release (the lock is a leaf); a second scan can race on a page, as
+   GetWriteWatch's reset does. Returns the run count */
+static u32 view_scan_unit(u64 i, u64 unit, u64 lo, u64 hi, ViewRun runs[VIEW_RUNS_MAX]) {
+    const u64 page_bytes = UNIT_BYTES / UNIT_PAGES;
+    u64* hashes = g_unit_hash[i];
+    u64 section = unit_section(g_unit_table[i]);
+    u64 page;
+    u32 n = 0;
+    if (!hashes || !g_alias_mirror) return 0;
+    for (page = lo; page < hi; page += page_bytes) {
+        u64 k = (page - unit) >> UNIT_PAGE_SHIFT;
+        const u8* bytes = g_alias_mirror + ((section << UNIT_PAGE_SHIFT) + (page - unit));
+        u64 h = view_page_hash(bytes);
+        if (h == __atomic_load_n(&hashes[k], __ATOMIC_ACQUIRE)) continue;
+        __atomic_store_n(&hashes[k], h, __ATOMIC_RELEASE);
+        if (n && page == runs[n - 1].at + runs[n - 1].bytes) {
+            runs[n - 1].bytes += page_bytes;
+        } else {
+            runs[n].at = page;
+            runs[n].bytes = page_bytes;
+            n++;
+        }
+    }
+    return n;
+}
+
 int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
     u64 start, end, first, last, i, k;
     if (g_placeholder && !g_unit_ww) return -1;
@@ -382,17 +446,25 @@ int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
     if (last >= g_unit_count) return -1;
     for (i = first; i <= last; i++) {
         u64 unit = (u64)(uintptr_t)g_ww_base + i * WIN_UNIT;
-        u64 lo, hi;
+        u64 lo, hi, state;
         void* pages[UNIT_PAGES]; /* on the stack: at most the unit's 4 KiB pages */
         ULONG_PTR n;
         ULONG gran = 4096;
         AcquireSRWLockShared(&g_unit_lock);
-        if (unit_state(g_unit_table[i]) != UNIT_PRIVATE) {
+        state = unit_state(g_unit_table[i]);
+        lo = start > unit ? start : unit;
+        hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
+        if (state == UNIT_VIEW) {
+            ViewRun runs[VIEW_RUNS_MAX];
+            u32 nruns = view_scan_unit(i, unit, lo, hi, runs), r;
+            ReleaseSRWLockShared(&g_unit_lock);
+            for (r = 0; r < nruns; r++) cb((u8*)(uintptr_t)runs[r].at, runs[r].bytes);
+            continue;
+        }
+        if (state != UNIT_PRIVATE) {
             ReleaseSRWLockShared(&g_unit_lock);
             continue;
         }
-        lo = start > unit ? start : unit;
-        hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
         n = sizeof pages / sizeof *pages;
         /* one call can't cross two allocations (error 87), so it stays inside this unit */
         if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)(uintptr_t)lo, (SIZE_T)(hi - lo), pages, &n, &gran)) {
@@ -540,12 +612,8 @@ void plat_vm_decommit(u8* p, u64 size) {
 
 /* ================================================================ the alias pool */
 /* One pagefile section in SEC_RESERVE pages, mapped once outside the reservation as the mirror, and into the
-   reservation's placeholder units on demand. The pool waits for units 3 and 4: mem.c does not round a view to
-   units yet, and a view has no write watch until unit 4, so the runtime must not use it. Unit 4 removes this gate */
-#define ALIAS_POOL_ENV "SNX_WIN_ALIAS_POOL"
-static HANDLE g_alias_section;
-static u8* g_alias_mirror;
-static u64 g_alias_size;
+   reservation's placeholder units on demand. A view unit's pages have no write watch: plat_ww_scan compares them
+   through the mirror, so a guest write through the view is reported */
 
 /* [off, off + size) is inside the section, without wrapping */
 static int alias_in_section(u64 off, u64 size) {
@@ -567,7 +635,6 @@ static int alias_place(u8* p, u64 size) {
 }
 
 int plat_alias_init(u64 size) {
-    const char* gate;
     DWORD high, low, err;
     load_memory_apis();
     if (!g_placeholder) {
@@ -581,11 +648,6 @@ int plat_alias_init(u64 size) {
     if (!size || size % UNIT_BYTES) {
         WARN("memory: refused an alias pool of %llu KB: the size is not whole units of %llu KB\n",
              (unsigned long long)(size >> 10), (unsigned long long)(UNIT_BYTES >> 10));
-        return -1;
-    }
-    gate = getenv(ALIAS_POOL_ENV);
-    if (!gate || strcmp(gate, "1")) {
-        WARN("memory: refused the alias pool: %s is not 1 (units 3 and 4 enable it)\n", ALIAS_POOL_ENV);
         return -1;
     }
     high = (DWORD)(size >> 32);
@@ -612,15 +674,34 @@ int plat_alias_init(u64 size) {
     return 0;
 }
 int plat_alias_map(u8* p, u64 off, u64 size) {
-    u64 i, count, mapped = 0, base = (u64)(uintptr_t)g_ww_base;
+    u64 i, page, count, mapped = 0, base = (u64)(uintptr_t)g_ww_base;
     DWORD err = 0;
     u64 err_unit = 0;
+    u64** hashes;
     if (!g_alias_section || !alias_place(p, size) || !alias_units(off, size)) {
         WARN("memory: refused a pool map of %llu KB at %p from offset %llu: not whole units in the reservation\n",
              (unsigned long long)(size >> 10), (void*)p, (unsigned long long)off);
         return -1;
     }
     count = size / UNIT_BYTES;
+    /* every unit of this map becomes a view: allocate its hash table before the unit table changes, so a failed
+       allocation changes nothing */
+    hashes = calloc((size_t)count, sizeof *hashes);
+    if (!hashes) {
+        WARN("memory: could not allocate the hash tables of %llu view units (out of memory)\n",
+             (unsigned long long)count);
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        hashes[i] = malloc(UNIT_PAGES * sizeof *hashes[i]);
+        if (!hashes[i]) {
+            WARN("memory: could not allocate the %llu page hashes of view unit %llu (out of memory)\n",
+                 (unsigned long long)UNIT_PAGES, (unsigned long long)i);
+            while (i) free(hashes[--i]);
+            free(hashes);
+            return -1;
+        }
+    }
     AcquireSRWLockExclusive(&g_unit_lock);
     for (i = 0; i < count; i++) {
         u64 unit = (u64)(uintptr_t)p + i * UNIT_BYTES;
@@ -641,6 +722,8 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
                 err_unit = unit;
                 goto rollback;
             }
+            free(g_unit_hash[idx]);
+            g_unit_hash[idx] = NULL;
             rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
             g_unit_table[idx] = rec;
         } else if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
@@ -665,8 +748,15 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
             err_unit = unit;
             goto rollback;
         }
+        /* the first scan after the map reports nothing: the hash is the pool's content now */
+        for (page = 0; page < UNIT_PAGES; page++)
+            hashes[i][page] =
+                view_page_hash(g_alias_mirror + off + i * UNIT_BYTES + page * (UNIT_BYTES / UNIT_PAGES));
+        g_unit_hash[idx] = hashes[i];
+        hashes[i] = NULL;
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
+    free(hashes);
     return 0;
 
 rollback:
@@ -675,10 +765,14 @@ rollback:
         u64 idx = unit_index(base, unit);
         if (unit_state(g_unit_table[idx]) == UNIT_VIEW)
             g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER);
+        free(g_unit_hash[idx]);
+        g_unit_hash[idx] = NULL;
         g_unit_table[idx] =
             unit_set_section(unit_set_commit(unit_set_state(g_unit_table[idx], UNIT_PLACEHOLDER), 0), 0);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
+    for (i = 0; i < count; i++) free(hashes[i]);
+    free(hashes);
     WARN("memory: could not map unit %llu of the alias pool (error %lu)\n",
          (unsigned long long)((err_unit - base) / UNIT_BYTES), (unsigned long)err);
     return -1;
@@ -706,6 +800,8 @@ int plat_alias_unmap(u8* p, u64 size) {
         }
         rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
         g_unit_table[idx] = rec;
+        free(g_unit_hash[idx]);
+        g_unit_hash[idx] = NULL;
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     return 0;
