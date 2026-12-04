@@ -48,6 +48,10 @@ void vk_query_pred_drop(u32);
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
 static u64 g_vk_drawn; /* vk.h is stood in: release.c reads the draw count with the probes (PERF-33) */
+/* the read probe is off here: writeback.c's runtime bracket still compiles and does nothing */
+int g_readwatch_on = 0;
+void readwatch_runtime_begin(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
+void readwatch_runtime_end(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 #include "nx/gpu/vk/release.c"
 #include "nx/gpu/vk/writeback.c"
 

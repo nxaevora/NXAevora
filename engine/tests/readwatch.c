@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* the host clock the test controls; the line's window length uses it */
+static uint64_t g_test_now;
+uint64_t plat_ns(void) { return g_test_now; }
+
 /* the fake backend: the guest pages it has guarded now */
 #define FAKE_MAX 20000u
 static uint64_t g_fake[FAKE_MAX];
@@ -321,7 +325,119 @@ int main(void) {
     check(open_count() == READWATCH_PAGE_ENTRIES, "the 65th entry changes nothing");
     check(fake_has(0xE00), "the page keeps its guard");
 
+    /* the runtime's own access: begin removes the guard of a page with an open entry, the entry stays open; the end
+       guards it again */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x10000000ull, 0x100, RW_XFB);
+    check(fake_has(0x10000), "the result's page is guarded before the runtime's access");
+    readwatch_runtime_begin(0x10000000ull, 0x100);
+    check(!fake_has(0x10000), "begin removes the guard of a page with an open entry");
+    check(open_count() == 1, "the entry stays open through the runtime's access");
+    readwatch_runtime_end(0x10000000ull, 0x100);
+    check(fake_has(0x10000), "end guards the page again");
+    check(open_count() == 1, "the entry is still open after the end");
+
+    /* a page whose entry closed during the pause is not guarded again, and its record is gone */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x11000000ull, 0x100, RW_XFB);
+    readwatch_runtime_begin(0x11000000ull, 0x100);
+    readwatch_rewrite(0x11000000ull, 0x100);
+    check(open_count() == 0, "the rewrite closes the entry during the pause");
+    check(!fake_has(0x11000), "the page stays unguarded during the pause");
+    readwatch_runtime_end(0x11000000ull, 0x100);
+    check(!fake_has(0x11000), "a page with no open entry is not guarded at the end");
+    check(readwatch_fault(0x11000000ull, 0, 1) == RW_FAULT_DONE, "the page's record is gone after the end");
+
+    /* nested brackets on one page: each end keeps the guard off until the last */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x12000000ull, 0x100, RW_XFB);
+    readwatch_runtime_begin(0x12000000ull, 0x100);
+    readwatch_runtime_begin(0x12000040ull, 0x20);
+    check(!fake_has(0x12000), "the page stays unguarded through the second begin");
+    readwatch_runtime_end(0x12000000ull, 0x100);
+    check(!fake_has(0x12000), "the first end keeps the page unguarded");
+    readwatch_runtime_end(0x12000040ull, 0x20);
+    check(fake_has(0x12000), "the last end guards the page");
+
+    /* an arm during the pause adds its entry but guards nothing until the pause ends */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x13000000ull, 0x100, RW_XFB);
+    readwatch_runtime_begin(0x13000000ull, 0x100);
+    readwatch_arm(0x13000040ull, 0x10, RW_DISPATCH);
+    check(!fake_has(0x13000), "a result armed during the pause is not guarded then");
+    check(open_count() == 2, "the armed entry is open during the pause");
+    readwatch_runtime_end(0x13000000ull, 0x100);
+    check(fake_has(0x13000), "the end guards the page once");
+    check(open_count() == 2, "both entries stay open");
+
+    /* an end with no begin changes no guard and keeps the entry */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x14000000ull, 0x100, RW_XFB);
+    readwatch_runtime_end(0x14000000ull, 0x100);
+    check(fake_has(0x14000), "an end with no begin keeps the guard");
+    check(open_count() == 1, "an end with no begin keeps the entry");
+
+    /* the line's window: the first call starts it, 10 s of host time makes the next due, then a new window starts */
+    readwatch_reset();
+    check(readwatch_window_due(1000000000ull) == 0, "the first window call is not due");
+    check(readwatch_window_due(1000000000ull + READWATCH_WINDOW_NS - 1) == 0, "one ns before 10 s is not due");
+    check(readwatch_window_due(1000000000ull + READWATCH_WINDOW_NS) == 1, "10 s is due");
+    check(readwatch_window_due(1000000000ull + READWATCH_WINDOW_NS) == 0, "the new window starts at that call");
+    check(readwatch_window_due(1000000000ull + 2 * READWATCH_WINDOW_NS) == 1, "10 s later is due again");
+
+    /* the line counts the guard faults by thread class, the steps that guarded, and resets them */
+    fake_clear();
+    readwatch_reset();
+    readwatch_arm(0x15000000ull, 0x100, RW_XFB);
+    readwatch_arm(0x15000040ull, 0x10, RW_DISPATCH);
+    fake_fault(0x15000);
+    check(readwatch_fault(0x15000000ull, 0, 0) == RW_FAULT_STEP, "a guest fault with another entry steps");
+    fake_fault(0x15000);
+    check(readwatch_fault(0x15000040ull, 0, 1) == RW_FAULT_STEP, "a runtime fault steps");
+    check(readwatch_step() == 1, "the step guards the page");
+    {
+        char line[READWATCH_LINE_SIZE];
+        readwatch_line(line, sizeof line);
+        check(strstr(line, "faults_guest=1") != NULL, "the line counts the guest faults");
+        check(strstr(line, "faults_rt=1") != NULL, "the line counts the runtime faults");
+        check(strstr(line, "steps=1") != NULL, "the line counts the steps that guarded");
+        check(strstr(line, "window_ms=") != NULL, "the line shows the window length");
+    }
+    {
+        char line[READWATCH_LINE_SIZE];
+        readwatch_line(line, sizeof line);
+        check(strstr(line, "faults_guest=0") != NULL && strstr(line, "faults_rt=0") != NULL,
+              "the line starts the fault counts again");
+        check(strstr(line, "steps=0") != NULL, "the line starts the step count again");
+    }
+
+    /* spread pages from an LCG: some share a hash slot; after every second record is removed each remaining page is
+       still found, which needs the backward shift of page_remove_slot */
+    fake_clear();
+    readwatch_reset();
+    {
+        uint64_t page[400];
+        uint32_t x = 0x12345678u;
+        for (unsigned i = 0; i < 400u; i++) {
+            x = x * 1664525u + 1013904223u;
+            page[i] = x;
+            readwatch_arm(page[i] << 12, 0x1000, RW_OTHER);
+        }
+        for (unsigned i = 0; i < 400u; i += 2) readwatch_rewrite(page[i] << 12, 0x1000);
+        check(open_count() == 200, "half the spread records are closed");
+        for (unsigned i = 1; i < 400u; i += 2) {
+            fake_fault(page[i]);
+            check(readwatch_fault(page[i] << 12, 0, 0) == RW_FAULT_DONE, "a remaining spread page closes its entry");
+        }
+        check(counts(RW_OTHER).cpu_r == 200, "every remaining spread page is still found");
+    }
+
     if (failures) return 1;
-    printf("readwatch: kinds, thread classes, shared, rewrite, full table and the line\n");
+    printf("readwatch: kinds, thread classes, shared, rewrite, full table, runtime brackets and the line\n");
     return 0;
 }

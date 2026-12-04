@@ -9,10 +9,18 @@
 #include <stdio.h>
 #include <string.h>
 
+#if !defined(SNX_READWATCH_TEST)
+#include "nx/runtime/platform/plat.h"
+#endif
 #if !defined(SNX_READWATCH_TEST) && defined(_WIN32)
 #include "nx/memory/mem.h"
-#include "nx/runtime/platform/plat.h"
 #include <windows.h>
+#endif
+#if defined(SNX_READWATCH_TEST)
+uint64_t plat_ns(void);
+#if defined(__GNUC__)
+__attribute__((weak)) uint64_t plat_ns(void) { return 0; }
+#endif
 #endif
 
 #define RW_PAGE_EMPTY (~0ull)
@@ -22,8 +30,11 @@ int g_readwatch_bind = RW_OTHER;
 
 static ReadWatchCounts g_rw_stats[RW_N];
 static uint64_t g_rw_shared, g_rw_stray, g_rw_unarmed, g_rw_ignored;
+static uint64_t g_rw_fault_guest, g_rw_fault_rt, g_rw_steps;
 static unsigned g_rw_open;
 static unsigned g_rw_present;
+static uint64_t g_rw_window_start, g_rw_line_ns;
+static int g_rw_window_set;
 static uint32_t g_rw_page_count;
 static int g_rw_refused_logged;
 
@@ -40,6 +51,7 @@ typedef struct RwPage {
     uint64_t page; /* a guest CPU page number, RW_PAGE_EMPTY when free */
     uint16_t entries[READWATCH_PAGE_ENTRIES]; /* the indices of the open entries that cover the page */
     uint16_t refs;                            /* how many of those entries are open */
+    uint16_t paused;                          /* the runtime brackets over this page now */
     uint8_t armed;
 } RwPage;
 
@@ -78,6 +90,7 @@ static RwPage* page_add(uint64_t page) {
         if (p->page == RW_PAGE_EMPTY) {
             p->page = page;
             p->refs = 0;
+            p->paused = 0;
             p->armed = 0;
             g_rw_page_count++;
             return p;
@@ -109,6 +122,7 @@ static void page_remove_slot(uint32_t deleted) {
     }
     g_rw_pages[hole].page = RW_PAGE_EMPTY;
     g_rw_pages[hole].refs = 0;
+    g_rw_pages[hole].paused = 0;
     g_rw_pages[hole].armed = 0;
     g_rw_page_count--;
 }
@@ -130,6 +144,7 @@ static void page_drop_entry(RwPage* p, uint16_t idx) {
         if (p->entries[i] != idx) continue;
         p->entries[i] = p->entries[--p->refs];
         if (p->refs) return;
+        if (p->paused) return; /* the record stays until the runtime's bracket ends */
         const uint64_t page = p->page;
         if (p->armed) {
             readwatch_disarm_page(page);
@@ -180,8 +195,11 @@ static void table_clear(void) {
     for (uint32_t i = 0; i < READWATCH_PAGES; i++) g_rw_pages[i].page = RW_PAGE_EMPTY;
     memset(g_rw_stats, 0, sizeof g_rw_stats);
     g_rw_shared = g_rw_stray = g_rw_unarmed = g_rw_ignored = 0;
+    g_rw_fault_guest = g_rw_fault_rt = g_rw_steps = 0;
     g_rw_open = 0;
     g_rw_present = 0;
+    g_rw_window_start = g_rw_line_ns = 0;
+    g_rw_window_set = 0;
     g_rw_page_count = 0;
     g_rw_entry_hint = 0;
     g_rw_refused_logged = 0;
@@ -199,14 +217,19 @@ int readwatch_output_kind(void) {
 
 int readwatch_step(void) {
     if (!g_step_count) return 0;
+    int guarded = 0;
     rw_lock();
     for (unsigned i = 0; i < g_step_count; i++) {
         const uint64_t page = g_step_pages[i];
         RwPage* p = page_find(page);
-        if (!p || !p->refs || p->armed) continue;
+        if (!p || !p->refs || p->armed || p->paused) continue;
         p->armed = 1;
-        if (!readwatch_arm_page(page)) p->armed = 0;
+        if (readwatch_arm_page(page))
+            guarded = 1;
+        else
+            p->armed = 0;
     }
+    if (guarded) g_rw_steps++;
     g_step_count = 0;
     rw_unlock();
     return 1;
@@ -264,7 +287,7 @@ void readwatch_arm(uint64_t addr, uint64_t size, unsigned kind) {
         }
         const int was_armed = p->armed;
         p->entries[p->refs++] = idx;
-        if (was_armed) continue;
+        if (was_armed || p->paused) continue;
         p->armed = 1;
         if (readwatch_arm_page(page)) continue;
         p->refs--;
@@ -320,6 +343,64 @@ void readwatch_rewrite(uint64_t addr, uint64_t size) {
     rw_unlock();
 }
 
+/* The runtime starts its own read or write of guest CPU memory: a page with a record loses its guard for the
+   bracket, its entries stay open. Caller holds no lock. */
+void readwatch_runtime_begin(uint64_t addr, uint64_t size) {
+    if (!g_readwatch_on || !size) return;
+    const uint64_t end = addr + size;
+    if (end < addr) return;
+    const uint64_t first = addr >> 12, last = (end - 1) >> 12;
+    rw_lock();
+    for (uint64_t page = first; page <= last; page++) {
+        RwPage* p = page_find(page);
+        if (!p) continue;
+        if (!p->paused && p->refs && p->armed) {
+            readwatch_disarm_page(page);
+            p->armed = 0;
+        }
+        p->paused++;
+    }
+    rw_unlock();
+}
+
+/* The runtime's access is done: the pages that still have entries get their guard back, a page with none loses its
+   record. A page with no begin is a caller fault: one line, no change. Caller holds no lock. */
+void readwatch_runtime_end(uint64_t addr, uint64_t size) {
+    if (!g_readwatch_on || !size) return;
+    const uint64_t end = addr + size;
+    if (end < addr) return;
+    const uint64_t first = addr >> 12, last = (end - 1) >> 12;
+    int bad = 0;
+    uint64_t bad_page = 0;
+    rw_lock();
+    for (uint64_t page = first; page <= last; page++) {
+        RwPage* p = page_find(page);
+        if (!p) continue;
+        if (!p->paused) {
+            if (!bad) {
+                bad = 1;
+                bad_page = page;
+            }
+            continue;
+        }
+        p->paused--;
+        if (p->paused) continue;
+        if (!p->refs) {
+            if (p->armed) {
+                readwatch_disarm_page(page);
+                p->armed = 0;
+            }
+            page_remove(page);
+            continue;
+        }
+        if (p->armed) continue;
+        p->armed = 1;
+        if (!readwatch_arm_page(page)) p->armed = 0;
+    }
+    rw_unlock();
+    if (bad) LOG("perf-read: runtime end of page %llu has no begin\n", (unsigned long long)bad_page);
+}
+
 void readwatch_skip(uint64_t size, unsigned kind) {
     if (!g_readwatch_on) return;
     if (kind >= RW_N) kind = RW_OTHER;
@@ -367,6 +448,10 @@ ReadWatchFault readwatch_fault(uint64_t addr, int is_write, int runtime) {
     const uint64_t page = addr >> 12;
     ReadWatchFault result;
     rw_lock();
+    if (runtime)
+        g_rw_fault_rt++;
+    else
+        g_rw_fault_guest++;
     RwPage* p = page_find(page);
     if (!p) {
         g_rw_stray++;
@@ -416,11 +501,26 @@ static size_t line_add(char* out, size_t size, size_t used, const char* fmt, ...
     return used + (size_t)n;
 }
 
+int readwatch_window_due(uint64_t now_ns) {
+    if (!g_rw_window_set) {
+        g_rw_window_set = 1;
+        g_rw_window_start = now_ns;
+        if (!g_rw_line_ns) g_rw_line_ns = now_ns;
+        return 0;
+    }
+    if (now_ns - g_rw_window_start < READWATCH_WINDOW_NS) return 0;
+    g_rw_window_start = now_ns;
+    return 1;
+}
+
 size_t readwatch_line(char* out, size_t size) {
     static const char* const names[RW_N] = {"rw_xfb", "rw_draw_storage", "rw_dispatch", "rw_atlas", "rw_other"};
     if (!out || size < 1) return 0;
     out[0] = 0;
+    const uint64_t now = plat_ns();
     rw_lock();
+    const uint64_t window_ns = g_rw_line_ns && now > g_rw_line_ns ? now - g_rw_line_ns : 0;
+    g_rw_line_ns = now;
     size_t used = line_add(out, size, 0, "perf-read:");
     for (unsigned k = 0; k < RW_N; k++) {
         const ReadWatchCounts* c = &g_rw_stats[k];
@@ -433,8 +533,12 @@ size_t readwatch_line(char* out, size_t size) {
     used = line_add(out, size, used, " shared=%llu stray=%llu unarmed=%llu ignored=%llu open=%u",
                     (unsigned long long)g_rw_shared, (unsigned long long)g_rw_stray,
                     (unsigned long long)g_rw_unarmed, (unsigned long long)g_rw_ignored, g_rw_open);
+    used = line_add(out, size, used, " faults_guest=%llu faults_rt=%llu steps=%llu window_ms=%llu",
+                    (unsigned long long)g_rw_fault_guest, (unsigned long long)g_rw_fault_rt,
+                    (unsigned long long)g_rw_steps, (unsigned long long)(window_ns / 1000000ull));
     memset(g_rw_stats, 0, sizeof g_rw_stats);
     g_rw_shared = g_rw_stray = g_rw_unarmed = g_rw_ignored = 0;
+    g_rw_fault_guest = g_rw_fault_rt = g_rw_steps = 0;
     g_rw_refused_logged = 0;
     rw_unlock();
     return used;
@@ -442,7 +546,15 @@ size_t readwatch_line(char* out, size_t size) {
 
 void readwatch_present(void) {
     if (!g_readwatch_on) return;
-    if (__atomic_add_fetch(&g_rw_present, 1, __ATOMIC_RELAXED) % READWATCH_WINDOW) return;
+    __atomic_add_fetch(&g_rw_present, 1, __ATOMIC_RELAXED);
+    if (!readwatch_window_due(plat_ns())) return;
+    char line[READWATCH_LINE_SIZE];
+    readwatch_line(line, sizeof line);
+    LOG("%s\n", line);
+}
+
+void readwatch_exit(void) {
+    if (!g_readwatch_on) return;
     char line[READWATCH_LINE_SIZE];
     readwatch_line(line, sizeof line);
     LOG("%s\n", line);

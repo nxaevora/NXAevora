@@ -65,6 +65,8 @@ typedef struct GfxOut {
 enum { RW_XFB, RW_DRAW_STORAGE, RW_DISPATCH, RW_ATLAS, RW_OTHER, RW_N };
 int g_readwatch_on = 0;
 static void readwatch_rewrite(u64 addr, u64 size) { (void)addr; (void)size; }
+static void readwatch_runtime_begin(u64 addr, u64 size) { (void)addr; (void)size; }
+static void readwatch_runtime_end(u64 addr, u64 size) { (void)addr; (void)size; }
 static int readwatch_output_kind(void) { return RW_OTHER; }
 static u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     if (cpu) *cpu = gva;

@@ -59,6 +59,8 @@ typedef void* VmaAllocation;
 int g_readwatch_on = 0;
 static void readwatch_arm(u64 addr, u64 size, unsigned kind) { (void)addr; (void)size; (void)kind; }
 static void readwatch_skip(u64 size, unsigned kind) { (void)size; (void)kind; }
+static void readwatch_runtime_begin(u64 addr, u64 size) { (void)addr; (void)size; }
+static void readwatch_runtime_end(u64 addr, u64 size) { (void)addr; (void)size; }
 static u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
     if (cpu) *cpu = gva;
     return max;

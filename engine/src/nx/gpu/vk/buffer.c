@@ -2086,6 +2086,12 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
     o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), len);
     if (!o) return 0;
     wr_step(&wr_t, st, PWS_RECORD);
+    int rw_bracket = 0;
+    u64 rw_cpu = 0;
+    if (g_readwatch_on && gmmu_run(gva, len, &rw_cpu) == len) {
+        readwatch_runtime_begin(rw_cpu, len);
+        rw_bracket = 1;
+    }
     if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
         o->composed = 1;
@@ -2093,10 +2099,12 @@ int vk_buf_copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off) {
         const u8* src = guest_bytes(gva, len);
         if (!src) {
             free(o);
+            if (rw_bracket) readwatch_runtime_end(rw_cpu, len);
             return 0;
         }
         memcpy(o->org, src, len);
     }
+    if (rw_bracket) readwatch_runtime_end(rw_cpu, len);
     wr_step(&wr_t, st, PWS_ORIGINAL);
     out_map(o, gva);
     wr_step(&wr_t, st, PWS_MAP);

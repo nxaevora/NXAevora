@@ -613,6 +613,7 @@ static void frontend_loop(void) {
     }
     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
     snx_save_before_exit();
+    readwatch_exit();
     LOG("Exit.\n");
     snx_tracy_shutdown();
     snx_progress_done(SNX_PROGRESS_STAGE_RUN);
@@ -920,7 +921,8 @@ int snx_main(int argc, char** argv) {
         const char* perf_read = getenv("SNX_ARCEUS_PERF_READ"); /* PERF-READ: the landed results the CPU reads */
         readwatch_start(perf_read && !strcmp(perf_read, "1"));
         if (g_readwatch_on)
-            LOG("perf-read: on, a line every %u presents (SNX_ARCEUS_PERF_READ)\n", READWATCH_WINDOW);
+            LOG("perf-read: on, a line every %llu s and at exit (SNX_ARCEUS_PERF_READ)\n",
+                (unsigned long long)(READWATCH_WINDOW_NS / 1000000000ull));
         const char* probes = getenv("SNX_ARCEUS_PERF_PROBES"); /* PERF-29's line, only with the timing line */
         g_perf_probes = g_perf_times && probes && !strcmp(probes, "1");
         if (g_perf_probes) {

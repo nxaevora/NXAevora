@@ -14,7 +14,7 @@ enum { RW_XFB, RW_DRAW_STORAGE, RW_DISPATCH, RW_ATLAS, RW_OTHER, RW_N };
 #define READWATCH_PAGES 16384u  /* the page records of the page table: open addressed, no tombstone */
 #define READWATCH_PAGE_ENTRIES 64u /* the open entries one page record holds */
 #define READWATCH_STEP_PAGES 4u    /* the pages one thread re-guards after one instruction */
-#define READWATCH_WINDOW 600u   /* the presents between two perf-read lines */
+#define READWATCH_WINDOW_NS 10000000000ull /* the host time between two perf-read lines: 10 s */
 #define READWATCH_PAGE_SIZE 4096u
 #define READWATCH_LINE_SIZE 1024u
 
@@ -35,7 +35,11 @@ void readwatch_arm(uint64_t addr, uint64_t size, unsigned kind); /* one result l
 void readwatch_rewrite(uint64_t addr, uint64_t size);            /* a new writable result covers the range */
 void readwatch_skip(uint64_t size, unsigned kind);               /* a result the probe could not guard */
 void readwatch_host_access(uint64_t addr, uint64_t size);        /* a host OS call into guest CPU memory */
-void readwatch_present(void);        /* one present: the line every READWATCH_WINDOW of them */
+void readwatch_runtime_begin(uint64_t addr, uint64_t size); /* the runtime starts reading or writing guest CPU bytes */
+void readwatch_runtime_end(uint64_t addr, uint64_t size);   /* that access is done: guard the pages that stayed open */
+void readwatch_present(void);        /* one present: the line after each READWATCH_WINDOW_NS of host time */
+void readwatch_exit(void);           /* the last line, at the game's exit */
+int readwatch_window_due(uint64_t now_ns); /* 1 when now_ns starts a new window, then that time is its start */
 size_t readwatch_line(char* out, size_t size); /* the line now, then the window's counts start again */
 ReadWatchFault readwatch_fault(uint64_t addr, int is_write, int runtime); /* what a guard fault was */
 int readwatch_step(void); /* the Windows handler's single step: guard the thread's pending pages again, 1 if any */

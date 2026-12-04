@@ -5,9 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
 
@@ -50,6 +52,9 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
     if (!size) return 1;
     if (in_guest(res, size) || in_guest(org, size)) fatal("vulkan: a storage result compared in guest memory");
     if (!memcmp(res, org, size)) return 1; /* nothing written: no guest read, allocation or flush */
+    u64 rw_cpu = 0;
+    const int rw_bracket = g_readwatch_on && gmmu_run(addr, size, &rw_cpu) == size;
+    if (rw_bracket) readwatch_runtime_begin(rw_cpu, size);
     vk_result_begin();
     vk_rt_before_write(addr, size);
     u8* dst = gmem_ptr(addr, size);
@@ -107,6 +112,7 @@ static int write_changed(u64 addr, const u8* res, const u8* org, u32 size, Landi
     if (written && g_perf_times) perf_count(&g_perf, PC_WC_BYTES, written);
     if (changed) gpu_mem_written_shader(addr, size); /* other GPU virtual addresses can alias these guest pages */
     vk_result_end();
+    if (rw_bracket) readwatch_runtime_end(rw_cpu, size);
     return found;
 }
 void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size) {
