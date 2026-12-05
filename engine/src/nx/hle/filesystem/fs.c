@@ -1079,33 +1079,103 @@ static int check_transfer(i64 offset, IpcBuf buffer, i64 size) {
     R_UNLESS((i64)buffer.size >= 0 && (u64)size <= buffer.size, FS_INVALID_SIZE);
     R_SUCCEED();
 }
+/* The longest piece of a guest transfer that a host buffer holds at once: no kernel call sees guest memory, which a
+   unit replace can freeze or take out of the guest's mapping */
+#define FS_IO_CHUNK ((u64)1 << 20)
+
+/* sz bytes of the file f at off into guest memory at a, in FS_IO_CHUNK pieces: each piece is read into a host buffer
+   and copied to the guest. locked tells that the caller holds tree.lock, which then stays held; with 0, each piece is
+   read under the lock and the copy takes none. strict makes a short piece an error; clear clears the stream's error and
+   end flags before each piece. *got is the bytes read. 0, or FS_OUT_OF_RANGE */
+static int file_read_guest(FILE* f, u64 off, u64 a, u64 sz, int strict, int clear, int locked, u64* got) {
+    u64 done = 0, len = sz < FS_IO_CHUNK ? sz : FS_IO_CHUNK;
+    u8* buf;
+    int rc = 0;
+    *got = 0;
+    buf = malloc((size_t)len);
+    if (!buf) {
+        LOG("fs: read buffer of %llu bytes: out of memory\n", (unsigned long long)len);
+        return FS_OUT_OF_RANGE;
+    }
+    while (done < sz) {
+        u64 n = sz - done < FS_IO_CHUNK ? sz - done : FS_IO_CHUNK;
+        size_t r;
+        int err;
+        if (!locked) pm_lock(&g_hle.fs.tree.lock);
+        if (file_seek(f, off + done)) {
+            if (!locked) pm_unlock(&g_hle.fs.tree.lock);
+            rc = FS_OUT_OF_RANGE;
+            break;
+        }
+        if (clear) clearerr(f);
+        r = fread(buf, 1, (size_t)n, f);
+        err = ferror(f);
+        if (!locked) pm_unlock(&g_hle.fs.tree.lock);
+        if (r) memcpy(GP(a + done), buf, r);
+        done += r;
+        if (err) {
+            rc = FS_OUT_OF_RANGE;
+            break;
+        }
+        if (r < n) { /* the end of the file: short is valid unless the caller needs the whole size */
+            if (strict) rc = FS_OUT_OF_RANGE;
+            break;
+        }
+    }
+    free(buf);
+    *got = done;
+    return rc;
+}
+
+/* sz bytes of the RomFS at off into guest memory at a, in FS_IO_CHUNK pieces through a host buffer, so no kernel call
+   sees guest memory. 0, or FS_OUT_OF_RANGE when a piece cannot be read (the guest still gets its bytes, zeroed) */
+static int romfs_read_guest(u64 off, u64 a, u64 sz) {
+    u64 done = 0, len = sz < FS_IO_CHUNK ? sz : FS_IO_CHUNK;
+    u8* buf;
+    int rc = 0;
+    buf = malloc((size_t)len);
+    if (!buf) {
+        LOG("fs: RomFS read buffer of %llu bytes: out of memory\n", (unsigned long long)len);
+        return FS_OUT_OF_RANGE;
+    }
+    while (done < sz) {
+        u64 n = sz - done < FS_IO_CHUNK ? sz - done : FS_IO_CHUNK;
+        if (romfs_read(off + done, buf, n, 0)) rc = FS_OUT_OF_RANGE;
+        memcpy(GP(a + done), buf, (size_t)n);
+        done += n;
+    }
+    free(buf);
+    return rc;
+}
 static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i64 size_in) {
     FileData* data = self->data;
     u64 off = (u64)offset, sz = (u64)size_in, a = buffer.addr;
-    int rc = check_transfer(offset, buffer, size_in);
+    int rc = check_transfer(offset, buffer, size_in), in_mem;
     if (rc) return rc;
     if (!sz) R_SUCCEED();
-    /* the reads below go through the kernel, which can't wait on memory the GPU holds: it lands first */
+    /* the reads below never hand guest memory to the kernel: each piece lands in a host buffer, and an ordinary copy
+       moves it to the guest, where a frozen unit waits for a thaw */
     if (buffer_valid(a, sz)) own_acquire(a, sz);
     if (!data) { /* the RomFS */
         R_UNLESS(sz <= (u64)INT64_MAX - off && romfs_in(off, sz), FS_OUT_OF_RANGE);
         R_UNLESS(buffer_valid(a, sz), FS_OUT_OF_RANGE);
         if (g_readwatch_on) readwatch_host_access(a, sz);
-        return romfs_read(off, GP(a), sz, 0) ? FS_OUT_OF_RANGE : 0;
+        return romfs_read_guest(off, a, sz);
     }
     R_UNLESS(sz <= (u64)INT64_MAX - off && buffer_valid(a, sz), FS_OUT_OF_RANGE);
     pm_lock(&g_hle.fs.tree.lock);
+    in_mem = node_in_memory(data->node);
     if (off > data->node->size || sz > data->node->size - off)
         rc = FS_OUT_OF_RANGE;
-    else if (node_in_memory(data->node)) {
+    else if (in_mem) {
         if (sz) memcpy(GP(a), node_memory(data->node) + off, (size_t)sz);
-    } else if (file_seek(data->f, off)) {
-        rc = FS_OUT_OF_RANGE;
-    } else {
-        if (g_readwatch_on) readwatch_host_access(a, sz);
-        if (fread(GP(a), 1, (size_t)sz, data->f) != sz) rc = FS_OUT_OF_RANGE;
     }
     pm_unlock(&g_hle.fs.tree.lock);
+    if (!rc && !in_mem) {
+        u64 n;
+        if (g_readwatch_on) readwatch_host_access(a, sz);
+        rc = file_read_guest(data->f, off, a, sz, 1, 0, 0, &n);
+    }
     return rc;
 }
 /* the read-only storages: their backend rejects Write and SetSize, after the adapter's argument checks. Flush
@@ -1190,11 +1260,11 @@ static int nn_fssrv_sf_IFile_Read(SvcObj* self, nn_fs_ReadOption option, i64 off
     if (node_in_memory(f->node)) {
         if (sz) memcpy(GP(a), node_memory(f->node) + off, (size_t)sz);
     } else {
-        R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
-        clearerr(f->f);
+        /* the dispatcher holds tree.lock; the copy may wait for a thaw under it, and the freezer never takes it */
+        int rc;
         if (g_readwatch_on) readwatch_host_access(a, sz);
-        n = fread(GP(a), 1, (size_t)sz, f->f);
-        R_UNLESS(!ferror(f->f), FS_OUT_OF_RANGE);
+        rc = file_read_guest(f->f, off, a, sz, 0, 1, 1, &n);
+        R_TRY(rc);
     }
     __atomic_add_fetch(&g_fs_bytes_read, n, __ATOMIC_RELAXED);
     *bytes_read = (i64)n;
@@ -1214,10 +1284,35 @@ static int nn_fssrv_sf_IFile_Write(SvcObj* self, nn_fs_WriteOption option, i64 o
     own_acquire(a, sz); /* write() can't wait on memory the GPU holds: it lands first */
     if (g_readwatch_on) readwatch_host_access(a, sz);
     SNX_ZONE_TV(z, "fs write", sz, "%s", f->node->name);
-    size_t n = fwrite(GP(a), 1, (size_t)sz, f->f);
+    u64 len = sz < FS_IO_CHUNK ? sz : FS_IO_CHUNK;
+    size_t n = 0;
+    int rc = 0;
+    u8* buf = malloc((size_t)len);
+    if (!buf) {
+        LOG("fs: write buffer of %llu bytes: out of memory\n", (unsigned long long)len);
+        return FS_NO_SPACE;
+    }
+    /* the dispatcher holds tree.lock; the copy may wait for a thaw under it, and the freezer never takes it */
+    while (n < sz) {
+        u64 chunk = sz - n < FS_IO_CHUNK ? sz - n : FS_IO_CHUNK;
+        size_t w;
+        memcpy(buf, GP(a + n), (size_t)chunk);
+        if (file_seek(f->f, off + n)) {
+            rc = FS_OUT_OF_RANGE;
+            break;
+        }
+        w = fwrite(buf, 1, (size_t)chunk, f->f);
+        if (w && off + n + w > f->node->size) f->node->size = off + n + w;
+        n += w;
+        if (w < chunk) {
+            rc = FS_NO_SPACE;
+            break;
+        }
+    }
+    if (!rc && fflush(f->f)) rc = FS_NO_SPACE;
+    free(buf);
     __atomic_add_fetch(&g_fs_bytes_written, n, __ATOMIC_RELAXED);
-    if (n && off + n > f->node->size) f->node->size = off + n;
-    R_UNLESS(n == sz && !fflush(f->f), FS_NO_SPACE);
+    R_UNLESS(!rc, rc);
     R_SUCCEED();
 }
 static int nn_fssrv_sf_IFile_Flush(SvcObj* self) {

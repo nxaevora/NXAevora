@@ -157,6 +157,10 @@ static u64 g_host_page = PAGE; /* plat_vm_page: set by mem_init, before other th
 static u64 g_unit = PAGE; /* the width of a pool view (plat_alias_unit); set by mem_init, before other threads */
 static u64 g_unit_mask;   /* g_unit - 1, g_unit a power of two */
 static int g_pool_on;     /* plat_alias_init worked; set by mem_init, before other threads */
+/* Test hook of a unit replace's window: NULL in the engine, set only by memory_alias.c and memory_own.c through
+   mem_set_replace_hook. It is called after the pool copy and before plat_alias_map, and at the demotion */
+static void (*g_replace_hook)(u64, u64);
+void mem_set_replace_hook(void (*fn)(u64, u64)) { g_replace_hook = fn; }
 static u64 unit_lo(u64 a) { return a & ~g_unit_mask; }
 static u64 unit_hi(u64 a) { return (a + g_unit_mask) & ~g_unit_mask; }
 /* the platform's pool offset plus 1 of a when its unit is a view (design B), else 0 */
@@ -404,9 +408,10 @@ static u32 g_nrun, g_caprun;
    changes nothing */
 #define POOL_USE_MAX 16384
 typedef struct {
-    u64 unit; /* the guest base of the unit */
+    u64 unit;     /* the guest base of the unit */
     u32 uses;
-    int owner; /* the unit holds the pool range (a promoted source), not a view of another unit's range */
+    int owner;    /* the unit holds the pool range (a promoted source), not a view of another unit's range */
+    u32 src_pages; /* the pages of the unit a promoted source covers: a live block elsewhere keeps the view */
 } PoolUse;
 static PoolUse g_use[POOL_USE_MAX];
 static u32 g_nuse;
@@ -460,6 +465,7 @@ static PoolUse* use_need_nl(u64 a) {
     e->unit = unit;
     e->uses = 0;
     e->owner = 0;
+    e->src_pages = 0;
     return e;
 }
 static void use_remove_nl(PoolUse* e) {
@@ -498,6 +504,32 @@ static void use_owner_nl(u64 a, u64 size) {
         if (e) e->owner = 1;
     }
 }
+/* marks the pages a promoted source covers: a live block on a page the unit did not promote keeps the view at the
+   demotion, so a neighbour is never read through a placeholder */
+static void use_source_nl(u64 a, u64 size) {
+    u64 at, uend;
+    if (!g_pool_on || g_unit == PAGE || !size) return;
+    at = unit_lo(a);
+    uend = unit_hi(a + size - 1);
+    for (; at < uend; at += g_unit) {
+        PoolUse* e = use_need_nl(at);
+        u64 lo = a > at ? a : at, hi = a + size < at + g_unit ? a + size : at + g_unit;
+        u32 i, mask = 0;
+        if (!e || lo >= hi) continue;
+        /* the pages the source's own blocks cover, not the free gaps mem_own_prepare's whole-unit promote spans: a live
+           block on a free page is a neighbour that keeps the view */
+        for (i = blk_index_nl(lo); i < g_nblk && g_blk[i].addr < hi; i++) {
+            const MemBlock* b = &g_blk[i];
+            u64 blo = b->addr > lo ? b->addr : lo, bhi = blk_end(b) < hi ? blk_end(b) : hi;
+            u32 first, last;
+            if (b->state == MS_FREE || b->state == MS_INACCESSIBLE || blo >= bhi) continue;
+            first = (u32)((blo - at) / PAGE);
+            last = (u32)((bhi - at) / PAGE);
+            mask |= last - first >= 32 ? ~0u : ((1u << (last - first)) - 1) << first;
+        }
+        if (mask) e->src_pages |= mask;
+    }
+}
 /* the views of [a, a + size) that no block uses any more: unmapped, their pool range given back when nothing maps it */
 static void use_release_empty_nl(u64 a, u64 size) {
     u64 at, uend;
@@ -512,20 +544,35 @@ static void use_release_empty_nl(u64 a, u64 size) {
 static void view_free_nl(u64 at) {
     PoolUse* e = use_find_nl(at);
     u64 p, off, uend = at + g_unit;
-    int mapped = 0;
+    int mapped = 0, source = 0;
     u32 i;
     if (!e || e->uses) return;
+    if (g_replace_hook) g_replace_hook(at, g_unit);
+    /* a live block on a page that is not one of the unit's promoted source pages keeps the view: a private replace
+       would read that neighbour through the placeholder, and a guest access there would crash or lose its write */
+    for (i = blk_index_nl(at); i < g_nblk && g_blk[i].addr < uend && !mapped; i++) {
+        const MemBlock* b = &g_blk[i];
+        u64 lo = b->addr > at ? b->addr : at, hi = blk_end(b) < uend ? blk_end(b) : uend;
+        u32 first, last, mask;
+        if (b->state == MS_FREE || b->state == MS_INACCESSIBLE || lo >= hi) continue;
+        first = (u32)((lo - at) / PAGE);
+        last = (u32)((hi - at) / PAGE);
+        mask = last - first >= 32 ? ~0u : ((1u << (last - first)) - 1) << first;
+        if (mask & ~e->src_pages) { /* a page the unit did not promote: a neighbour */
+            mapped = 1;
+            continue;
+        }
+        source = 1; /* only the demoted source's own pages may go back */
+    }
+    if (mapped) return; /* the unit stays a view while a neighbour page is still mapped */
     p = unit_pool_nl(at);
     if (!p) {
         use_remove_nl(e);
         return;
     }
     off = p - 1;
-    /* a guest page still mapped in the unit reads the pool's bytes back; a view alone is only unmapped */
-    for (i = blk_index_nl(at); i < g_nblk && g_blk[i].addr < uend && !mapped; i++)
-        if (g_blk[i].state != MS_FREE && g_blk[i].state != MS_INACCESSIBLE) mapped = 1;
-    if (mapped) {
-        unpool_nl(at, g_unit, &off);
+    if (source) {
+        unpool_nl(at, g_unit, &off); /* the source's pages alone: their private pages come back */
     } else if (plat_alias_unmap(GP(at), g_unit)) {
         fatal("Could not unmap a view of the alias pool at %p", (void*)(uintptr_t)at);
     }
@@ -696,6 +743,7 @@ static void unpool_nl(u64 a, u64 size, const u64* off) {
 static int promote_page_nl(u64 a, u64 size) {
     u64 end = a + size, off;
     u32 i;
+    int r = 0;
     if (!g_pool_on || pool_run_nl(a, size)) return 0;
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -710,15 +758,22 @@ static int promote_page_nl(u64 a, u64 size) {
     /* the copy goes through the kernel, which can't wait on trapped pages: what the GPU holds there lands first (the
        caller holds the renderer's lock, which landing takes on this thread) */
     own_acquire(a, size);
-    if (pool_alloc_nl(size, &off, 0)) return MEM_NOMEM;
+    plat_freeze(GP(a), size);
+    if (pool_alloc_nl(size, &off, 0)) {
+        r = MEM_NOMEM;
+        goto out;
+    }
     if (plat_alias_write(off, GP(a), size)) {
         pool_free_nl(off, size);
-        return MEM_NOMEM;
+        r = MEM_NOMEM;
+        goto out;
     }
+    if (g_replace_hook) g_replace_hook(a, size);
     if (plat_alias_map(GP(a), off, size)) {
-        unpool_nl(a, size, &off);
-        pool_free_nl(off, size);
-        return MEM_NOMEM;
+        /* the failed map may have released the private pages: the source's bytes are only in the pool. Map the same
+           run again; if that fails too, there is no safe rollback */
+        if (plat_alias_map(GP(a), off, size))
+            fatal("promote: could not map the source's pool run back at %p", (void*)(uintptr_t)a);
     }
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) { /* the old pool pages, not mapped any more */
         const MemBlock* b = &g_blk[i];
@@ -728,7 +783,9 @@ static int promote_page_nl(u64 a, u64 size) {
         }
     }
     pool_set_nl(a, size, off + 1);
-    return 0;
+out:
+    plat_thaw();
+    return r;
 }
 
 static void demote_page_nl(u64 a, u64 size) {
@@ -777,14 +834,32 @@ static int alias_map_page_nl(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
 }
 
 
+/* Whether a map of src at dst of size can share the pool's pages: whole units with the same place in a unit, and the
+   rounded source unit holds no code and no view other than the source's own. One rule for alias_map_nl's choice and
+   for mem_alias_begin's promote. mem_alias_begin passes src for dst: its destination is not known yet. */
+static int can_view_nl(u64 dst, u64 src, u64 size) {
+    u64 ua, uend;
+    u32 i;
+    if (!g_pool_on || g_unit == PAGE) return 1;
+    if ((dst & g_unit_mask) || (size & g_unit_mask) || ((src - dst) & g_unit_mask) != 0) return 0;
+    if (pool_run_nl(src, size)) return 1;
+    ua = unit_lo(src);
+    uend = unit_hi(src + size - 1);
+    for (i = blk_index_nl(ua); i < g_nblk && g_blk[i].addr < uend; i++) {
+        const MemBlock* b = &g_blk[i];
+        if (b->state == MS_CODE || b->pool) return 0;
+    }
+    return 1;
+}
 /* Moves mapped memory into the pool: its contents are copied there and the pool's pages mapped over it, so views of
    it can map them too. Memory that is pool pages already (a view of a view) stays as it is. Pool pages mapped here
    only (what an owner of GPU memory moved there, mem_own_prepare) move again with the rest, into one run, and their
    old pages are given back. A whole unit is used on Windows: its committed pages are copied, free neighbours read
-   zero, and a second source in the unit shares the view */
+   zero, and a second source in the unit shares the view. The unit is frozen while it is copied and replaced */
 static int promote_nl(u64 a, u64 size) {
     u64 ua, uend, usize, off = 0, zero = 0, at;
     u32 i;
+    int r = 0;
     if (!g_pool_on || !size) return 0;
     if (g_unit == PAGE) return promote_page_nl(a, size);
     ua = unit_lo(a);
@@ -795,6 +870,7 @@ static int promote_nl(u64 a, u64 size) {
         if (p) {
             pool_set_nl(a, size, p);
             use_recount_nl(a, size);
+            use_source_nl(a, size);
         }
         return 0;
     }
@@ -819,7 +895,11 @@ static int promote_nl(u64 a, u64 size) {
         }
     }
     own_acquire(ua, usize);
-    if (pool_alloc_nl(usize, &off, (int)zero)) return MEM_NOMEM;
+    plat_freeze(GP(ua), usize);
+    if (pool_alloc_nl(usize, &off, (int)zero)) {
+        r = MEM_NOMEM;
+        goto out;
+    }
     {
         int w = 0;
         for (i = blk_index_nl(ua); i < g_nblk && g_blk[i].addr < uend && !w; i++) {
@@ -830,13 +910,16 @@ static int promote_nl(u64 a, u64 size) {
         }
         if (w) {
             pool_free_nl(off, usize);
-            return MEM_NOMEM;
+            r = MEM_NOMEM;
+            goto out;
         }
     }
+    if (g_replace_hook) g_replace_hook(ua, usize);
     if (plat_alias_map(GP(ua), off, usize)) {
-        unpool_nl(ua, usize, &off);
-        pool_free_nl(off, usize);
-        return MEM_NOMEM;
+        /* the failed map may have released the private pages: the source's bytes are only in the pool. Map the same
+           run again; if that fails too, there is no safe rollback */
+        if (plat_alias_map(GP(ua), off, usize))
+            fatal("promote: could not map the source's pool run back at %p", (void*)(uintptr_t)ua);
     }
     { /* the source's blocks take the view; a mapped neighbour in the unit keeps no pool field and is not counted */
         u32 i2 = blk_split_nl(a), j2 = blk_split_nl(a + size), k2;
@@ -848,7 +931,10 @@ static int promote_nl(u64 a, u64 size) {
     }
     use_recount_nl(a, size);
     use_owner_nl(a, size);
-    return 0;
+    use_source_nl(a, size);
+out:
+    plat_thaw();
+    return r;
 }
 /* promote_nl undone for the source's blocks, once no other guest mapping of the unit is left: the unit is unmapped
    and its pool range freed only when its last block goes */
@@ -878,8 +964,9 @@ static int alias_map_nl(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
     if (!g_pool_on || g_unit == PAGE) return alias_map_page_nl(dst, src, size, state, perm);
     if (!range_is_nl(dst, size, MS_FREE, ANY, ANY)) return MEM_BADSTATE;
     own_acquire(src, size);
-    if ((dst & g_unit_mask) || (size & g_unit_mask) || ((src - dst) & g_unit_mask) != 0) {
-        WARN("memory: view at %p of %p is a copy: not whole %llu KiB units or not congruent\n",
+    if (!can_view_nl(dst, src, size)) {
+        WARN("memory: view at %p of %p is a copy: not whole %llu KiB units, not congruent, or its unit holds code or "
+             "another view\n",
              (void*)(uintptr_t)dst, (void*)(uintptr_t)src, (unsigned long long)(g_unit >> 10));
         if (commit_nl(dst, size)) return MEM_NOMEM;
         memcpy(GP(dst), GP(src), size);
@@ -1170,12 +1257,13 @@ int mem_pool_active(void) { return g_pool_on; }
    source while it is mapped again: a guest thread writing it meanwhile loses the write, as it would race the lock the
    caller is about to take on the console. The renderer is told of every range whose pages changed underneath */
 int mem_alias_begin(u64 src, u64 size) {
-    int r;
+    int r = 0;
     if (!page_range(&src, &size)) return MEM_BADSTATE;
     mapping_begin();
     own_acquire(src, size); /* owned memory has one mapping: what the GPU holds of src lands before views come */
     mem_lock();
-    r = promote_nl(src, size);
+    /* a copy needs no pool pages: the later alias_map_nl copies, so do not fail the map on a unit it cannot share */
+    if (can_view_nl(src, src, size)) r = promote_nl(src, size);
     mem_unlock();
     mapping_end();
     if (!r) gpu_mem_changed(src, size);
@@ -1295,9 +1383,7 @@ int mem_own_prepare(u64 a, u64 size, MemPoolRun* runs, u32 max, u32* n) {
             const MemBlock* b = &g_blk[blk_index_nl(hi)];
             hi = blk_end(b) < uend ? blk_end(b) : uend;
         }
-        plat_freeze(GP(unit_lo(lo)), unit_hi(hi - 1) - unit_lo(lo));
-        r = promote_nl(lo, hi - lo);
-        plat_thaw();
+        r = promote_nl(lo, hi - lo); /* the promote freezes its whole rounded unit */
         if (r) {
             r = -1;
             goto out;
@@ -1365,6 +1451,7 @@ void mem_pool_host_free(u8* p, u64 off, u64 size) {
     pool_free_nl(off, size);
     mem_unlock();
 }
+/* mem_map_pool's distinct result when the map is not whole units: the caller maps a copy at the same pages instead */
 int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
     int r = 0;
     u64 a, n;
@@ -1373,9 +1460,9 @@ int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
     n = size;
     if (g_unit != PAGE) {
         if ((off & g_unit_mask) || ((addr - off) & g_unit_mask)) {
-            WARN("memory: refused a pool map at %p from offset %llu: not whole %llu KiB units or not congruent\n",
+            WARN("memory: pool map at %p from offset %llu is a copy: not whole %llu KiB units or not congruent\n",
                  (void*)(uintptr_t)addr, (unsigned long long)off, (unsigned long long)(g_unit >> 10));
-            return MEM_BADSTATE;
+            return MEM_POOL_COPY;
         }
         a = unit_lo(addr);
         n = unit_hi(addr + size - 1) - a;

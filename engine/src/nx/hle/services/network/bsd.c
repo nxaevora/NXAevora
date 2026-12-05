@@ -35,6 +35,10 @@ enum {
     BSD_SOCKADDR_IN6 = 28,
 };
 
+/* The most bytes one socket call moves at once through a host buffer: no kernel call sees guest memory, which a unit
+   replace can freeze. A UDP datagram is at most 65507 bytes, so it always fits; a larger stream read is short */
+#define BSD_IO_MAX 65536
+
 /* ============================================================ the network option */
 /* the Eden room the console joined with ldn=room (room.c): the game's datagram sockets are the room's, and reach
    the members' addresses whatever the network option says */
@@ -555,17 +559,28 @@ static int64_t do_recv(Bsd* b, IpcBuf message, i32 fd, u32 gflags, IpcBuf addr, 
     SnxSocket* c = fd_get_bcast(b, fd);
     SnxSockAddr from = {0};
     int64_t r;
-    if (n && a) own_acquire(a, n); /* the kernel writes the buffer, and can't wait on memory the GPU holds */
+    if (n && a) own_acquire(a, n); /* the copy to the guest below can't wait on memory the GPU holds: it lands first */
     if (!n)
         r = 0; /* Eden: nothing to receive into, and a datagram stays queued */
     else if (!a)
         r = -SNX_EFAULT;
-    else if (c) {
-        if (g_readwatch_on) readwatch_host_access(a, n);
-        r = recv_either(s, c, GP(a), n, msg_in(gflags), &from);
-    } else {
-        if (g_readwatch_on) readwatch_host_access(a, n);
-        r = snx_socket_recv(s, GP(a), n, msg_in(gflags), addrlen ? &from : NULL, NULL);
+    else {
+        u64 cap = n < BSD_IO_MAX ? n : BSD_IO_MAX;
+        u8* buf = malloc((size_t)cap);
+        if (!buf) {
+            WARN("bsd: receive buffer of %llu bytes: out of memory\n", (unsigned long long)cap);
+            r = -SNX_ENOMEM;
+        } else {
+            if (c) {
+                if (g_readwatch_on) readwatch_host_access(a, n);
+                r = recv_either(s, c, buf, (size_t)cap, msg_in(gflags), &from);
+            } else {
+                if (g_readwatch_on) readwatch_host_access(a, n);
+                r = snx_socket_recv(s, buf, (size_t)cap, msg_in(gflags), addrlen ? &from : NULL, NULL);
+            }
+            if (r > 0) memcpy(GP(a), buf, (size_t)r);
+            free(buf);
+        }
     }
     snx_socket_unref(c);
     if (r > 0 && from.family && g_settings.log_level >= 2) {
@@ -601,9 +616,27 @@ static int64_t do_send(Bsd* b, IpcBuf message, i32 fd, u32 gflags, const SnxSock
             snx_net_broadcast_dest(to->addr, bcast, mapped.addr);
             to = &mapped;
         }
-        if (a) own_acquire(a, n); /* the kernel reads the buffer, and can't wait on memory the GPU holds */
+        if (a) own_acquire(a, n); /* the copy from the guest below can't wait on memory the GPU holds: it lands first */
         if (g_readwatch_on) readwatch_host_access(a, n);
-        r = snx_socket_send(s, a ? GP(a) : NULL, n, msg_in(gflags), to);
+        if (a && n) {
+            if (snx_socket_type(s) == SNX_SOCK_DGRAM && n > BSD_IO_MAX)
+                r = -SNX_EMSGSIZE; /* a datagram does not fit the host buffer */
+            else {
+                u64 cap = n < BSD_IO_MAX ? n : BSD_IO_MAX;
+                u8* buf = malloc((size_t)cap);
+                if (!buf) {
+                    WARN("bsd: send buffer of %llu bytes: out of memory\n", (unsigned long long)cap);
+                    r = -SNX_ENOMEM;
+                } else {
+                    memcpy(buf, GP(a), (size_t)cap);
+                    r = snx_socket_send(s, buf, (size_t)cap, msg_in(gflags), to);
+                    free(buf);
+                }
+            }
+        } else {
+            /* no bytes, or no buffer at all: the same call, with the guest's pointer left alone */
+            r = snx_socket_send(s, a ? GP(a) : NULL, n, msg_in(gflags), to);
+        }
     }
     if (guest_to && g_settings.log_level >= 2) {
         char t[64];

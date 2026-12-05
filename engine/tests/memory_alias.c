@@ -332,24 +332,24 @@ static void test_shared_memory(void) {
 
 /* a full pool: the calls fail with OutOfMemory and change nothing; shared memory falls back to a copy */
 static void test_pool_full(u64 info) {
-    u64 src = HEAP_BASE, dst = STACK_BASE + 0x10000, keep = g_pool_size, off;
+    u64 u = plat_alias_unit(), src = HEAP_BASE, dst = STACK_BASE + 0x10000, keep = g_pool_size, off;
     KObj* o = NULL;
     KShmem* s;
     u32 perm;
     u8* p;
-    g_pool_size = plat_alias_unit(); /* one view unit: enough for exactly one view */
-    p = mem_pool_host(plat_alias_unit(), &off);
+    g_pool_size = u; /* one view unit: enough for exactly one view */
+    p = mem_pool_host(u, &off);
     CHECK(p != NULL);
-    CHECK(svc_map_memory(dst, src, 0x2000) == R_OUTOFMEM);
+    CHECK(svc_map_memory(dst, src, u) == R_OUTOFMEM); /* a whole unit needs the pool */
     CHECK(state(dst) == MS_FREE && info_attr_perm(info, src, &perm) == 0 && perm == PERM_RW);
-    CHECK(svc_codemem_new(src, 0x2000, &o) == R_OUTOFMEM && !o);
+    CHECK(svc_codemem_new(src, u, &o) == R_OUTOFMEM && !o);
     CHECK(info_attr_perm(info, src, &perm) == 0 && perm == PERM_RW);
     s = kshmem_new(0x2000, "copy");
     CHECK(s && !s->pool && kshmem_ptr(s) == s->host);
     kshmem_destroy(&s->o);
-    mem_pool_host_free(p, off, plat_alias_unit());
-    CHECK(svc_map_memory(dst, src, 0x1000) == 0 && mem_pool_used() == plat_alias_unit()); /* one whole unit */
-    CHECK(svc_unmap_memory(dst, src, 0x1000) == 0 && mem_pool_used() == 0);
+    mem_pool_host_free(p, off, u);
+    CHECK(svc_map_memory(dst, src, u) == 0 && mem_pool_used() == u); /* one whole unit */
+    CHECK(svc_unmap_memory(dst, src, u) == 0 && mem_pool_used() == 0);
     g_pool_size = keep;
 }
 #if defined(_WIN32)
@@ -382,36 +382,39 @@ static void test_cycles(void) {
 
 /* a free page in a promoted unit: mapped, written, freed (it reads zero) and the source keeps the unit */
 static void test_neighbour_pages(void) {
-    u64 a = ALIAS_BASE + 0x2000000, b = a + 0x4000, off = ~0ull;
+    u64 u = plat_alias_unit(), a = ALIAS_BASE + 0x2000000, b = a + 0x4000, off = ~0ull;
     CHECK(mem_map(a, 0x1000, MS_NORMAL, PERM_RW) == 0);
     gw32(a, 0x1111);
-    CHECK(mem_alias_begin(a, 0x1000) == 0);
-    CHECK(mem_pool_used() == pool_rounded(0x1000));
+    CHECK(mem_alias_begin(a, u) == 0); /* a whole unit: a partial source is a copy */
+    CHECK(mem_pool_used() == pool_rounded(u));
     CHECK(mem_map(b, 0x1000, MS_NORMAL, PERM_RW) == 0);
     gw32(b, 0x1234);
     CHECK(gr32(b) == 0x1234 && gr32(a) == 0x1111);
-    if (plat_alias_unit() > 0x1000) CHECK(mem_pool_offset(b, &off) == 0); /* b shares the source's unit */
+    if (u > 0x1000) CHECK(mem_pool_offset(b, &off) == 0); /* b shares the source's unit */
     CHECK(mem_unmap(b, 0x1000) == 0);
-    CHECK(mem_pool_used() == pool_rounded(0x1000)); /* the source still uses the view */
+    CHECK(mem_pool_used() == pool_rounded(u)); /* the source still uses the view */
     CHECK(mem_map(b, 0x1000, MS_NORMAL, PERM_RW) == 0);
     CHECK(gr32(b) == 0); /* a freed page of a view reads zero */
     CHECK(mem_unmap(b, 0x1000) == 0);
-    mem_alias_end(a, 0x1000);
+    mem_alias_end(a, u);
     CHECK(mem_pool_used() == 0 && gr32(a) == 0x1111);
     CHECK(mem_unmap(a, 0x1000) == 0);
 }
 
-/* a neighbour mapped before the view stays: page 5 of a unit keeps its marker when page 2 becomes a view */
+/* a neighbour mapped before a partial map keeps its marker: the partial map is a copy, or a page view on POSIX */
 static void test_neighbour_stays(void) {
-    u64 base = HEAP_BASE + 0x180000, src = base + 0x2000, dst = STACK_BASE + 0x60000;
+    u64 u = plat_alias_unit(), base = HEAP_BASE + 0x180000, src = base + 0x2000, dst = STACK_BASE + 0x60000;
     CHECK(state(base) == MS_NORMAL && state(base + 0x5000) == MS_NORMAL);
     gw32(base + 0x5000, 0x5A5A5A5A);
     CHECK(svc_map_memory(dst, src, 0x1000) == 0);
-    CHECK(mem_pool_used() == pool_rounded(0x1000));
+    if (u > 0x1000)
+        CHECK(mem_pool_used() == 0); /* Windows: a partial source is a copy */
+    else
+        CHECK(mem_pool_used() == pool_rounded(0x1000));
     gw32(dst, 0x12345678);
     CHECK(svc_unmap_memory(dst, src, 0x1000) == 0);
     CHECK(gr32(base + 0x5000) == 0x5A5A5A5A); /* the neighbour keeps its bytes */
-    CHECK(gr32(src) == 0x12345678); /* the alias write is in the source page */
+    CHECK(gr32(src) == 0x12345678); /* the write is in the source page after the unmap */
     CHECK(mem_pool_used() == 0);
 }
 
@@ -434,24 +437,24 @@ static void test_partial_unit_copy(void) {
     CHECK(mem_pool_used() == 0);
 }
 
-/* two promoted sources that share a unit (one page each on POSIX) share one view until both end */
+/* two whole-unit sources, each a view: unmapping each gives its own run back */
 static void test_two_sources(void) {
-    u64 a = ALIAS_BASE + 0x3000000, b = a + 0x4000, used = mem_pool_used();
-    u64 one = pool_rounded(0x1000), both = one * (plat_alias_unit() > 0x1000 ? 1 : 2);
-    CHECK(mem_map(a, 0x1000, MS_NORMAL, PERM_RW) == 0 && mem_map(b, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    u64 u = plat_alias_unit(), one = pool_rounded(u);
+    u64 a = ALIAS_BASE + 0x3000000, b = a + u, used = mem_pool_used();
+    CHECK(mem_map(a, u, MS_NORMAL, PERM_RW) == 0 && mem_map(b, u, MS_NORMAL, PERM_RW) == 0);
     gw32(a, 0xAAAA);
     gw32(b, 0xBBBB);
-    CHECK(mem_alias_begin(a, 0x1000) == 0);
-    CHECK(mem_alias_begin(b, 0x1000) == 0);
-    CHECK(mem_pool_used() == used + both);
+    CHECK(mem_alias_begin(a, u) == 0);
+    CHECK(mem_alias_begin(b, u) == 0);
+    CHECK(mem_pool_used() == used + 2 * one);
     CHECK(gr32(a) == 0xAAAA && gr32(b) == 0xBBBB);
-    mem_alias_end(a, 0x1000);
+    mem_alias_end(a, u);
     gw32(b, 0xCCCC);
     CHECK(gr32(b) == 0xCCCC && gr32(a) == 0xAAAA);
     CHECK(mem_pool_used() == used + one); /* only the source that still holds a view keeps a run */
-    mem_alias_end(b, 0x1000);
+    mem_alias_end(b, u);
     CHECK(mem_pool_used() == used);
-    CHECK(mem_unmap(a, 0x1000) == 0 && mem_unmap(b, 0x1000) == 0);
+    CHECK(mem_unmap(a, u) == 0 && mem_unmap(b, u) == 0);
 }
 
 /* a pool range given back reads zero when handed out again, through mem_pool_host */
@@ -644,6 +647,219 @@ static void test_restore_shared(void) {
         CHECK(mem_pool_used() == base + unit); /* POSIX: the state loader keeps the run */
 }
 
+/* mem.c's test-only replace hook: NULL in the engine, set here to hold a unit replace at its window */
+
+#if defined(_WIN32)
+/* a deterministic replace window: a helper thread makes one access while the hook holds the replacing thread */
+typedef struct {
+    HANDLE go, started, done, thread;
+    int wait_done;
+    void (*fn)(void*);
+    void* arg;
+} Window;
+static Window* g_window;
+static void window_hook(u64 a, u64 size) {
+    Window* w = g_window;
+    (void)a, (void)size;
+    if (!w) return;
+    SetEvent(w->go);
+    WaitForSingleObject(w->wait_done ? w->done : w->started, 10000);
+}
+static DWORD WINAPI window_thread(LPVOID p) {
+    Window* w = (Window*)p;
+    WaitForSingleObject(w->go, INFINITE);
+    SetEvent(w->started);
+    w->fn(w->arg);
+    SetEvent(w->done);
+    return 0;
+}
+static void window_start(void (*fn)(void*), void* arg, int wait_done) {
+    Window* w = (Window*)calloc(1, sizeof *w);
+    CHECK(w != NULL);
+    w->fn = fn;
+    w->arg = arg;
+    w->wait_done = wait_done;
+    w->go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->started = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->thread = CreateThread(NULL, 0, window_thread, w, 0, NULL);
+    CHECK(w->thread != NULL);
+    g_window = w;
+    mem_set_replace_hook(window_hook);
+}
+static void window_finish(void) {
+    Window* w = g_window;
+    mem_set_replace_hook(NULL);
+    g_window = NULL;
+    if (!w) return;
+    SetEvent(w->go); /* in case the promote never called the hook */
+    WaitForSingleObject(w->thread, 10000);
+    WaitForSingleObject(w->done, 10000);
+    CloseHandle(w->thread);
+    CloseHandle(w->go);
+    CloseHandle(w->started);
+    CloseHandle(w->done);
+    free(w);
+}
+typedef struct {
+    u64 a;
+    u32 value, got;
+} RwArg;
+static void rw_read(void* p) {
+    RwArg* r = (RwArg*)p;
+    memcpy(&r->got, GP(r->a), sizeof r->got);
+}
+
+/* B5: a map whose rounded source unit holds another view is a copy, not a refused view (report 20 section 1 item 5) */
+static void test_view_neighbour_unit_copy(void) {
+    u64 unit = plat_alias_unit(), base = ALIAS_BASE + 0x4200000;
+    u64 prev = base - unit, src = base - 0xF000, dst = STACK_BASE + 0x91000, off = ~0ull;
+    MemPoolRun runs[4];
+    u32 n;
+    if (unit <= 0x1000) {
+        printf("test_view_neighbour_unit_copy skipped: the unit is a page\n");
+        return;
+    }
+    CHECK(mem_map(prev, 2 * unit, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(prev), 0x11, (size_t)(2 * unit));
+    gw32(src, 0x11223344);          /* the source's bytes in the previous unit */
+    gw32(base, 0x01020304);         /* the source's bytes in the unit that holds the neighbour view */
+    gw32(base + 0x2000, 0xAABBCCDD);/* the neighbour view's own page */
+    CHECK(mem_own_prepare(base + 0x2000, 0x1000, runs, 4, &n) == 0 && n == 1);
+    CHECK(mem_pool_offset(base + 0x2000, &off) == 0); /* the unit is a pool view now */
+    CHECK(svc_map_memory(dst, src, 0x10000) == 0);    /* the old code refused this view */
+    CHECK(gr32(dst) == 0x11223344 && gr32(dst + 0xF000) == 0x01020304);
+    gw32(dst + 0xF000, 0x55667788);
+    CHECK(gr32(base) == 0x01020304); /* the copy does not share the source's pages */
+    CHECK(svc_unmap_memory(dst, src, 0x10000) == 0);
+    CHECK(gr32(base) == 0x55667788);          /* the unmap copied it back */
+    CHECK(gr32(base + 0x2000) == 0xAABBCCDD); /* the neighbour view's bytes did not change */
+    CHECK(mem_unmap(prev, 2 * unit) == 0);
+    CHECK(mem_pool_used() == 0);
+}
+
+/* decision 6: a source of whole units whose rounded unit holds another view is a copy; the other view keeps its
+   bytes and its pool offset. A can_view_nl that ignores another view promotes and refuses this map instead */
+static void test_alias_map_neighbour_view_copy(void) {
+    u64 unit = plat_alias_unit(), src = ALIAS_BASE + 0x4C00000, dst = STACK_BASE + 0x100000;
+    u64 off0 = ~0ull, off1 = ~0ull;
+    MemPoolRun runs[4];
+    u32 n;
+    if (unit <= 0x1000) {
+        printf("test_alias_map_neighbour_view_copy skipped: the unit is a page\n");
+        return;
+    }
+    CHECK(mem_map(src, 2 * unit, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(src), 0x11, (size_t)(2 * unit));
+    gw32(src + 0x20, 0x11223344);          /* the source's first unit, private */
+    gw32(src + unit + 0x20, 0x01020304);   /* the source's second unit */
+    gw32(src + unit + 0x2000, 0xAABBCCDD); /* the other view's own page */
+    /* the second unit becomes a view, so the source's rounded unit now holds another view */
+    CHECK(mem_own_prepare(src + unit + 0x2000, 0x1000, runs, 4, &n) == 0 && n == 1);
+    CHECK(mem_pool_offset(src + unit + 0x2000, &off0) == 0);
+    /* the source is two whole units and has the same place in a unit as its destination */
+    CHECK(svc_map_memory(dst, src, 2 * unit) == 0);
+    CHECK(mem_pool_offset(dst, &off1) == -1); /* the map is a copy, not a view */
+    CHECK(gr32(dst + 0x20) == 0x11223344 && gr32(dst + unit + 0x20) == 0x01020304);
+    CHECK(gr32(src + unit + 0x2000) == 0xAABBCCDD);                        /* the other view keeps its bytes */
+    CHECK(mem_pool_offset(src + unit + 0x2000, &off1) == 0 && off1 == off0); /* and its pool offset */
+    CHECK(svc_unmap_memory(dst, src, 2 * unit) == 0);
+    CHECK(mem_unmap(src, 2 * unit) == 0);
+    CHECK(mem_pool_used() == 0);
+}
+
+/* B5 shared memory: a pool object mapped at a 4 KiB-aligned address that is not 64 KiB-aligned is a copy */
+static void test_shm_partial_unit_map(void) {
+    KShmem* s = kshmem_new(0x2000, "partial");
+    u64 a = ALIAS_BASE - 0x600000 + 0x1000, off;
+    if (plat_alias_unit() <= 0x1000) {
+        printf("test_shm_partial_unit_map skipped: the unit is a page\n");
+        kshmem_destroy(&s->o);
+        return;
+    }
+    CHECK(s && s->pool);
+    s->o.refs = 1;
+    test_handle = &s->o;
+    kshmem_ptr(s)[0] = 0x5A;
+    CHECK(svc_map_shm(0x1234, a, 0x2000, PERM_RW) == 0);
+    CHECK(GP(a)[0] == 0x5A); /* the object's bytes are in the guest copy */
+    GP(a)[1] = 0x6B;
+    CHECK(kshmem_ptr(s)[1] == 0x6B); /* the service sees the guest copy while it lasts */
+    CHECK(mem_pool_offset(a, &off) == -1); /* a copy, not a view */
+    CHECK(svc_unmap_shm(0x1234, a, 0x2000) == 0 && state(a) == MS_FREE);
+    CHECK(s->host[1] == 0x6B); /* the unmap copied it back */
+    test_handle = NULL;
+    kobj_unref(&s->o);
+    CHECK(mem_pool_used() == 0);
+}
+
+/* B1: a read of a page of the unit inside the promote window gets its old bytes and does not crash */
+static void test_alias_promote_read_neighbour(void) {
+    u64 unit = plat_alias_unit(), base = ALIAS_BASE + 0x4400000;
+    RwArg r = {0, 0, 0};
+    if (unit <= 0x1000) {
+        printf("test_alias_promote_read_neighbour skipped: the unit is a page\n");
+        return;
+    }
+    CHECK(mem_map(base, unit, MS_NORMAL, PERM_RW) == 0);
+    gw32(base, 0xCAFEBABE);
+    r.a = base; /* a committed page of the unit; the read is allowed while it is frozen */
+    window_start(rw_read, &r, 1);
+    CHECK(mem_alias_begin(base, unit) == 0);
+    window_finish();
+    CHECK(r.got == 0xCAFEBABE); /* the old bytes, not zero and no crash */
+    CHECK(gr32(base) == 0xCAFEBABE);
+    mem_alias_end(base, unit);
+    CHECK(mem_unmap(base, unit) == 0);
+}
+
+/* B1 view -> private: a read of a neighbour page never sees zeros, and the unit stays a view while it maps */
+static void test_alias_demote_neighbour_stays(void) {
+    u64 unit = plat_alias_unit(), base = ALIAS_BASE + 0x4800000, off = ~0ull;
+    MemPoolRun runs[4];
+    u32 n;
+    RwArg r = {0, 0, 0};
+    if (unit <= 0x1000) {
+        printf("test_alias_demote_neighbour_stays skipped: the unit is a page\n");
+        return;
+    }
+    CHECK(mem_map(base + 0x2000, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    gw32(base + 0x2000, 0x01020304);
+    CHECK(mem_own_prepare(base + 0x2000, 0x1000, runs, 4, &n) == 0 && n == 1); /* the source page of the unit is a view */
+    CHECK(mem_map(base + 0x4000, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    gw32(base + 0x4000, 0x5A5A5A5A); /* the neighbour page's bytes */
+    r.a = base + 0x4000;
+    window_start(rw_read, &r, 1);
+    mem_alias_end(base + 0x2000, 0x1000); /* the source's view ends with the neighbour still mapped */
+    window_finish();
+    CHECK(r.got == 0x5A5A5A5A);                     /* the neighbour read the pool's bytes, not zeros */
+    CHECK(mem_pool_offset(base + 0x4000, &off) == 0); /* the unit stayed a view */
+    CHECK(mem_unmap(base + 0x4000, 0x1000) == 0);
+    CHECK(mem_unmap(base + 0x2000, 0x1000) == 0);
+    CHECK(mem_pool_used() == 0);
+}
+
+/* B3: a write before a promote is reported by the view's first scan */
+static void test_alias_promote_write_watch(void) {
+    u64 unit = plat_alias_unit(), base = ALIAS_BASE + 0x4A00000;
+    if (unit <= 0x1000) {
+        printf("test_alias_promote_write_watch skipped: the unit is a page\n");
+        return;
+    }
+    if (!g_ww) {
+        printf("test_alias_promote_write_watch skipped: no write tracking\n");
+        return;
+    }
+    CHECK(mem_map(base, unit, MS_NORMAL, PERM_RW) == 0);
+    gw32(base + 0x4000, 0x600DF00D); /* a private page written before the promote */
+    CHECK(mem_alias_begin(base, unit) == 0);
+    CHECK(scan_reports(base, unit, base + 0x4000) == 1); /* the view's first scan reports it */
+    CHECK(scan_reports(base, unit, base + 0x4000) == 0); /* and only once */
+    mem_alias_end(base, unit);
+    CHECK(mem_unmap(base, unit) == 0);
+}
+#endif
+
 int main(int argc, char** argv) {
     int copies = argc > 1 && strcmp(argv[1], "--copies") == 0;
     /* --copies runs the Windows path on a host that has a pool (alias_pool=0) */
@@ -707,6 +923,14 @@ int main(int argc, char** argv) {
     test_cycles();
     test_physical_pool();
     test_restore_shared();
+#if defined(_WIN32)
+    test_view_neighbour_unit_copy();
+    test_alias_map_neighbour_view_copy();
+    test_shm_partial_unit_map();
+    test_alias_promote_read_neighbour();
+    test_alias_demote_neighbour_stays();
+    test_alias_promote_write_watch();
+#endif
     CHECK(mapping_depth == 0);
     if (g_ww) CHECK(plat_ww_scan(g_mem, AS_SIZE, on_written) == 0); /* tracking never went off */
     printf("memory alias: %u checks passed%s\n", checks, g_ww ? "" : " (no write tracking)");

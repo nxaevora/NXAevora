@@ -521,6 +521,123 @@ static void test_stress(void) {
     CHECK(mem_unmap(g_sa, 0x20000) == 0);
 }
 
+/* mem.c's test-only replace hook: NULL in the engine, set here to hold a unit replace at its window */
+
+#if defined(_WIN32)
+/* a deterministic promote window: a helper thread makes one access while the hook holds the promoting thread */
+typedef struct {
+    HANDLE go, started, done, thread;
+    int wait_done;
+    void (*fn)(void*);
+    void* arg;
+} Window;
+static Window* g_window;
+static void window_hook(u64 a, u64 size) {
+    Window* w = g_window;
+    (void)a, (void)size;
+    if (!w) return;
+    SetEvent(w->go);
+    WaitForSingleObject(w->wait_done ? w->done : w->started, 10000);
+}
+static DWORD WINAPI window_thread(LPVOID p) {
+    Window* w = (Window*)p;
+    WaitForSingleObject(w->go, INFINITE);
+    SetEvent(w->started);
+    w->fn(w->arg);
+    SetEvent(w->done);
+    return 0;
+}
+static void window_start(void (*fn)(void*), void* arg, int wait_done) {
+    Window* w = (Window*)calloc(1, sizeof *w);
+    CHECK(w != NULL);
+    w->fn = fn;
+    w->arg = arg;
+    w->wait_done = wait_done;
+    w->go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->started = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    w->thread = CreateThread(NULL, 0, window_thread, w, 0, NULL);
+    CHECK(w->thread != NULL);
+    g_window = w;
+    mem_set_replace_hook(window_hook);
+}
+static void window_finish(void) {
+    Window* w = g_window;
+    mem_set_replace_hook(NULL);
+    g_window = NULL;
+    if (!w) return;
+    SetEvent(w->go);
+    WaitForSingleObject(w->thread, 10000);
+    WaitForSingleObject(w->done, 10000);
+    CloseHandle(w->thread);
+    CloseHandle(w->go);
+    CloseHandle(w->started);
+    CloseHandle(w->done);
+    free(w);
+}
+typedef struct {
+    u64 a;
+    u8 value, got;
+} ByteArg;
+static void byte_read(void* p) {
+    ByteArg* b = (ByteArg*)p;
+    b->got = GP(b->a)[0];
+}
+static void byte_write(void* p) {
+    ByteArg* b = (ByteArg*)p;
+    GP(b->a)[0] = b->value;
+}
+
+/* B1: a read of a free neighbour page inside own_begin's promote window waits for the thaw and does not crash */
+static void test_own_promote_read_neighbour(void) {
+    u64 size = plat_alias_unit(), a;
+    Res* r = res_new(0x1000, 0x30);
+    ByteArg b = {0, 0, 0};
+    if (size <= 0x1000) {
+        printf("test_own_promote_read_neighbour skipped: the unit is a page\n");
+        res_free(r);
+        return;
+    }
+    a = R0 + 0xE00000; /* unit-aligned */
+    CHECK(mem_map(a, 0x1000, MS_NORMAL, PERM_RW) == 0);       /* a committed neighbour page */
+    GP(a)[0] = 0x11;
+    CHECK(mem_map(a + 0x2000, 0x1000, MS_NORMAL, PERM_RW) == 0); /* the owner's page; page 1 stays free */
+    b.a = a + 0x1000; /* the free page: the read faults and waits for the thaw */
+    window_start(byte_read, &b, 0);
+    CHECK(own_begin(a + 0x2000, 0x1000, r, 0) == 0);
+    window_finish();
+    CHECK(b.got == 0);       /* a free page of the view reads zero, and the read did not crash */
+    CHECK(GP(a)[0] == 0x11); /* the committed neighbour kept its byte */
+    own_acquire(a + 0x2000, 0x1000);
+    CHECK(mem_unmap(a, size) == 0 && refs(r) == 0);
+    res_free(r);
+}
+
+/* B2: a write of a free neighbour page inside own_begin's promote window is not lost */
+static void test_own_promote_write_neighbour(void) {
+    u64 size = plat_alias_unit(), a;
+    Res* r = res_new(0x1000, 0x30);
+    ByteArg b = {0, 0x77, 0};
+    if (size <= 0x1000) {
+        printf("test_own_promote_write_neighbour skipped: the unit is a page\n");
+        res_free(r);
+        return;
+    }
+    a = R0 + 0xF00000;
+    CHECK(mem_map(a, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    GP(a)[0] = 0x11;
+    CHECK(mem_map(a + 0x2000, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    b.a = a + 0x1000; /* a free page: the write faults and waits for the thaw */
+    window_start(byte_write, &b, 0);
+    CHECK(own_begin(a + 0x2000, 0x1000, r, 0) == 0);
+    window_finish();
+    CHECK(GP(a + 0x1000)[0] == 0x77); /* the write landed after the promote */
+    own_acquire(a + 0x2000, 0x1000);
+    CHECK(mem_unmap(a, size) == 0 && refs(r) == 0);
+    res_free(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     OwnHooks h = {.land = land,
                   .retain = retain,
@@ -570,6 +687,8 @@ int main(int argc, char** argv) {
 #endif
     test_view();
 #if defined(_WIN32)
+    test_own_promote_read_neighbour();
+    test_own_promote_write_neighbour();
     printf("skipped: the busy tests need fork\n");
 #else
     test_busy("/proc/self/exe", 0, 0);

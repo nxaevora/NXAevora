@@ -85,7 +85,8 @@ enum { PERM_NONE = 0, PERM_R = 1, PERM_W = 2, PERM_RW = 3, PERM_X = 4, PERM_RX =
 enum { MA_LOCKED = 1, MA_IPC_LOCKED = 2, MA_DEVICE_SHARED = 4, MA_UNCACHED = 8, MA_PERMISSION_LOCKED = 0x10 };
 #define MA_SET_MASK 0x18u
 /* what the calls below return besides 0 */
-enum { MEM_BADSTATE = -1, MEM_NOMEM = -2, MEM_LIMIT = -3 };
+/* MEM_POOL_COPY: mem_map_pool's result when the map is not whole units, the caller maps a copy */
+enum { MEM_BADSTATE = -1, MEM_NOMEM = -2, MEM_LIMIT = -3, MEM_POOL_COPY = -4 };
 
 /* the console's layout below 4 GiB for a 32-bit process, by the NPDM's address space type: 0 with the alias region, 2
    without */
@@ -128,6 +129,8 @@ int mem_alias_begin(u64 src, u64 size);
 int mem_alias_map(u64 dst, u64 src, u64 size, u32 state, u32 perm);
 int mem_alias_unmap(u64 dst, u64 size, u64 back);
 void mem_alias_end(u64 src, u64 size);
+/* test hook of a unit replace's window: NULL in the engine, set only by the memory tests */
+void mem_set_replace_hook(void (*fn)(u64, u64));
 /* whether a view shares its source's pages: the alias pool is on (a view is a copy without it) */
 int mem_pool_active(void);
 /* Pool pages of their own (shared memory): size bytes mapped outside the reservation at the pointer returned, with

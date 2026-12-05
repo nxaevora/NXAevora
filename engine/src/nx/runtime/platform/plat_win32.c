@@ -382,6 +382,9 @@ u64 plat_page_faults(void) {
    multiply and an xor fold per eight-byte word. Bytes restored to an earlier value are not seen, as the content
    checks accept */
 #define VIEW_HASH_SEED 0x9e3779b97f4a7c15ull /* 64 bits of the golden ratio */
+/* A hash that a scan always reports: view_page_hash clears bit 63, so a stored value with it set never matches a real
+   page's hash. A promoted private page that was written before the scan gets this value */
+#define VIEW_HASH_FORCED (1ull << 63)
 static u64 view_page_hash(const u8* p) {
     u64 h = VIEW_HASH_SEED, w, i;
     for (i = 0; i < UNIT_BYTES / UNIT_PAGES; i += sizeof w) {
@@ -389,7 +392,7 @@ static u64 view_page_hash(const u8* p) {
         h = (h ^ w) * VIEW_HASH_SEED;
         h ^= h >> 32;
     }
-    return h;
+    return h & ~VIEW_HASH_FORCED;
 }
 /* the most runs that one unit's changed pages can make: every other page */
 #define VIEW_RUNS_MAX ((UNIT_PAGES + 1) / 2)
@@ -518,7 +521,7 @@ static int commit_units(u64 start, u64 end) {
                 goto rollback;
             }
             rec = unit_set_state(rec, UNIT_PRIVATE);
-            g_unit_table[i] = rec;
+            __atomic_store_n(&g_unit_table[i], rec, __ATOMIC_RELEASE);
         }
         lo = start > unit ? start : unit;
         hi = end < unit + WIN_UNIT ? end : unit + WIN_UNIT;
@@ -530,7 +533,8 @@ static int commit_units(u64 start, u64 end) {
             err_size = hi - lo;
             goto rollback;
         }
-        g_unit_table[i] = unit_set_commit(g_unit_table[i], unit_commit(g_unit_table[i]) | mask);
+        __atomic_store_n(&g_unit_table[i], unit_set_commit(g_unit_table[i], unit_commit(g_unit_table[i]) | mask),
+                         __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     free(old);
@@ -546,7 +550,8 @@ rollback:
         u64 page;
         for (page = 0; page < UNIT_PAGES; page++)
             if (newly & (1ull << page)) VirtualFree((void*)(uintptr_t)(unit + page * 4096), 4096, MEM_DECOMMIT);
-        g_unit_table[j] = unit_set_commit(g_unit_table[j], unit_commit(old[j - first]));
+        __atomic_store_n(&g_unit_table[j], unit_set_commit(g_unit_table[j], unit_commit(old[j - first])),
+                         __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     free(old);
@@ -609,7 +614,7 @@ void plat_vm_decommit(u8* p, u64 size) {
             }
             continue;
         }
-        g_unit_table[i] = unit_set_commit(rec, unit_commit(rec) & ~mask);
+        __atomic_store_n(&g_unit_table[i], unit_set_commit(rec, unit_commit(rec) & ~mask), __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     if (failed)
@@ -715,7 +720,25 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
         u64 idx = unit_index(base, unit);
         u64 rec = g_unit_table[idx];
         u64 state = unit_state(rec);
+        u64 dirty = 0;
         if (state == UNIT_PRIVATE) {
+            /* the write watch goes with the release: take its bits now, and give the pages a hash the first scan
+               reports, so a write before the promote still reaches the renderer */
+            u64 commit = unit_commit(rec);
+            for (page = 0; page < UNIT_PAGES; page++) {
+                void* got[1];
+                ULONG_PTR n = 1;
+                ULONG gran = 4096;
+                if (!(commit & (1ull << page))) continue;
+                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)(uintptr_t)(unit + page * 4096), 4096, got, &n,
+                                  &gran)) {
+                    dirty = (1ull << UNIT_PAGES) - 1;
+                    WARN("memory: could not read the private unit's write watch at %p: every page is reported\n",
+                         (void*)(uintptr_t)unit);
+                    break;
+                }
+                if (n) dirty |= 1ull << page;
+            }
             if (!VirtualFree((void*)(uintptr_t)unit, UNIT_BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
                 err = GetLastError();
                 err_unit = unit;
@@ -723,7 +746,7 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
             }
             rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
             rec = unit_set_armed(rec, 0);
-            g_unit_table[idx] = rec;
+            __atomic_store_n(&g_unit_table[idx], rec, __ATOMIC_RELEASE);
         } else if (state == UNIT_VIEW) {
             if (!g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER)) {
                 err = GetLastError();
@@ -734,7 +757,7 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
             g_unit_hash[idx] = NULL;
             rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
             rec = unit_set_armed(rec, 0);
-            g_unit_table[idx] = rec;
+            __atomic_store_n(&g_unit_table[idx], rec, __ATOMIC_RELEASE);
         } else if (split_placeholder_unit((u8*)(uintptr_t)unit)) {
             /* a replace needs a placeholder of exactly the view's size */
             err = GetLastError();
@@ -751,17 +774,19 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
         rec = unit_set_commit(rec, (1ull << UNIT_PAGES) - 1);
         rec = unit_set_section(rec, (off + i * UNIT_BYTES) >> UNIT_PAGE_SHIFT);
         rec = unit_set_armed(rec, 0);
-        g_unit_table[idx] = rec;
+        __atomic_store_n(&g_unit_table[idx], rec, __ATOMIC_RELEASE);
         mapped = i + 1;
         if (!VirtualAlloc((void*)(uintptr_t)unit, UNIT_BYTES, MEM_COMMIT, PAGE_READWRITE)) {
             err = GetLastError();
             err_unit = unit;
             goto rollback;
         }
-        /* the first scan after the map reports nothing: the hash is the pool's content now */
+        /* the first scan after the map reports nothing new, but a page written before the promote keeps a forced hash */
         for (page = 0; page < UNIT_PAGES; page++)
             hashes[i][page] =
-                view_page_hash(g_alias_mirror + off + i * UNIT_BYTES + page * (UNIT_BYTES / UNIT_PAGES));
+                (dirty & (1ull << page))
+                    ? VIEW_HASH_FORCED
+                    : view_page_hash(g_alias_mirror + off + i * UNIT_BYTES + page * (UNIT_BYTES / UNIT_PAGES));
         g_unit_hash[idx] = hashes[i];
         hashes[i] = NULL;
     }
@@ -777,9 +802,11 @@ rollback:
             g_unmap_view_of_file2(GetCurrentProcess(), (void*)(uintptr_t)unit, MEM_PRESERVE_PLACEHOLDER);
         free(g_unit_hash[idx]);
         g_unit_hash[idx] = NULL;
-        g_unit_table[idx] =
+        __atomic_store_n(
+            &g_unit_table[idx],
             unit_set_armed(unit_set_section(unit_set_commit(unit_set_state(g_unit_table[idx], UNIT_PLACEHOLDER), 0), 0),
-                           0);
+                           0),
+            __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     for (i = 0; i < count; i++) free(hashes[i]);
@@ -811,7 +838,7 @@ int plat_alias_unmap(u8* p, u64 size) {
         }
         rec = unit_set_section(unit_set_commit(unit_set_state(rec, UNIT_PLACEHOLDER), 0), 0);
         rec = unit_set_armed(rec, 0);
-        g_unit_table[idx] = rec;
+        __atomic_store_n(&g_unit_table[idx], rec, __ATOMIC_RELEASE);
         free(g_unit_hash[idx]);
         g_unit_hash[idx] = NULL;
     }
@@ -929,6 +956,7 @@ static TrapSlot g_trap_slots[TRAP_SLOTS];
 static volatile u32 g_infault[TRAP_SLOTS];
 static HANDLE g_trap_free; /* a count for each free slot */
 static HANDLE g_trap_work; /* a count for each queued fault */
+static volatile LONG g_trap_stop; /* set when the service thread is asked to end: a failed trap init */
 static u32 g_trap_service_tid;
 static PVOID g_trap_veh;
 static u8 *g_frz_lo, *g_frz_hi;
@@ -995,8 +1023,9 @@ static int trap_access_allowed(DWORD protect, int write) {
     }
 }
 
-/* 1 when the write at a may go on: it waited for the thaw, or lies in the range the freeze kept from an earlier run. A
-   write that faults again at the same address after the thaw is not the freeze's */
+/* 1 when the fault at a may go on: an access in the frozen range waits for the thaw, then retries. An access outside
+   the range is retried once, as the thaw of an earlier freeze may have run before this handler and a later freeze may
+   have another range. A fault again at the same address after the thaw is not the freeze's */
 static int freeze_retry(u64 a) {
     u8* lo = __atomic_load_n(&g_frz_lo, __ATOMIC_ACQUIRE);
     LONG one = 1;
@@ -1025,6 +1054,7 @@ static DWORD WINAPI trap_service(LPVOID arg) {
     for (;;) {
         int i;
         WaitForSingleObject(g_trap_work, INFINITE);
+        if (__atomic_load_n(&g_trap_stop, __ATOMIC_ACQUIRE)) break;
         for (;;) {
             TrapSlot* s = NULL;
             for (i = 0; i < (int)TRAP_SLOTS; i++)
@@ -1038,6 +1068,7 @@ static DWORD WINAPI trap_service(LPVOID arg) {
             SetEvent(s->done);
         }
     }
+    return 0;
 }
 
 /* The vectored handler: only an access to the reservation is ours. It calls no allocator and takes no lock; a fault of
@@ -1059,7 +1090,7 @@ static LONG WINAPI trap_handler(EXCEPTION_POINTERS* e) {
         return EXCEPTION_CONTINUE_SEARCH;
     tid = (u32)GetCurrentThreadId();
     if (tid == g_trap_service_tid) return EXCEPTION_CONTINUE_SEARCH;
-    if (write && freeze_retry(a)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (freeze_retry(a)) return EXCEPTION_CONTINUE_EXECUTION;
     page = (u8*)(uintptr_t)(a & ~(u64)(TRAP_PAGE_BYTES - 1));
     if (!trap_page_armed(page)) {
         MEMORY_BASIC_INFORMATION mi;
@@ -1112,8 +1143,9 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
         g_trap_slots[i].done = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (!g_trap_slots[i].done) {
             DWORD err = GetLastError();
+            u32 failed = i;
             while (i) CloseHandle(g_trap_slots[--i].done);
-            WARN("memory: could not create trap event %u (error %lu)\n", (unsigned)i, (unsigned long)err);
+            WARN("memory: could not create trap event %u (error %lu)\n", (unsigned)failed, (unsigned long)err);
             return -1;
         }
     }
@@ -1129,6 +1161,7 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
         return -1;
     }
     g_trap_fault = fault;
+    __atomic_store_n(&g_trap_stop, 0, __ATOMIC_RELEASE);
     th = CreateThread(NULL, 0, trap_service, NULL, 0, &tid);
     if (!th) {
         DWORD err = GetLastError();
@@ -1140,13 +1173,24 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
         return -1;
     }
     g_trap_service_tid = (u32)tid;
-    CloseHandle(th);
     g_trap_veh = AddVectoredExceptionHandler(1, trap_handler);
     if (!g_trap_veh) {
         DWORD err = GetLastError();
+        /* the service thread, its events and its semaphores go with the failed init */
+        __atomic_store_n(&g_trap_stop, 1, __ATOMIC_RELEASE);
+        ReleaseSemaphore(g_trap_work, 1, NULL);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        for (i = 0; i < (u32)TRAP_SLOTS; i++) CloseHandle(g_trap_slots[i].done);
+        CloseHandle(g_trap_free);
+        CloseHandle(g_trap_work);
+        g_trap_free = g_trap_work = NULL;
+        g_trap_fault = NULL;
+        g_trap_service_tid = 0;
         WARN("memory: could not add the trap handler (error %lu)\n", (unsigned long)err);
         return -1;
     }
+    CloseHandle(th);
     LOG("memory: traps ready in %u slots\n", (unsigned)TRAP_SLOTS);
     return 0;
 }
@@ -1204,7 +1248,7 @@ int plat_trap_arm(u8* p, u64 size) {
         u64 idx = unit_index(base, a);
         u64 rec = g_unit_table[idx];
         u64 bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
-        g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) | bit);
+        __atomic_store_n(&g_unit_table[idx], unit_set_armed(rec, unit_armed(rec) | bit), __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
     if (trap_protect(p, size, PAGE_NOACCESS)) {
@@ -1213,7 +1257,7 @@ int plat_trap_arm(u8* p, u64 size) {
             u64 idx = unit_index(base, a);
             u64 rec = g_unit_table[idx];
             u64 bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
-            g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) & ~bit);
+            __atomic_store_n(&g_unit_table[idx], unit_set_armed(rec, unit_armed(rec) & ~bit), __ATOMIC_RELEASE);
         }
         ReleaseSRWLockExclusive(&g_unit_lock);
         return -1;
@@ -1247,7 +1291,7 @@ void plat_trap_disarm(u8* p, u64 size) {
         rec = g_unit_table[idx];
         if (unit_state(rec) != UNIT_VIEW) continue;
         bit = 1ull << ((a - (base + idx * UNIT_BYTES)) >> UNIT_PAGE_SHIFT);
-        g_unit_table[idx] = unit_set_armed(rec, unit_armed(rec) & ~bit);
+        __atomic_store_n(&g_unit_table[idx], unit_set_armed(rec, unit_armed(rec) & ~bit), __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&g_unit_lock);
 }

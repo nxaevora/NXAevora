@@ -583,17 +583,30 @@ KShmem* kshmem_new(u64 size, const char* name) {
     return s;
 }
 u8* kshmem_ptr(KShmem* s) {
-    u64 a;
-    if (s->pool) return s->host;
-    a = __atomic_load_n(&s->gaddr, __ATOMIC_ACQUIRE);
+    u64 a = __atomic_load_n(&s->gaddr, __ATOMIC_ACQUIRE);
+    /* a copy mapping's guest pages are the live bytes; without one the pool's pages (or host) hold them */
     return a ? GP(a) : s->host;
 }
 /* a mapping of the pool's pages, and of plain shared pages past the object for a larger size; the reference it
    holds is the one h_get_ref took */
 static u32 shm_map_pool(KShmem* s, u64 addr, u64 size, u32 perm) {
-    u64 whole = shm_whole(s);
-    int m;
-    R_TRY(mem_result(mem_map_pool(addr, s->pool - 1, whole, MS_SHARED, perm)));
+    u64 whole = shm_whole(s), none = 0;
+    int m = mem_map_pool(addr, s->pool - 1, whole, MS_SHARED, perm);
+    if (m == MEM_POOL_COPY) {
+        /* not whole units: a copy at the guest's pages, the object copied in now and back at the unmap */
+        if (!__atomic_compare_exchange_n(&s->gsize, &none, size, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            R_THROW(R_BADSTATE);
+        if ((m = mem_map(addr, size, MS_SHARED, perm)) != 0) {
+            __atomic_store_n(&s->gsize, 0, __ATOMIC_RELEASE);
+            R_THROW(m == -2 ? R_OUTOFMEM : R_BADMEMSTATE);
+        }
+        pm_lock(&g_host.kernel.klock);
+        memcpy(GP(addr), s->host, (size_t)s->size);
+        __atomic_store_n(&s->gaddr, addr, __ATOMIC_RELEASE);
+        pm_unlock(&g_host.kernel.klock);
+        R_SUCCEED();
+    }
+    R_TRY(mem_result(m));
     if (size > whole && (m = mem_map(addr + whole, size - whole, MS_SHARED, perm)) != 0) {
         mem_unmap(addr, whole);
         R_THROW(mem_result(m));
@@ -654,14 +667,25 @@ u32 svc_unmap_shm(u32 h, u64 addr, u64 size) {
         r = R_BADREGION;
     else if (s->pool) {
         u64 whole = shm_whole(s), n = size > whole ? size : whole;
-        /* the object's pages are checked and unmapped at once, so two threads can't both drop the mapping's
-           reference */
-        if ((n > whole && !range_ok(addr + whole, n - whole, MS_SHARED, 0, ANY, 0, 0)) ||
-            mem_unmap_pool(addr, s->pool - 1, whole, MS_SHARED))
-            r = R_BADMEMSTATE;
-        else {
-            if (n > whole) mem_unmap(addr + whole, n - whole);
+        if (__atomic_load_n(&s->gaddr, __ATOMIC_ACQUIRE) == addr) {
+            /* a copy mapping: the guest's bytes go back to the object's pool pages */
+            pm_lock(&g_host.kernel.klock);
+            memcpy(s->host, GP(addr), (size_t)s->size);
+            __atomic_store_n(&s->gaddr, 0, __ATOMIC_RELEASE);
+            pm_unlock(&g_host.kernel.klock);
+            mem_unmap(addr, __atomic_load_n(&s->gsize, __ATOMIC_ACQUIRE));
+            __atomic_store_n(&s->gsize, 0, __ATOMIC_RELEASE);
             kobj_unref(&s->o); /* the mapping's */
+        } else {
+            /* the object's pages are checked and unmapped at once, so two threads can't both drop the mapping's
+               reference */
+            if ((n > whole && !range_ok(addr + whole, n - whole, MS_SHARED, 0, ANY, 0, 0)) ||
+                mem_unmap_pool(addr, s->pool - 1, whole, MS_SHARED))
+                r = R_BADMEMSTATE;
+            else {
+                if (n > whole) mem_unmap(addr + whole, n - whole);
+                kobj_unref(&s->o); /* the mapping's */
+            }
         }
     } else if (__atomic_load_n(&s->gaddr, __ATOMIC_ACQUIRE) != addr)
         r = R_BADMEMSTATE;
