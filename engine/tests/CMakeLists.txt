@@ -862,6 +862,10 @@ add_executable(snx-test-perf-times perf_times.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-perf-times 11)
 add_test(NAME perf_times COMMAND snx-test-perf-times)
 
+add_executable(snx-test-chunk-packet chunk_packet.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c")
+snx_test_target(snx-test-chunk-packet 11)
+add_test(NAME chunk_packet COMMAND snx-test-chunk-packet)
+
 add_executable(snx-test-frame-log frame_log.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
 snx_test_target(snx-test-frame-log 11)
 add_test(NAME frame_log COMMAND snx-test-frame-log)
@@ -1696,7 +1700,7 @@ add_test(NAME audren_host COMMAND snx-test-audren-host)
 
 add_executable(snx-test-render-enable render_enable.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
 snx_test_target(snx-test-render-enable 23)
 add_test(NAME render_enable COMMAND snx-test-render-enable)
 
@@ -1706,20 +1710,20 @@ add_test(NAME clear_flags COMMAND snx-test-clear-flags)
 
 add_executable(snx-test-instance-array instance_array.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
 snx_test_target(snx-test-instance-array 23)
 add_test(NAME instance_array COMMAND snx-test-instance-array)
 
 add_executable(snx-test-draw-texture draw_texture.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c") # the record of GPU-side writes keeps them to the byte (PERF-23)
 snx_test_target(snx-test-draw-texture 23)
 add_test(NAME draw_texture COMMAND snx-test-draw-texture)
 
 # gpu.c's queue over the real puller, 3D engine and macros: a channel waiting on a semaphore, a syncpoint, a fence or
 # inside a macro lets the others run, and goes on where it stopped (its platform stand-ins are pthreads)
 if(UNIX)
-    add_executable(snx-test-gpu-park gpu_park.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/gpu.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c"
+    add_executable(snx-test-gpu-park gpu_park.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/gpu.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/dma.c"
@@ -1731,18 +1735,18 @@ if(UNIX)
 endif()
 
 # mme.c's native macros chosen by the hash of their code, the interpreter for unknown code, and the verify mode
-add_executable(snx-test-mme-native mme_native.c)
+add_executable(snx-test-mme-native mme_native.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c")
 snx_test_target(snx-test-mme-native 23)
 add_test(NAME mme_native COMMAND snx-test-mme-native)
 
 # mme_hle.c's native macros against the interpreter, each over a macro written in the test from what it does
-add_executable(snx-test-mme-hle mme_hle.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c")
+add_executable(snx-test-mme-hle mme_hle.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c")
 snx_test_target(snx-test-mme-hle 23)
 add_test(NAME mme_hle COMMAND snx-test-mme-hle)
 
 # the macros mme_hle.c has no implementation for, compiled by mme_jit.c: every instruction and branch case compared
 # with the interpreter's, then seeded random programs
-add_executable(snx-test-mme-jit mme_jit.c)
+add_executable(snx-test-mme-jit mme_jit.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/chunk_packet.c")
 snx_test_target(snx-test-mme-jit 23)
 target_link_libraries(snx-test-mme-jit PRIVATE snx_llvm)
 add_test(NAME mme_jit COMMAND snx-test-mme-jit)

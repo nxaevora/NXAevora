@@ -10,6 +10,7 @@
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/write_pages.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/hle/services/nvdrv.h"
 
 /* ------------------------------------------------------------ the record of GPU-side writes */
@@ -269,6 +270,10 @@ void r3d_const_upload(GpuChannel* ch, u32 v, int last) {
         r3d_const_flush(ch);
     if (!ch->cb_n) ch->cb_addr = a;
     ch->cb_words[ch->cb_n++] = v;
+    if (g_replay_chunks) { /* the offset register the upload moves on, before the store */
+        const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
+        chunk_packet_method(&ref, 0x8E3, r[0x8E3] + 4);
+    }
     r[0x8E3] += 4;
     if (last) r3d_const_flush(ch);
 }

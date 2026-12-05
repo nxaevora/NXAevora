@@ -17,6 +17,7 @@
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/gpu/perf_sample.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/runtime/loader.h"
@@ -6267,6 +6268,11 @@ static int replay_host_update_uniform(NvnNativeReplayHost* host, const NvnOpUpda
 static int replay_host_gpu_op(void* ctx, NvnOpCode code, const void* payload) {
     NvnNativeReplayHost* host = ctx;
     if (code >= NVN_OP_COUNT) return 0;
+    if (g_replay_chunks && host->channel) { /* CHUNK (issue #184): one GPU op event, on the GPU thread */
+        const ChunkChannelRef ref = {host->channel->id, host->channel->r3d, &host->channel->cbind[0][0],
+                                     &host->channel->cbind_size[0][0]};
+        chunk_packet_gpu_op(&ref, (uint32_t)code);
+    }
     if (g_perf_probes) perf_split_break(&g_perf_split, SPL_GPU_OP); /* PERF-SPLIT (c): a GPU op ends a run */
     host->gpu_ops[code]++;
     if (code == NVN_OP_REPORT_COUNTER) {
@@ -7071,6 +7077,9 @@ static void perf_line(void) {
         LOG("%s\n", line);
         perf_vklock_line(&g_perf_vklock, &g_perf_vkx, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE); /* PERF-36G */
         LOG("%s\n", line);
+    }
+    if (g_replay_chunks) { /* CHUNK (issue #184): the same window as perf-split, with or without the probes */
+        if (chunk_packet_line(line, sizeof line)) LOG("%s\n", line);
     }
     perf_copies_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE);
     LOG("%s\n", line);
@@ -8360,7 +8369,28 @@ static void bootstrap_native(CPU* c, u64 entry) {
     pm_unlock(&slots_lock);
 }
 
+/* CHUNK (issue #184): the packet's log lines go through the runtime log */
+static void chunk_packet_log_line(const char* line) { LOG("%s", line); }
+/* SNX_ARCEUS_REPLAY_CHUNKS, read once before the first replay: 0 or unset off, 1 capture and the count cut, 2 also
+   the check. Another value is one line, then off (the SNX_ARCEUS_* reads of runtime/main.c) */
+static void replay_chunks_read(void) {
+    static int read;
+    if (read) return;
+    read = 1;
+    const char* value = getenv("SNX_ARCEUS_REPLAY_CHUNKS");
+    int level = 0;
+    if (value && value[0] >= '0' && value[0] <= '2' && !value[1]) level = value[0] - '0';
+    chunk_packet_set_logger(chunk_packet_log_line);
+    chunk_packet_configure(level);
+    if (level)
+        LOG("replay-chunks: on, level %d: the chunk packet%s\n", level,
+            level == 2 ? " and its check" : " and the count cut");
+    else if (value && *value && strcmp(value, "0"))
+        LOG("replay-chunks: '%s' is not 0 to 2, off\n", value);
+}
+
 void nvn_native_init(void) {
+    replay_chunks_read();
     if (g_settings.nvn_legacy) return;
     pc_init(&frame_done_cv);
     u64 entry = kernel_find_symbol_exact("nvnBootstrapLoader");

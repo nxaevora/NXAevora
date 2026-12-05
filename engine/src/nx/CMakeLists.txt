@@ -64,7 +64,7 @@ target_link_libraries(snx_video PRIVATE FFmpeg::avcodec)
 # hwopus (hle/services/audio.c) decodes Opus with FFmpeg too; acc's user picture is a splash drawing (cmake/splash.cmake)
 include("${PROJECT_SOURCE_DIR}/cmake/splash.cmake")
 target_link_libraries(snx_hle PRIVATE FFmpeg::avcodec OpenSSL::SSL snx_splash)
-snx_component(gpu gpu/gpu.c gpu/perf_times.c gpu/frame_log.c gpu/maxwell/engines.c gpu/maxwell/mme.c gpu/maxwell/mme_hle.c gpu/maxwell/mme_jit.c gpu/maxwell/compute.c gpu/maxwell/fermi2d.c gpu/maxwell/dma.c gpu/maxwell/write_pages.c gpu/maxwell/maxwell3d.c gpu/renderer.c
+snx_component(gpu gpu/gpu.c gpu/perf_times.c gpu/chunk_packet.c gpu/frame_log.c gpu/maxwell/engines.c gpu/maxwell/mme.c gpu/maxwell/mme_hle.c gpu/maxwell/mme_jit.c gpu/maxwell/compute.c gpu/maxwell/fermi2d.c gpu/maxwell/dma.c gpu/maxwell/write_pages.c gpu/maxwell/maxwell3d.c gpu/renderer.c
               gpu/nvn/diag/nvn_trace.c gpu/nvn/diag/nvn_enum_trace.c gpu/nvn/nvn_native.c gpu/nvn/nvn_objtab.c gpu/nvn/nvn_cmdlist.c gpu/nvn/nvn_frame.c gpu/nvn/nvn_replay.c gpu/nvn/nvn_rt.c gpu/nvn/nvn_params.c gpu/nvn/diag/nvn_measure.c gpu/nvn/diag/nvn_measure_calc.c gpu/nvn/diag/draw_record.c gpu/nvn/diag/draw_record_sig.c gpu/nvn/test/nvn_selftest.c gpu/nvn/test/nvn_selftest_obj.c gpu/nvn/test/nvn_selftest_res.c gpu/nvn/test/nvn_selftest_cmp.c gpu/nvn/test/nvn_selftest_mem.c gpu/nvn/test/nvn_selftest_rec.c gpu/nvn/test/nvn_selftest_dec.c gpu/nvn/test/nvn_selftest_regdiff.c gpu/nvn/test/nvn_selftest_cmd.c gpu/nvn/test/nvn_selftest_cbstate.c gpu/nvn/test/nvn_exectest.c gpu/shipped_pass.c)
 # mme_jit.c compiles the macros mme_hle.c has no implementation for with the LLVM backend
 target_link_libraries(snx_gpu PRIVATE snx_llvm)

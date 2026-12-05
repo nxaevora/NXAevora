@@ -27,6 +27,7 @@
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/chunk_packet.h"
 
 static struct {
     Surf* rt[8];
@@ -3218,6 +3219,18 @@ static int split_draw_breaks(const GpuChannel* ch) {
     if (g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters()) return 1;
     return vk_query_draw_switches(ch->id, ch->r3d[0x574]);
 }
+/* CHUNK (issue #184): vk_frame_check ran above, so this draw starts the chunk it belongs to. The check reads only */
+static void chunk_draw_hook(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
+                            u32 base_instance, u32 instances) {
+    const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
+    if (g_replay_chunks == 2) {
+        ChunkMismatch mismatch;
+        if (!chunk_packet_check(&ref, &mismatch) && mismatch.present)
+            LOG("replay-chunks: check mismatch channel=%u method=%03x expected=%08x actual=%08x entries=%u\n",
+                mismatch.channel, mismatch.method, mismatch.expected, mismatch.actual, mismatch.entries);
+    }
+    chunk_packet_draw(&ref, (u32)(indexed != 0), topology, first, count, base_vertex, base_instance, instances);
+}
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
                     u32 instances) {
@@ -3241,6 +3254,7 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     VkDescriptorSet bset[3];
     if (!count || !instances) return;
     vk_frame_check();
+    if (g_replay_chunks) chunk_draw_hook(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
     vk_query_room(); /* SNX_ARCEUS_PERF_QUERY=1: before the draw's setup, as its query segment may begin a new one */
     if (g_draw.check < 0) {
         const char* e = getenv("SNX_DIRTY_CHECK");

@@ -8,6 +8,7 @@
    and the macro goes on from there (mme_resume) when the wait ends, before the stream's next word. A delay slot is a
    step of its own, so such a stop can come between a branch or exit and its slot */
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/tracy.h"
 
@@ -214,10 +215,15 @@ void mme_out(GpuChannel* ch, MmeRec* rec, u32 m, u32 v) {
         }
         rec->total++;
         rec->hash = mme_hash_word(mme_hash_word(rec->hash, m), v);
-    } else if (m >= 0xE00) /* a macro method only sets its register, as Ryujinx's interpreter does: starting a call
-                              over the parameters the running macro is still reading is nothing the hardware does
-                              (Eden would nest one) */
+    } else if (m >= 0xE00) { /* a macro method only sets its register, as Ryujinx's interpreter does: starting a call
+                                over the parameters the running macro is still reading is nothing the hardware does
+                                (Eden would nest one) */
+        if (g_replay_chunks) {
+            const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
+            chunk_packet_method(&ref, m, v);
+        }
         ch->r3d[m] = v;
+    }
     else /* constant buffer data stays held for the words after it (r3d_const_upload), and the next method of any
             other kind writes it: a draw macro's base vertex and base instance went to guest memory as two writes,
             each with its renderer checks and stamps, before the draw and two more after it */

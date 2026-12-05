@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/perf_times.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/land_sections.h"
 #include "nx/runtime/platform/plat.h"
@@ -505,9 +506,21 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
 }
 
 /* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most) */
+#define CHUNK_CUT_AUTO (-1)
+/* CHUNK (issue #184): the cut cause for the next submit, used once. Set just before the submit that names it */
+static int g_chunk_cut = CHUNK_CUT_AUTO;
 static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land) {
     SNX_ZONE(z_submit, "vk submit");
     const int why = __atomic_exchange_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* PERF_TIMES: the site */
+    if (g_replay_chunks) { /* CHUNK (issue #184): the chunk that ends at this submit */
+        int cut = g_chunk_cut;
+        g_chunk_cut = CHUNK_CUT_AUTO;
+        if (cut == CHUNK_CUT_AUTO) cut = (xw || xs) ? CHUNK_CUT_SWAPCHAIN : CHUNK_CUT_OTHER;
+        if (gpu_on_gpu_thread())
+            chunk_packet_end(cut);
+        else
+            chunk_packet_defer_cut(cut); /* a readback on a guest thread: the next GPU-thread hook ends it */
+    }
     vk_render_end();
     Frame* f = &g_fr[g_cur];
     VkCommandBuffer cb = vk_cmd(); /* a submit with nothing recorded still has to wait and signal */
@@ -566,10 +579,13 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
    open command buffer: starting/recycling a frame or landing completed results
    here could acquire those same ranges and wait for this thread itself. */
 void vk_submit_for_readback(void) {
-    if (g_fr[g_cur].recording)
+    if (g_fr[g_cur].recording) {
+        if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_READBACK;
         submit(NULL, NULL, 0);
-    else
+    } else {
+        if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_AUTO;
         __atomic_store_n(&g_perf_submit_why, SW_OTHER, __ATOMIC_RELAXED); /* no submission: no site left over */
+    }
     vk_rec_sync(); /* the immediate copy must follow the recorder's queue calls */
 }
 void vk_submit_after(VkSemaphore sem, u64 wait, u64 signal) {
@@ -584,6 +600,7 @@ void vk_finish(void) {
     u64 t0 = plat_ns();
     SNX_ZONE(z_finish, "vk finish");
     perf_submit_why(SW_FINISH);
+    if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_FINISH;
     vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
     timeline_wait(g_gval, PT_TL_FINISH);
     land_through(g_gval, 0);
@@ -594,9 +611,11 @@ void vk_finish(void) {
 /* A present ends the frame: the next one records in the other slot, once that slot's previous use is done */
 void vk_frame_next(void) {
     if (g_fr[g_cur].recording) {
+        if (g_replay_chunks && g_chunk_cut == CHUNK_CUT_AUTO) g_chunk_cut = CHUNK_CUT_PRESENT;
         perf_submit_why(SW_FRAME);
         vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
-    }
+    } else if (g_replay_chunks)
+        g_chunk_cut = CHUNK_CUT_AUTO;
     g_cur = (g_cur + 1) % VK_FRAMES;
     g_fr[g_cur].fresh = 1;
     g_frame_id++;
@@ -614,9 +633,16 @@ void vk_frame_next(void) {
    the rest in the other slot, and its present then waits for this one's work */
 void vk_frame_check(void) {
     const Frame* f = &g_fr[g_cur];
-    if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024)
+    if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024) {
+        if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_CAP;
         vk_frame_next();
-    else if (f->recording && plat_ns() - g_sub_ns >= SUBMIT_EVERY_NS) {
+    } else if (g_replay_chunks && chunk_packet_capture()) { /* CHUNK: the count cut replaces the time cut */
+        if (f->recording && chunk_packet_items() >= CHUNK_MAX_ITEMS) {
+            g_chunk_cut = CHUNK_CUT_COUNT;
+            perf_submit_why(SW_SLICE);
+            submit(NULL, NULL, 1);
+        }
+    } else if (f->recording && plat_ns() - g_sub_ns >= SUBMIT_EVERY_NS) {
         perf_submit_why(SW_SLICE);
         submit(NULL, NULL, 1);
     }
