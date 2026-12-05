@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/profile_calc.h"
+#include "nx/gpu/perf_times.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,8 @@
 #define PROF_PERIOD_MS 10000
 #define PROF_LABEL 48
 #define PROF_WAITS 32
+
+static u32 g_prof_top = PROF_TOP; /* SNX_ARCEUS_PROFILE_TOP: the functions a thread lists */
 
 extern char __ImageBase; /* the linker's: the executable's load address */
 
@@ -324,7 +327,7 @@ static int busy_cmp(const void* a, const void* b) {
     return x > y ? -1 : x < y;
 }
 static void write_window(FILE* f, const ProfStat* const* order, int n, u64 from_ns, u64 to_ns) {
-    static ProfBucket top[PROF_TOP];
+    static ProfBucket top[PROF_TOP_MAX];
     const u64 image = (u64)(size_t)&__ImageBase;
     const double ticks = g_ticks ? (double)g_ticks : 1.0;
     const double window_100ns = to_ns > from_ns ? (double)(to_ns - from_ns) / 100.0 : 1.0;
@@ -345,7 +348,7 @@ static void write_window(FILE* f, const ProfStat* const* order, int n, u64 from_
                 100.0 * (double)c[PROF_HOST] / ticks, 100.0 * (double)c[PROF_WAIT] / ticks,
                 s->live ? "" : ", ended");
         host_modules(f, s, ticks);
-        const u32 found = prof_top(&g_table, s->slot, s->gen, top, PROF_TOP);
+        const u32 found = prof_top(&g_table, s->slot, s->gen, top, g_prof_top);
         for (u32 i = 0; i < found; i++) {
             const ProfFn* fn = fn_at(top[i].key);
             const double pct = 100.0 * top[i].count / ticks;
@@ -448,6 +451,12 @@ static DWORD WINAPI sampler(LPVOID unused) {
 
 void plat_prof_start(void) {
     HANDLE h;
+    const char* top = getenv("SNX_ARCEUS_PROFILE_TOP");
+    int valid = 1;
+    g_prof_top = prof_top_parse(top, &valid);
+    if (top && !valid) /* a value out of 1..PROF_TOP_MAX: one line, and the default */
+        LOG("profile: SNX_ARCEUS_PROFILE_TOP=%s is not 1..%u: %u functions a thread\n", top, PROF_TOP_MAX, g_prof_top);
+    g_perf_split.profile_top = g_prof_top;
     plat_prof_add_thread(GetCurrentThread()); /* the main thread (the window and the frame loop) */
     plat_prof_label_self("main");
     h = CreateThread(NULL, 0, sampler, NULL, 0, NULL);

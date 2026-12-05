@@ -1351,6 +1351,113 @@ static void test_levels(void) {
     CHECK(perf_level("2", 1, 3) == 2 && perf_level("3", 1, 4) == 3); /* a lower level still chosen */
 }
 
+static unsigned count_text(const char* hay, const char* needle) {
+    unsigned n = 0;
+    for (const char* p = hay; (p = strstr(p, needle)); p += strlen(needle)) n++;
+    return n;
+}
+
+static void test_split_buckets(void) {
+    CHECK(perf_split_write_bucket(0) == 0); /* the bucket edges, from the task's lists */
+    CHECK(perf_split_write_bucket(1) == 1);
+    CHECK(perf_split_write_bucket(15) == 1);
+    CHECK(perf_split_write_bucket(16) == 2);
+    CHECK(perf_split_write_bucket(63) == 2);
+    CHECK(perf_split_write_bucket(64) == 3);
+    CHECK(perf_split_write_bucket(255) == 3);
+    CHECK(perf_split_write_bucket(256) == 4);
+    CHECK(perf_split_run_bucket(1) == 0);
+    CHECK(perf_split_run_bucket(2) == 1);
+    CHECK(perf_split_run_bucket(7) == 1);
+    CHECK(perf_split_run_bucket(8) == 2);
+    CHECK(perf_split_run_bucket(31) == 2);
+    CHECK(perf_split_run_bucket(32) == 3);
+    CHECK(perf_split_run_bucket(127) == 3);
+    CHECK(perf_split_run_bucket(128) == 4);
+}
+
+static void test_split_mean(void) {
+    CHECK(perf_split_mean(0, 0) == 0.0); /* no division by zero */
+    CHECK(perf_split_mean(600, 3) == 200.0);
+    CHECK(perf_split_mean(1, 2) == 0.5);
+}
+
+static void test_split_draw_state(void) {
+    static PerfSplit s;
+    memset(&s, 0, sizeof s);
+    s.channel_writes[1] = 5;
+    perf_split_draw_state(&s, 1, 3); /* the first draw on channel 1: no draw before it */
+    CHECK(s.draws == 0 && s.draw_writes_base[1] == 5);
+    s.channel_writes[1] = 12;
+    perf_split_draw_state(&s, 1, 2); /* 7 writes and 2 groups since the channel's draw before */
+    CHECK(s.draws == 1 && s.writes_sum == 7 && s.writes_max == 7);
+    CHECK(s.groups_sum == 2 && s.groups_max == 2 && s.write_hist[1] == 1);
+    s.channel_writes[2] = 20;
+    perf_split_draw_state(&s, 2, 4); /* another channel's first draw */
+    CHECK(s.draws == 1 && s.draw_writes_base[2] == 20);
+    s.channel_writes[2] = 22;
+    s.channel_writes[1] = 15; /* channel 1's writes are not channel 2's */
+    perf_split_draw_state(&s, 2, 0);
+    CHECK(s.draws == 2 && s.writes_sum == 9 && s.write_hist[1] == 2);
+    memset(&g_perf_split, 0, sizeof g_perf_split);
+    perf_split_method_write(3);
+    perf_split_method_write(3);
+    CHECK(g_perf_split.channel_writes[3] == 2);
+    memset(&g_perf_split, 0, sizeof g_perf_split);
+}
+
+static void test_split_runs(void) {
+    static PerfSplit s;
+    memset(&s, 0, sizeof s);
+    perf_split_run_draw(&s, 0);
+    perf_split_run_draw(&s, 0);
+    perf_split_break(&s, SPL_PASS); /* two draws in a run */
+    CHECK(s.runs == 1 && s.run_hist[1] == 1 && s.breaks[SPL_PASS] == 1 && s.run_draws == 0);
+    perf_split_break(&s, SPL_GPU_OP); /* a break with no draw since the last: no run */
+    CHECK(s.runs == 1 && s.breaks[SPL_GPU_OP] == 1);
+    perf_split_run_draw(&s, 1); /* a draw that is a break ends the run before it and is not in one */
+    CHECK(s.runs == 1 && s.breaks[SPL_DRAW] == 1 && s.run_draws == 0);
+}
+
+static void test_split_line(void) {
+    static PerfSplit p;
+    char line[2048];
+    memset(&p, 0, sizeof p);
+    p.draws = 2;
+    p.writes_sum = 300;
+    p.writes_max = 200;
+    p.groups_sum = 6;
+    p.groups_max = 4;
+    p.write_hist[1] = 2;
+    p.runs = 1;
+    p.run_hist[0] = 1;
+    p.breaks[SPL_PASS] = 2;
+    p.breaks[SPL_GPU_OP] = 1;
+    p.breaks[SPL_DISPATCH] = 3;
+    p.breaks[SPL_DRAW] = 4;
+    p.buf_ns = 3000000;
+    p.draw_ns = 6000000;
+    p.buf_calls = 5;
+    p.draw_calls = 2;
+    p.profile_top = 200;
+    perf_split_line(&p, 2, line, sizeof line);
+    CHECK(!strncmp(line, "perf-split: frames=2 ", 21));
+    CHECK(strstr(line, " draws=1.0 "));
+    CHECK(strstr(line, " writes=150.000/200 "));
+    CHECK(strstr(line, " groups=3.000/4 "));
+    CHECK(strstr(line, " runs=0.5 passes=1.0 "));
+    CHECK(strstr(line, " breaks=2/1/3/4 buf_ms=1.500 draw_ms=3.000 calls=5/2 profile_top=200"));
+    static const char* const fields[] = {"frames=", "draws=",      "writes=", "groups=", "whist=", "runs=", "passes=",
+                                         "rhist=",  "breaks=",     "buf_ms=", "draw_ms=", "calls=", "profile_top="};
+    for (unsigned i = 0; i < sizeof fields / sizeof *fields; i++)
+        CHECK(count_text(line, fields[i]) == 1);
+    perf_split_line(&p, 2, line, sizeof line); /* the next window starts empty, the setting stays */
+    CHECK(strstr(line, " draws=0.0 "));
+    CHECK(strstr(line, " profile_top=200"));
+    CHECK(p.profile_top == 200);
+    CHECK(!perf_split_line(&p, 1, line, 0));
+}
+
 int main(void) {
     test_rel_window();
     test_subs();
@@ -1361,6 +1468,11 @@ int main(void) {
     test_tail_threads();
     test_line();
     test_line_handoffs();
+    test_split_buckets();
+    test_split_mean();
+    test_split_draw_state();
+    test_split_runs();
+    test_split_line();
     test_named_full();
     test_small_buffers();
     test_copies();

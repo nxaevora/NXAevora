@@ -881,6 +881,8 @@ void vk_release_drain(void);
    a game's draw in a rendering pass, vk_query_pass_end before the pass ends or a draw of the renderer's own in it
    (render.c), vk_query_flush outside a pass before a submit (cmd.c) */
 void vk_query_draw(VkCommandBuffer cb, u32 chan, u32 msaa_mode); /* msaa_mode: 3D 0x574 */
+/* query.c's draw-break test: 1 when a segment is open and a draw of chan at msaa_mode ends it to begin another */
+int vk_query_draw_switches(u32 chan, u32 msaa_mode);
 void vk_query_pass_end(VkCommandBuffer cb);
 void vk_query_flush(VkCommandBuffer cb);
 void vk_query_reset(u32 chan);

@@ -6267,6 +6267,7 @@ static int replay_host_update_uniform(NvnNativeReplayHost* host, const NvnOpUpda
 static int replay_host_gpu_op(void* ctx, NvnOpCode code, const void* payload) {
     NvnNativeReplayHost* host = ctx;
     if (code >= NVN_OP_COUNT) return 0;
+    if (g_perf_probes) perf_split_break(&g_perf_split, SPL_GPU_OP); /* PERF-SPLIT (c): a GPU op ends a run */
     host->gpu_ops[code]++;
     if (code == NVN_OP_REPORT_COUNTER) {
         host->last_report = *(const NvnOpReportCounter*)payload;
@@ -7034,6 +7035,10 @@ static void perf_line(void) {
     if (++presents % PERF_TIMES_WINDOW) return;
     perf_times_line(&g_perf, PERF_TIMES_WINDOW, line, sizeof line);
     LOG("%s\n", line);
+    if (g_perf_probes) { /* PERF-SPLIT (issue #184): the window's counters, then the next window started */
+        perf_split_line(&g_perf_split, PERF_TIMES_WINDOW, line, sizeof line);
+        LOG("%s\n", line);
+    }
     perf_inplace_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE); /* the same window, before its reset */
     LOG("%s\n", line);
     perf_writable_line(&g_perf_cp, PERF_TIMES_WINDOW, line, PERF_COPIES_LINE);

@@ -140,6 +140,7 @@ void vk_render_end(void) {
     const int why = g_perf_pass_why; /* SNX_ARCEUS_PERF_TIMES: the caller's reason, used once */
     g_perf_pass_why = PE_OTHER;
     if (!g_rp.open) return;
+    if (g_perf_probes) perf_split_break(&g_perf_split, SPL_PASS); /* PERF-SPLIT (c): a pass ends a run */
     const u64 t0 = g_perf_times ? plat_ns() : 0;
     g_rp.open = 0;
     VkCommandBuffer cb = vk_cmd();
@@ -1532,7 +1533,7 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
 }
 
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
-static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+static int cb_get_impl(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     static struct {
         u64 a, gw, frame, cs_adds, gfx_adds;
         u32 sz, epoch;
@@ -1579,6 +1580,14 @@ static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf,
     c[stage][i].buf = *buf;
     c[stage][i].off = *off;
     return 1;
+}
+
+/* PERF-SPLIT (b): cb_get's time, only its outermost call in a draw */
+static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+    const uint64_t t0 = perf_split_buf_enter();
+    const int got = cb_get_impl(ch, stage, i, sz, buf, off);
+    perf_split_buf_leave(t0);
+    return got;
 }
 
 /* the bytes of constant buffer i that stage s reads, as its descriptor binds them */
@@ -3201,12 +3210,26 @@ static void spatial_draw(GpuChannel* ch, const VkSh* vs, const VkSh* fs0, int ot
 
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances);
+#define SPLIT_R3D_GROUPS 0x7Fu /* the R3D_* group bits (gpu.h): 1 << 0 to 1 << 6 */
+/* PERF-SPLIT (c): a draw breaks a run when it is predicated, captures, or ends the samples-passed query segment
+   open now to begin another one (query.c) */
+static int split_draw_breaks(const GpuChannel* ch) {
+    if (ch->render_pred) return 1;
+    if (g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters()) return 1;
+    return vk_query_draw_switches(ch->id, ch->r3d[0x574]);
+}
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
                     u32 instances) {
     SNX_ZONE(z, "draw");
+    if (g_perf_probes && count && instances) { /* PERF-SPLIT: the state since the draw before, its run, and the draw */
+        perf_split_draw_state(&g_perf_split, ch->id, (unsigned)__builtin_popcount(ch->r3d_dirty & SPLIT_R3D_GROUPS));
+        perf_split_run_draw(&g_perf_split, split_draw_breaks(ch));
+        perf_split_draw_begin();
+    }
     render_draw(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
     if (g_perf_times && perf_here()) perf_copy_draw(&g_perf_cp, NULL); /* the reads after it are no draw's */
+    perf_split_draw_end();
     SNX_ZONE_END(z);
 }
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,

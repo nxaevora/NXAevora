@@ -12,6 +12,7 @@
    method indices (byte offset / 4) */
 #include "nx/gpu/maxwell/engines_int.h"
 #include "nx/gpu/maxwell/maxwell_3d_regs.h"
+#include "nx/gpu/perf_times.h"
 
 /* ------------------------------------------------------------ the file's state */
 /* the counter reports whose made-up values a render enable must not compare (MADEUP_N, madeup_*) */
@@ -509,6 +510,7 @@ __attribute__((noinline)) static void method_acts(GpuChannel* ch, u32 m, u32 v, 
 void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last) {
     u32* r = ch->r3d;
     m &= 0xFFF; /* the 3D engine's 0x1000 methods (GpuChannel.r3d) */
+    if (g_perf_probes) perf_split_method_write(ch->id); /* PERF-SPLIT (a): the 3D method write on this channel */
     if (m >= MAXWELL3D_MACRO_REGISTERS_START || (g_m3d_group[m] & G_ACTS) || ch->cb_n) {
         method_acts(ch, m, v, last);
         return;

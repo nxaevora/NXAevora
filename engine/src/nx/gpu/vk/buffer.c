@@ -23,6 +23,8 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/runtime/platform/tracy.h"
 
+_Static_assert(PERF_SPLIT_CHANNELS == GPU_CHANNELS, "the perf-split channels follow gpu.h's channels");
+
 typedef struct {
     u64 start, len, hash, shash;
     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
@@ -999,7 +1001,7 @@ static int out_meets(const GfxOut* o, u64 gva, u64 len, const RangePages* q, u64
     out_spans(o, gva, len, *rmap, any_span, &hit);
     return hit;
 }
-static void mem_need_reason(u64 gva, u64 len, int reason) {
+static void mem_need_reason_impl(u64 gva, u64 len, int reason) {
     RangePages q;
     u64 local[16], *rmap = NULL;
     if (!g_gfx_any || g_out_landing || !len) return;
@@ -1027,6 +1029,12 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
     }
     if (rmap && rmap != local) free(rmap);
     vk_unlock();
+}
+/* PERF-SPLIT (b): mem_need_reason's time, only its outermost call in a draw */
+static void mem_need_reason(u64 gva, u64 len, int reason) {
+    const uint64_t t0 = perf_split_buf_enter();
+    mem_need_reason_impl(gva, len, reason);
+    perf_split_buf_leave(t0);
 }
 void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
 int vk_buf_pending_any(void) { return g_gfx_any; }
@@ -1407,9 +1415,16 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
     int count = 0, before = 0;
     RangePages q;
     u64 local[16], *rmap = NULL;
-    if (!g_gfx_any || g_out_landing || !gva || !len) return 0;
+    const uint64_t split_t0 = perf_split_buf_enter(); /* PERF-SPLIT (b): only the outermost call in a draw */
+    if (!g_gfx_any || g_out_landing || !gva || !len) {
+        perf_split_buf_leave(split_t0);
+        return 0;
+    }
     if (g_cs_any) vk_compute_mem_need(gva, len);
-    if (!pend_hit(&g_out_pages, gva, len)) return 0;
+    if (!pend_hit(&g_out_pages, gva, len)) {
+        perf_split_buf_leave(split_t0);
+        return 0;
+    }
     u64 walk_t0 = g_perf_times ? plat_ns() : 0, walked = 0;
     u32 at;
     range_pages(gva, len, &q);
@@ -1418,6 +1433,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         if (out_meets_range(o, gva, len, &q)) newest = o;
     if (!newest) {
         src_walked(&walk_t0, walked);
+        perf_split_buf_leave(split_t0);
         return 0;
     }
     /* SNX_ARCEUS_PERF_INPLACE >= 1, a read (research 02:42): the newest result sharing a BYTE with the range, when it
@@ -1441,6 +1457,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
             if (g_perf_times) vk_perf_src(kind, newest->frame_id != vk_frame_id() ? PS_OLD : PS_CHANGED);
             if (rmap && rmap != local) free(rmap);
             land_reason(WB_DRAW);
+            perf_split_buf_leave(split_t0);
             return 0;
         }
         match = newest;
@@ -1455,6 +1472,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
                 if (g_perf_times) vk_perf_src(kind, o->frame_id != vk_frame_id() ? PS_OLD : PS_CHANGED);
                 if (rmap && rmap != local) free(rmap);
                 land_reason(WB_DRAW);
+                perf_split_buf_leave(split_t0);
                 return 0;
             }
             match = o;
@@ -1463,7 +1481,10 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         }
     if (rmap && rmap != local) free(rmap);
     src_walked(&walk_t0, walked);
-    if (!count) return 0;
+    if (!count) {
+        perf_split_buf_leave(split_t0);
+        return 0;
+    }
     if (before) vk_frame_hold(vk_frame_id() - 1);
     if (count == 1 && gva >= match->addr && gva + len <= match->addr + match->size &&
         !((match->off + (gva - match->addr)) & (align - 1)) &&
@@ -1503,6 +1524,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         *off = match->off + (gva - match->addr);
         if (copy_stats_on()) g_wb_reuses++;
         if (g_perf_times) vk_perf_src(kind, PS_REUSE);
+        perf_split_buf_leave(split_t0);
         return 1;
     }
     if (copy_stats_on()) g_wb_draw_miss[count > 1 ? 1 : 3]++; /* composed: several results, or an offset or submit */
@@ -1521,6 +1543,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
             perf_time_add(&g_perf, PT_CLASS_WALK, plat_ns() - t0);
         }
     }
+    perf_split_buf_leave(split_t0);
     return 2;
 }
 /* the range for reading on the GPU, with its pending results composed over guest memory in staging */
@@ -3037,13 +3060,21 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     return 1;
 }
 
-int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) { return buf_get(gva, len, buf, off, 0, vk_stage_align()); }
+int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    const uint64_t t0 = perf_split_buf_enter();
+    const int got = buf_get(gva, len, buf, off, 0, vk_stage_align());
+    perf_split_buf_leave(t0);
+    return got;
+}
 /* Vertex and index buffers bind at any offset that keeps their elements aligned, not only at the uniform and storage
    bindings' alignment: a draw reading an earlier draw's storage result at another offset reads its buffer in place
    instead of composing it over guest memory. In one game 216,000 vertex buffer bindings in 600 frames were composed
    that way, each a copy of its range into staging and a GPU copy of the result over it */
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    return buf_get(gva, len, buf, off, 0, align);
+    const uint64_t t0 = perf_split_buf_enter();
+    const int got = buf_get(gva, len, buf, off, 0, align);
+    perf_split_buf_leave(t0);
+    return got;
 }
 
 /* Windows: guest ranges that storage buffers with no size of their own (a bare address in a program's constant buffer,

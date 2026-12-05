@@ -102,8 +102,22 @@ static void test_function_at(void) {
     CHECK(!prof_function_at(pairs, 2, 8, 0x25, &begin));
 }
 
+static void test_top_parse(void) {
+    int valid = 0;
+    CHECK(prof_top_parse(NULL, &valid) == PROF_TOP && valid); /* unset: the default, no log */
+    CHECK(prof_top_parse("200", &valid) == 200 && valid);
+    CHECK(prof_top_parse("512", &valid) == 512 && valid);
+    CHECK(prof_top_parse("0", &valid) == PROF_TOP && !valid);
+    CHECK(prof_top_parse("513", &valid) == PROF_TOP && !valid);
+    CHECK(prof_top_parse("-1", &valid) == PROF_TOP && !valid);
+    CHECK(prof_top_parse("abc", &valid) == PROF_TOP && !valid);
+    CHECK(prof_top_parse("", &valid) == PROF_TOP && !valid);
+    CHECK(prof_top_parse("200", NULL) == 200);
+}
+
 int main(void) {
     test_kind();
+    test_top_parse();
     test_counts_and_top();
     test_top_order();
     test_full();

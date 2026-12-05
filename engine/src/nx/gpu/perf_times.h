@@ -164,6 +164,74 @@ static inline void perf_pass_why(int why) {
     if (g_perf_times) g_perf_pass_why = why;
 }
 
+/* PERF-SPLIT (issue #184, design D, log only): the counters of a parallel replay design, on the GPU thread. They run
+   only with SNX_ARCEUS_PERF_TIMES=1 and SNX_ARCEUS_PERF_PROBES=1; the perf-split line prints them every
+   PERF_TIMES_WINDOW presents and starts the window again. No lock, no atomic: the GPU thread is the only writer. */
+#define PERF_SPLIT_BUCKETS 5u
+#define PERF_SPLIT_CHANNELS 128u /* gpu.h's GPU_CHANNELS: perf_times.c asserts they match */
+enum { SPL_PASS, SPL_GPU_OP, SPL_DISPATCH, SPL_DRAW, SPL_N }; /* what ends a run of draws */
+typedef struct {
+    /* (a) the state between two draws: the 3D method writes and the register groups they changed */
+    uint64_t channel_writes[PERF_SPLIT_CHANNELS];   /* 3D method writes on each channel: never reset */
+    uint64_t draw_writes_base[PERF_SPLIT_CHANNELS]; /* channel_writes at the channel's last draw */
+    uint8_t draw_have[PERF_SPLIT_CHANNELS];         /* a draw was seen on the channel */
+    uint64_t draws, writes_sum, writes_max, groups_sum, groups_max;
+    uint64_t write_hist[PERF_SPLIT_BUCKETS];
+    /* (b) the buffer range decisions and the whole draw's setup, in ns */
+    int in_draw, buf_depth, draw_depth;
+    uint64_t draw_t0, buf_ns, draw_ns, buf_calls, draw_calls;
+    /* (c) the runs of draws between two breaks */
+    uint64_t run_draws;        /* the open run: kept across a window */
+    uint64_t runs, run_hist[PERF_SPLIT_BUCKETS], breaks[SPL_N];
+    uint32_t profile_top;      /* SNX_ARCEUS_PROFILE_TOP: 0 reads as PROF_TOP */
+} PerfSplit;
+extern PerfSplit g_perf_split;
+
+uint32_t perf_split_write_bucket(uint64_t writes); /* a draw's method writes: 0, 1-15, 16-63, 64-255, 256+ */
+uint32_t perf_split_run_bucket(uint64_t draws);    /* a run's draws: 1, 2-7, 8-31, 32-127, 128+ */
+double perf_split_mean(uint64_t sum, uint64_t count); /* 0 when count is 0 */
+void perf_split_method_write(uint32_t channel); /* one 3D method write on the channel, GPU thread */
+void perf_split_draw_state(PerfSplit* s, uint32_t channel, unsigned groups); /* GPU thread */
+void perf_split_run_draw(PerfSplit* s, int breaks); /* a draw; breaks says whether it ends the run */
+void perf_split_break(PerfSplit* s, int kind);      /* SPL_*: a pass end, a GPU op, a dispatch */
+size_t perf_split_line(PerfSplit* s, uint32_t frames, char* out, size_t size);
+
+/* The outermost of the buffer range calls and the whole draw on the GPU thread, each timed once: a nested call adds
+   no time. With the probes off, each is one load and one branch. A macro, not an inline function, so that the files
+   which include this header before their platform header do not see plat_ns or <windows.h>: the macro names plat_ns
+   where it is called, after that header. g_perf_split_here is 1 on the thread inside the draw (no lock, no atomic),
+   so a call on another thread writes no counter. */
+extern _Thread_local int g_perf_split_here;
+#define perf_split_buf_enter()                                                                                         \
+    (!g_perf_probes || !g_perf_split_here || !g_perf_split.in_draw ? 0u                                                \
+     : g_perf_split.buf_depth++                    ? 0u                                                               \
+                                                   : plat_ns())
+#define perf_split_buf_leave(t0)                                                                                       \
+    do {                                                                                                               \
+        if (g_perf_probes && g_perf_split_here && g_perf_split.in_draw) {                                              \
+            if (g_perf_split.buf_depth) g_perf_split.buf_depth--;                                                      \
+            if (t0) g_perf_split.buf_ns += plat_ns() - (t0), g_perf_split.buf_calls++;                                 \
+        }                                                                                                              \
+    } while (0)
+#define perf_split_draw_begin()                                                                                        \
+    do {                                                                                                               \
+        if (g_perf_probes && g_perf_split.draw_depth++ == 0) {                                                         \
+            g_perf_split_here = 1;                                                                                     \
+            g_perf_split.in_draw = 1;                                                                                  \
+            g_perf_split.draw_t0 = plat_ns();                                                                          \
+        }                                                                                                              \
+    } while (0)
+#define perf_split_draw_end()                                                                                          \
+    do {                                                                                                               \
+        if (g_perf_probes && g_perf_split.draw_depth)                                                                  \
+            if (--g_perf_split.draw_depth == 0) {                                                                      \
+                g_perf_split_here = 0;                                                                                 \
+                g_perf_split.in_draw = 0;                                                                              \
+                g_perf_split.draw_ns += plat_ns() - g_perf_split.draw_t0;                                              \
+                g_perf_split.draw_calls++;                                                                             \
+            }                                                                                                          \
+    } while (0)
+
 void perf_time_add(PerfTimes* p, int site, uint64_t ns);
 void perf_time_named(PerfTimes* p, const char* what, uint64_t ns);
 void perf_count(PerfTimes* p, int counter, uint64_t n);

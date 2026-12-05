@@ -341,6 +341,21 @@ static void half_ring(int which) {
 static void test_half_ring(void) {
     for (int which = 0; which < 3; which++) half_ring(which);
 }
+/* the draw-break test: 1 only when a segment is open and a draw ends it to begin another, with no change to the state */
+static void test_draw_switches(void) {
+    reset(0);
+    assert(vk_query_draw_switches(0, 0) == 0); /* no counter and no segment open */
+    vk_query_reset(0);
+    vk_query_reset(1);
+    assert(vk_query_draw_switches(0, 0) == 0); /* a counter, but no segment open */
+    draw(0, 0, 3);
+    const u64 next = g_q.next;
+    assert(g_q.open && vk_query_draw_switches(0, 0) == 0); /* the same channel and sample count continues it */
+    assert(vk_query_draw_switches(1, 0) == 1); /* another channel's draw ends it */
+    assert(vk_query_draw_switches(0, 1) == 1); /* the same channel at another sample count ends it */
+    assert(g_q.open && g_q.next == next); /* the calls changed nothing: the segment and its owner are the same */
+    assert(g_qown[(next - 1) % QN] == 1 && g_qmul[(next - 1) % QN] == msaa_samples(0));
+}
 /* the predicate batch reads the counts on the GPU: they are copied after its pass end, before its barrier */
 static void test_pred(void) {
     static u32 words[QCH][4]; /* the batches' words: query.c's memcpy of an empty batch from a NULL one is UB */
@@ -372,6 +387,7 @@ int main(void) {
     test_trace();
     test_no_report();
     test_half_ring();
+    test_draw_switches();
     test_pred();
     puts("vulkan_query: ok");
     return 0;
@@ -387,7 +403,8 @@ def main():
     code += between(q, "#define PN ", "static u32 g_pbatch, g_pslot_batch[PN];")
     code += PRED
     for sig in ["static QCounter* counter(", "static u64 live_from(", "static u64 live_oldest(",
-                "static u32 msaa_samples(", "static void fold_done(", "void vk_query_draw(", "void vk_query_pass_end(", "void vk_query_flush(",
+                "static u32 msaa_samples(", "static void fold_done(", "static int draw_switches(",
+                "int vk_query_draw_switches(", "void vk_query_draw(", "void vk_query_pass_end(", "void vk_query_flush(",
                 "int vk_query_room(", "static void end_own(", "void vk_query_reset(", "void vk_query_enable(",
                 "int vk_query_report(", "u64 vk_query_value(", "void vk_query_pred_drop(",
                 "static void pred_batch_reset(int drop) {", "int vk_query_pred_flush("]:

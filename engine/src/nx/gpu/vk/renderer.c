@@ -240,6 +240,7 @@ static void vkr_rt_reload(u64 gva) {
 }
 static void vkr_dispatch(GpuChannel* ch, const u32* q, u64 code) {
     if (!g_settings.compute_dispatches) return;
+    if (g_perf_probes) perf_split_break(&g_perf_split, SPL_DISPATCH); /* PERF-SPLIT (c): a dispatch ends a run */
     r3d_pending_flush(); /* a merged draw the front end is holding comes first */
     vk_lock();
     vk_dispatch(ch, q, code);

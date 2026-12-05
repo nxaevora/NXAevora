@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/perf_times.h"
+#include "nx/runtime/platform/profile_calc.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,8 @@ PerfHandoff g_perf_handoff;
 _Thread_local int g_perf_release_thread;
 int g_perf_bind;
 uint64_t g_perf_exact;
+PerfSplit g_perf_split;
+_Thread_local int g_perf_split_here;
 
 static void time_add(PerfTime* t, uint64_t ns) {
     __atomic_fetch_add(&t->sum, ns, __ATOMIC_RELAXED);
@@ -1519,6 +1522,91 @@ size_t perf_mem_line(PerfMem* m, uint32_t frames, uint64_t faults, char* out, si
     at = putf(out, size, at, " freed=%.1f/%.1f,%.1f/%.1f others=%llu", take64(&m->free_n[0]) / f,
               take64(&m->free_b[0]) / f / 1024, take64(&m->free_n[1]) / f, take64(&m->free_b[1]) / f / 1024,
               (unsigned long long)take64(&m->others));
+    return at < size ? at : size - 1;
+}
+uint32_t perf_split_write_bucket(uint64_t writes) {
+    if (!writes) return 0;
+    if (writes < 16) return 1;
+    if (writes < 64) return 2;
+    if (writes < 256) return 3;
+    return 4;
+}
+uint32_t perf_split_run_bucket(uint64_t draws) {
+    if (draws < 2) return 0;
+    if (draws < 8) return 1;
+    if (draws < 32) return 2;
+    if (draws < 128) return 3;
+    return 4;
+}
+double perf_split_mean(uint64_t sum, uint64_t count) { return count ? (double)sum / (double)count : 0.0; }
+void perf_split_method_write(uint32_t channel) {
+    g_perf_split.channel_writes[channel % PERF_SPLIT_CHANNELS]++;
+}
+void perf_split_draw_state(PerfSplit* s, uint32_t channel, unsigned groups) {
+    const uint32_t at = channel % PERF_SPLIT_CHANNELS;
+    if (s->draw_have[at]) { /* the writes since the previous draw on this channel */
+        const uint64_t writes = s->channel_writes[at] - s->draw_writes_base[at];
+        s->draws++;
+        s->writes_sum += writes;
+        if (writes > s->writes_max) s->writes_max = writes;
+        s->write_hist[perf_split_write_bucket(writes)]++;
+        s->groups_sum += groups;
+        if (groups > s->groups_max) s->groups_max = groups;
+    }
+    s->draw_have[at] = 1;
+    s->draw_writes_base[at] = s->channel_writes[at];
+}
+/* a run ends: its draws are counted in their bucket. An empty run is no run */
+static void run_flush(PerfSplit* s) {
+    if (!s->run_draws) return;
+    s->run_hist[perf_split_run_bucket(s->run_draws)]++;
+    s->runs++;
+    s->run_draws = 0;
+}
+void perf_split_run_draw(PerfSplit* s, int breaks) {
+    if (breaks) {
+        run_flush(s);
+        s->breaks[SPL_DRAW]++;
+    } else {
+        s->run_draws++;
+    }
+}
+void perf_split_break(PerfSplit* s, int kind) {
+    if (kind < 0 || kind >= SPL_N) return;
+    run_flush(s);
+    s->breaks[kind]++;
+}
+size_t perf_split_line(PerfSplit* s, uint32_t frames, char* out, size_t size) {
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    const uint32_t top = s->profile_top ? s->profile_top : PROF_TOP;
+    size_t at = putf(out, size, 0,
+                     "perf-split: frames=%u (a frame: draws; the methods a draw, mean/max; the distinct groups a "
+                     "draw, mean/max; a draw's method writes by 0/1-15/16-63/64-255/256+; runs and passes; a run's "
+                     "draws by 1/2-7/8-31/32-127/128+; the breaks by pass/gpuop/dispatch/draw; the ms in the buffer "
+                     "range checks and in the whole draw, and their timed calls; the profiler's functions a thread) "
+                     "draws=%.1f writes=%.3f/%llu groups=%.3f/%llu whist=",
+                     frames ? frames : 1, (double)s->draws / f, perf_split_mean(s->writes_sum, s->draws),
+                     (unsigned long long)s->writes_max, perf_split_mean(s->groups_sum, s->draws),
+                     (unsigned long long)s->groups_max);
+    for (int i = 0; i < (int)PERF_SPLIT_BUCKETS; i++)
+        at = putf(out, size, at, i ? "/%.1f" : "%.1f", (double)s->write_hist[i] / f);
+    at = putf(out, size, at, " runs=%.1f passes=%.1f rhist=", (double)s->runs / f,
+              (double)s->breaks[SPL_PASS] / f);
+    for (int i = 0; i < (int)PERF_SPLIT_BUCKETS; i++)
+        at = putf(out, size, at, i ? "/%.1f" : "%.1f", (double)s->run_hist[i] / f);
+    at = putf(out, size, at, " breaks=%llu/%llu/%llu/%llu buf_ms=%.3f draw_ms=%.3f calls=%llu/%llu profile_top=%u",
+              (unsigned long long)s->breaks[SPL_PASS], (unsigned long long)s->breaks[SPL_GPU_OP],
+              (unsigned long long)s->breaks[SPL_DISPATCH], (unsigned long long)s->breaks[SPL_DRAW],
+              (double)s->buf_ns / f / 1e6, (double)s->draw_ns / f / 1e6, (unsigned long long)s->buf_calls,
+              (unsigned long long)s->draw_calls, top);
+    /* the window's counters start again; the write counter, its draw baseline, the open run and the setting stay */
+    s->draws = s->writes_sum = s->writes_max = s->groups_sum = s->groups_max = 0;
+    memset(s->write_hist, 0, sizeof s->write_hist);
+    s->buf_ns = s->draw_ns = s->buf_calls = s->draw_calls = 0;
+    s->runs = 0;
+    memset(s->run_hist, 0, sizeof s->run_hist);
+    memset(s->breaks, 0, sizeof s->breaks);
     return at < size ? at : size - 1;
 }
 size_t perf_p29_line(PerfP29* p, uint32_t frames, char* out, size_t size) {
