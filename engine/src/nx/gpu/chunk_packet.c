@@ -94,7 +94,7 @@ void chunk_packet_release(void) {
 }
 
 void chunk_packet_configure(int level) {
-    g_replay_chunks = level < 0 || level > 2 ? 0 : level;
+    g_replay_chunks = level < 0 || level > 3 ? 0 : level;
     s_capture_off = 0;
     s_pending_cut = 0;
     memset(&s_window, 0, sizeof s_window);
@@ -105,6 +105,9 @@ void chunk_packet_set_logger(ChunkPacketLog log) { s_log = log; }
 
 int chunk_packet_capture(void) { return g_replay_chunks != 0 && !s_capture_off; }
 int chunk_packet_check_on(void) { return g_replay_chunks == 2 && !s_capture_off; }
+int chunk_packet_count_cut_on(void) {
+    return (g_replay_chunks == 1 || g_replay_chunks == 2) && !s_capture_off;
+}
 
 /* the first header of a channel in the chunk: a copy of the live state, before the event changes it */
 static int header_need(const ChunkChannelRef* ch) {
@@ -372,12 +375,13 @@ size_t chunk_packet_line(char* out, size_t size) {
     const int at = snprintf(
         out, size,
         "replay-chunks: chunks=%llu entries=%.1f/%llu bytes=%.0f/%llu draws=%.1f/%llu gpuops=%.1f/%llu "
-        "cuts=count:%llu cap:%llu readback:%llu swapchain:%llu finish:%llu present:%llu other:%llu check=%llu "
+        "cuts=count:%llu time:%llu cap:%llu readback:%llu swapchain:%llu finish:%llu present:%llu other:%llu check=%llu "
         "capture=%s",
         (unsigned long long)w->chunks, mean(w->entries_sum, w->chunks), (unsigned long long)w->entries_max,
         mean(w->bytes_sum, w->chunks), (unsigned long long)w->bytes_max, mean(w->draws_sum, w->chunks),
         (unsigned long long)w->draws_max, mean(w->gpu_ops_sum, w->chunks), (unsigned long long)w->gpu_ops_max,
-        (unsigned long long)w->cuts[CHUNK_CUT_COUNT], (unsigned long long)w->cuts[CHUNK_CUT_CAP],
+        (unsigned long long)w->cuts[CHUNK_CUT_COUNT], (unsigned long long)w->cuts[CHUNK_CUT_TIME],
+        (unsigned long long)w->cuts[CHUNK_CUT_CAP],
         (unsigned long long)w->cuts[CHUNK_CUT_READBACK], (unsigned long long)w->cuts[CHUNK_CUT_SWAPCHAIN],
         (unsigned long long)w->cuts[CHUNK_CUT_FINISH], (unsigned long long)w->cuts[CHUNK_CUT_PRESENT],
         (unsigned long long)w->cuts[CHUNK_CUT_OTHER], (unsigned long long)w->mismatches,

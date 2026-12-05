@@ -8372,21 +8372,22 @@ static void bootstrap_native(CPU* c, u64 entry) {
 /* CHUNK (issue #184): the packet's log lines go through the runtime log */
 static void chunk_packet_log_line(const char* line) { LOG("%s", line); }
 /* SNX_ARCEUS_REPLAY_CHUNKS, read once before the first replay: 0 or unset off, 1 capture and the count cut, 2 also
-   the check. Another value is one line, then off (the SNX_ARCEUS_* reads of runtime/main.c) */
+   the check, 3 capture with the time cut. Another value is one line, then off (the SNX_ARCEUS_* reads of
+   runtime/main.c) */
 static void replay_chunks_read(void) {
     static int read;
     if (read) return;
     read = 1;
     const char* value = getenv("SNX_ARCEUS_REPLAY_CHUNKS");
     int level = 0;
-    if (value && value[0] >= '0' && value[0] <= '2' && !value[1]) level = value[0] - '0';
+    if (value && value[0] >= '0' && value[0] <= '3' && !value[1]) level = value[0] - '0';
     chunk_packet_set_logger(chunk_packet_log_line);
     chunk_packet_configure(level);
     if (level)
         LOG("replay-chunks: on, level %d: the chunk packet%s\n", level,
-            level == 2 ? " and its check" : " and the count cut");
+            level == 3 ? " with the time cut" : level == 2 ? " and its check" : " and the count cut");
     else if (value && *value && strcmp(value, "0"))
-        LOG("replay-chunks: '%s' is not 0 to 2, off\n", value);
+        LOG("replay-chunks: '%s' is not 0 to 3, off\n", value);
 }
 
 void nvn_native_init(void) {

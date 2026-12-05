@@ -2,7 +2,8 @@
    Copyright 2026 the NXAevora contributors */
 /* The replay chunk packet (issue #184, option D, unit 1a): the 3D registers and bind table a channel had at the
    chunk's first event, then the ordered events of the chunk. Pure host code: no Vulkan and no game memory. The
-   switch SNX_ARCEUS_REPLAY_CHUNKS reads 0 off, 1 capture and the count cut, 2 also the check. */
+   switch SNX_ARCEUS_REPLAY_CHUNKS reads 0 off, 1 capture and the count cut, 2 also the check, 3 capture with
+   the time cut. */
 #ifndef SNX_CHUNK_PACKET_H
 #define SNX_CHUNK_PACKET_H
 #include <stddef.h>
@@ -43,6 +44,7 @@ enum {
     CHUNK_CUT_FINISH,    /* vk_finish */
     CHUNK_CUT_PRESENT,   /* vk_frame_next at the present */
     CHUNK_CUT_OTHER,     /* any other submit: release, image, compute, nvdec */
+    CHUNK_CUT_TIME,      /* vk_frame_check's time cut: SUBMIT_EVERY_NS */
     CHUNK_CUT_N
 };
 
@@ -135,6 +137,7 @@ void chunk_packet_configure(int level);
 void chunk_packet_set_logger(ChunkPacketLog log);
 int chunk_packet_capture(void);
 int chunk_packet_check_on(void);
+int chunk_packet_count_cut_on(void);
 
 void chunk_packet_reset(void);
 void chunk_packet_release(void); /* no shutdown hook calls it: the packet lives to the end of the process */

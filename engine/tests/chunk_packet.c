@@ -133,6 +133,39 @@ static void test_count_rule(void) {
     CHECK(chunk_packet_items() == CHUNK_MAX_ITEMS);
 }
 
+static void test_levels(void) {
+    chunk_packet_configure(3);
+    CHECK(chunk_packet_capture());
+    CHECK(!chunk_packet_check_on());
+    CHECK(!chunk_packet_count_cut_on());
+
+    chunk_packet_configure(1);
+    CHECK(chunk_packet_count_cut_on());
+
+    chunk_packet_configure(2);
+    CHECK(chunk_packet_count_cut_on());
+
+    chunk_packet_configure(0);
+    CHECK(!chunk_packet_capture());
+    CHECK(!chunk_packet_check_on());
+    CHECK(!chunk_packet_count_cut_on());
+
+    chunk_packet_configure(4);
+    CHECK(!chunk_packet_capture());
+    CHECK(!chunk_packet_check_on());
+    CHECK(!chunk_packet_count_cut_on());
+}
+
+static void test_time_cut(void) {
+    static State s;
+    memset(&s, 0, sizeof s);
+    chunk_packet_configure(1);
+    const ChunkChannelRef a = ref_for(&s, 4);
+    CHECK(chunk_packet_method(&a, 1, 2));
+    chunk_packet_end(CHUNK_CUT_TIME);
+    CHECK(chunk_packet_window()->cuts[CHUNK_CUT_TIME] == 1);
+}
+
 static void test_chunk_end(void) {
     static State s;
     memset(&s, 0, sizeof s);
@@ -225,6 +258,8 @@ int main(void) {
     test_apply_and_check();
     test_growth();
     test_count_rule();
+    test_levels();
+    test_time_cut();
     test_chunk_end();
     test_method_words();
     test_field_overflow();

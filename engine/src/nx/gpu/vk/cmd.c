@@ -636,13 +636,14 @@ void vk_frame_check(void) {
     if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024) {
         if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_CAP;
         vk_frame_next();
-    } else if (g_replay_chunks && chunk_packet_capture()) { /* CHUNK: the count cut replaces the time cut */
+    } else if (g_replay_chunks && chunk_packet_count_cut_on()) { /* CHUNK: the count cut replaces the time cut */
         if (f->recording && chunk_packet_items() >= CHUNK_MAX_ITEMS) {
             g_chunk_cut = CHUNK_CUT_COUNT;
             perf_submit_why(SW_SLICE);
             submit(NULL, NULL, 1);
         }
     } else if (f->recording && plat_ns() - g_sub_ns >= SUBMIT_EVERY_NS) {
+        if (g_replay_chunks) g_chunk_cut = CHUNK_CUT_TIME;
         perf_submit_why(SW_SLICE);
         submit(NULL, NULL, 1);
     }
