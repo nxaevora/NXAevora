@@ -58,6 +58,7 @@ static uint32_t field_get(uint32_t word, uint32_t shift, uint32_t bits) {
 }
 
 static int grow(void** array, uint32_t* cap, uint32_t want, size_t elem, uint32_t initial, const char* stage) {
+    if (*array && want <= *cap) return 1; /* the hot path of every event: no allocator call */
     uint32_t next = *cap ? *cap : initial;
     while (next < want) {
         if (next > UINT32_MAX / 2u) {
@@ -170,6 +171,7 @@ static void end_current(int cause) {
 
 /* a cut cause a submit on another thread stored, applied here before this GPU-thread event */
 static void take_pending_cut(void) {
+    if (!__atomic_load_n(&s_pending_cut, __ATOMIC_RELAXED)) return; /* no locked exchange on every event */
     const int stored = __atomic_exchange_n(&s_pending_cut, 0, __ATOMIC_ACQUIRE);
     if (stored) end_current(stored - 1);
 }

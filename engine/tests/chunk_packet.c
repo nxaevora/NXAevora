@@ -166,6 +166,22 @@ static void test_time_cut(void) {
     CHECK(chunk_packet_window()->cuts[CHUNK_CUT_TIME] == 1);
 }
 
+/* a cut stored by another thread ends the chunk before the next event, and only once */
+static void test_deferred_cut(void) {
+    static State s;
+    memset(&s, 0, sizeof s);
+    chunk_packet_configure(1);
+    const ChunkChannelRef a = ref_for(&s, 5);
+    CHECK(chunk_packet_method(&a, 1, 2));
+    CHECK(chunk_packet_method(&a, 2, 3));
+    chunk_packet_defer_cut(CHUNK_CUT_READBACK);
+    CHECK(chunk_packet_method(&a, 3, 4));
+    CHECK(chunk_packet_event_count() == 1);
+    CHECK(chunk_packet_method(&a, 4, 5));
+    CHECK(chunk_packet_event_count() == 2);
+    CHECK(chunk_packet_window()->cuts[CHUNK_CUT_READBACK] == 1);
+}
+
 static void test_chunk_end(void) {
     static State s;
     memset(&s, 0, sizeof s);
@@ -260,6 +276,7 @@ int main(void) {
     test_count_rule();
     test_levels();
     test_time_cut();
+    test_deferred_cut();
     test_chunk_end();
     test_method_words();
     test_field_overflow();
