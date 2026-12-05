@@ -19,6 +19,8 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/ao.h"
 #include "nx/gpu/vk/foliage.h"
+#include "nx/gpu/vk/vfog.h"
+#include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/temporal_math.h"
 #include "nx/gpu/vk/temporal_spatial.h"
 #include "nx/gpu/vk/scale.h"
@@ -1072,6 +1074,7 @@ static int census_two_channel(u32 format) {
    armed when its present comes. The AO's frame state ends with the frame here, whatever the census does. */
 void vk_pass_census_present(const Surf* shown) {
     vk_ao_present();
+    vk_vfog_present();
     if (!census_on()) return;
     if (g_census.capturing) {
         int first = 1;
@@ -2179,6 +2182,9 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, const RegView* v, int stage, V
         /* the composite's look matrix with the Visuals colour grade, whatever the anti-aliasing mode */
         if (stage == 4 && i == 3 && temporal_readers_program(base_fs) == 2)
             vk_grade_look_block(v->cbind[stage][i], v->cbind_size[stage][i], sz, &b, &o);
+        /* the lit draw's fog bank with its alpha removed, so that the pass rebuilds the game fog itself */
+        if (stage == 4 && i == 3 && vk_vfog_on() && vfog_lit_program(base_fs))
+            vfog_bank_mute_block(v->cbind[stage][i], v->cbind_size[stage][i], sz, &b, &o);
         dw_buffer(&d, set, SNX_VKB_CB + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, o, sz);
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
@@ -3362,7 +3368,8 @@ retry:
     u32 n = 0;
     const int ao_on = vk_ao_on();
     const int foliage_on = vk_foliage_on();
-    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on;
+    const int vfog_on = vk_vfog_on();
+    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on;
     if (targets_early) read_targets(ch, rt, &zt, &n);
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
@@ -3373,6 +3380,8 @@ retry:
     /* the foliage light runs after the AO, on the first later pass with the lit draw's colour 0 and depth; it is
        called also when off, so that it restarts its stats period */
     vk_foliage_before(ch, sh.fs0, rt, n, zt);
+    /* the volumetric fog runs after the AO and the foliage light, on the same later pass */
+    vk_vfog_before(ch, sh.fs0, rt, n, zt);
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
     if (sh.fs0) {

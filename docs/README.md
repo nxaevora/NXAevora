@@ -27,6 +27,7 @@ These documents tell how the engine works now. They come from the code. The stat
 - [ambient-occlusion.md](dev/engine/ambient-occlusion.md): the ambient occlusion pass (XeGTAO), with the settings, the passes, the fog fade and the G-buffer normal.
 - [foliage-light.md](dev/engine/foliage-light.md): the foliage light pass, with the settings, the pixel selection, the sun visibility, the debug views and the open points.
 - [color-grading.md](dev/engine/color-grading.md): the colour grade of the game's look, with the Visuals settings, the correction, the look matrix and the open points.
+- [volumetric-fog.md](dev/engine/volumetric-fog.md): the volumetric fog pass, stage 1, with the settings, the capture and the mute, the froxel passes, the debug views and the open points.
 - [arceus-pass-census.md](dev/engine/arceus-pass-census.md): the read-only frame pass census and its log lines.
 
 ### ui

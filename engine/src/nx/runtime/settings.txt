@@ -248,6 +248,57 @@ setting Foliage debug view
     help Shows a grey value in place of the scene colour: Mask marks a leaf or grass pixel, Back light shows the
     help view lobe and the transmission, Shadow shows the sun visibility that the lit shader reads, and Light shows
     help the final light. The effects, the water and the menus are still drawn over it.
+setting Volumetric fog
+    key volumetric_fog
+    int 0 1
+    default 0
+    words Off|On
+    help On replaces the game's fog on the lit ground with the fog volume. With the debug view Off the new fog is
+    help drawn. Replica rebuilds the game fog, Flat colour writes the fog colour, Density shows the volume as grey
+    help and Fog only shows the fog over black. The effects, the water and the menus keep the game's fog because they
+    help draw after the pass.
+setting Volumetric fog debug view
+    key volumetric_fog_debug_view
+    int 0 4
+    default 0
+    words Off|Replica|Flat colour|Density|Fog only
+    help Off draws the new fog. Replica rebuilds the game fog from the captured constants. Flat colour writes the fog
+    help colour and Density shows the fog volume as grey. Fog only shows the fog over black. The effects, the water and
+    help the menus are still drawn over it.
+setting Volumetric fog density
+    key volumetric_fog_density
+    float 0.0 2.0
+    default 1.35
+    help 1 gives the same amount of fog as the game. 2 gives twice as much fog and 0 gives no fog. The default is
+    help 1.35.
+setting Volumetric fog height falloff
+    key volumetric_fog_height_falloff
+    float 0.0 1.0
+    default 0.0
+    help Thins the fog above the camera, so that it lies low. 0 = no extra thinning. The default is 0.
+setting Volumetric fog saturation
+    key volumetric_fog_saturation
+    float 0.0 2.0
+    default 1.0
+    help How strong the fog colours are: 0 grey, 1 the game's own, 2 the strongest. The default is 1. It covers the
+    help fog only, not the picture.
+setting Volumetric fog color temperature
+    key volumetric_fog_temperature
+    float -1.0 1.0
+    default 0.0
+    help The fog colour balance: -1 cooler with more blue, 0 the game's own, 1 warmer with more red. The default is
+    help 0. It covers the fog only, not the picture.
+setting Volumetric fog brightness
+    key volumetric_fog_brightness
+    float 0.5 2.0
+    default 1.0
+    help How bright the fog is: 0.5 darker, 1 the game's own, 2 brighter. The default is 1. It covers the fog only,
+    help not the picture.
+setting Volumetric light strength
+    key volumetric_light_strength
+    float 0.0 2.0
+    default 1.0
+    help How strongly the sun lights the fog. It has no effect until the volumetric light is added.
 
 table g_graphics_ini
 setting Render resolution

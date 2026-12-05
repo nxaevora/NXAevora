@@ -39,6 +39,10 @@ static int g_showcase, g_fullscreen = 1, g_language, g_vsync = 1, g_aniso, g_res
 static float g_grade_saturation = 1.0f, g_grade_contrast = 1.0f, g_grade_brightness = 1.0f, g_grade_temperature;
 static float g_ao_strength = 0.40f, g_foliage_light_strength = 0.80f;
 static int g_foliage_light;
+static int g_volumetric_fog, g_volumetric_fog_debug_view;
+static float g_volumetric_fog_density = 1.35f, g_volumetric_fog_height_falloff = 0.0f;
+static float g_volumetric_fog_saturation = 1.0f, g_volumetric_fog_temperature = 0.0f;
+static float g_volumetric_fog_brightness = 1.0f, g_volumetric_light_strength = 1.0f;
 static char g_fps_text[16] = "game", g_heap_text[32] = "512", g_jit_text[2] = "2";
 static char g_renderdoc_text[80] = "";
 
@@ -74,6 +78,22 @@ static const IniOpt VISUALS[] = {
     {"foliage_light", "0", "the foliage light", INI_INT, 0, &g_foliage_light, 0, 1, NULL, "Foliage light", "Off|On", 0, 0, 0},
     {"foliage_light_strength", "0.80", "the back light strength", INI_FLOAT, 0, &g_foliage_light_strength, 0.0, 2.0, NULL,
      "Foliage light strength", NULL, 0, 0, 0},
+    {"volumetric_fog", "0", "the volumetric fog", INI_INT, 0, &g_volumetric_fog, 0, 1, NULL, "Volumetric fog", "Off|On",
+     0, 0, 0},
+    {"volumetric_fog_debug_view", "0", "the fog debug view", INI_INT, 0, &g_volumetric_fog_debug_view, 0, 4, NULL,
+     "Volumetric fog debug view", "Off|Replica|Flat colour|Density|Fog only", 0, 0, 0},
+    {"volumetric_fog_density", "1.35", "the fog density", INI_FLOAT, 0, &g_volumetric_fog_density, 0.0, 2.0, NULL,
+     "Volumetric fog density", NULL, 0, 0, 0},
+    {"volumetric_fog_height_falloff", "0", "the fog height falloff", INI_FLOAT, 0, &g_volumetric_fog_height_falloff,
+     0.0, 1.0, NULL, "Volumetric fog height falloff", NULL, 0, 0, 0},
+    {"volumetric_fog_saturation", "1", "the fog saturation", INI_FLOAT, 0, &g_volumetric_fog_saturation, 0.0, 2.0, NULL,
+     "Volumetric fog saturation", NULL, 0, 0, 0},
+    {"volumetric_fog_temperature", "0", "the fog colour balance", INI_FLOAT, 0, &g_volumetric_fog_temperature, -1.0,
+     1.0, NULL, "Volumetric fog color temperature", NULL, 0, 0, 0},
+    {"volumetric_fog_brightness", "1", "the fog brightness", INI_FLOAT, 0, &g_volumetric_fog_brightness, 0.5, 2.0,
+     NULL, "Volumetric fog brightness", NULL, 0, 0, 0},
+    {"volumetric_light_strength", "1", "the sun light strength", INI_FLOAT, 0, &g_volumetric_light_strength, 0.0, 2.0,
+     NULL, "Volumetric light strength", NULL, 0, 0, 0},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0}};
 static const IniOpt PERFORMANCE[] = {
     {"fps_limit", "game", "the limit", INI_TEXT, 0, g_fps_text, 0, 0, NO_SET, "FPS limit", NULL, 0, 0, sizeof g_fps_text},
@@ -185,6 +205,30 @@ int main(void) {
     check(row_of("Visuals", "foliage_light_strength", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 0.80f,
           "the moved foliage light strength row");
     check(row_of("Visuals", "foliage_light", &r) && r.type == IMGUI_SETTING_INT, "the moved foliage light row");
+    check(row_of("Visuals", "volumetric_fog", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 0 &&
+              r.lo == 0 && r.hi == 1,
+          "the volumetric fog row");
+    check(row_of("Visuals", "volumetric_fog_debug_view", &r) && r.type == IMGUI_SETTING_INT && r.has_words &&
+              r.ivalue == 0 && r.lo == 0 && r.hi == 4,
+          "the volumetric fog debug view row");
+    check(row_of("Visuals", "volumetric_fog_density", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 1.35f &&
+              r.lo == 0.0 && r.hi == 2.0,
+          "the volumetric fog density row");
+    check(row_of("Visuals", "volumetric_fog_height_falloff", &r) && r.type == IMGUI_SETTING_FLOAT &&
+              r.fvalue == 0.0f && r.lo == 0.0 && r.hi == 1.0,
+          "the volumetric fog height falloff row");
+    check(row_of("Visuals", "volumetric_fog_saturation", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 1.0f &&
+              r.lo == 0.0 && r.hi == 2.0,
+          "the volumetric fog saturation row");
+    check(row_of("Visuals", "volumetric_fog_temperature", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 0.0f &&
+              r.lo == -1.0 && r.hi == 1.0,
+          "the volumetric fog temperature row");
+    check(row_of("Visuals", "volumetric_fog_brightness", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 1.0f &&
+              r.lo == 0.5 && r.hi == 2.0,
+          "the volumetric fog brightness row");
+    check(row_of("Visuals", "volumetric_light_strength", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 1.0f &&
+              r.lo == 0.0 && r.hi == 2.0,
+          "the volumetric light strength row");
     check(!row_of("Graphics", "ao_strength", &r) && !row_of("Graphics", "foliage_light", &r),
           "the moved rows left the Graphics page");
 

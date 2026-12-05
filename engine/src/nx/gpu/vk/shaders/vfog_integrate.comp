@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+// The volumetric fog, third unit: one invocation per froxel column integrates the density volume front to back.
+// Texel i holds the fog from near to the slice centre d(i + 0.5), then the step to d(i + 1) is applied for the next
+// slice. The rules are vfog_math.h's; the density is rgb = colour and a = sigma.
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler3D u_density; // the injected density volume, rgb colour and a sigma
+layout(set = 0, binding = 1, rgba16f) uniform image3D u_integrated; // the integrated volume, rgb S and a T
+layout(push_constant) uniform VfogRange {
+    vec4 range; // x: near, y: far
+} pc;
+
+const int GRID_X = 160;
+const int GRID_Y = 90;
+const int SLICES = 64;
+
+// The slice distance near * (far / near)^(s / SLICES), as vfog_slice_depth in vfog_math.h.
+float slice_depth(float s) {
+    float near_dist = pc.range.x;
+    float far_dist = pc.range.y;
+    if (!(near_dist > 0.0) || !(far_dist > near_dist)) return 0.0;
+    if (!(s > 0.0)) return near_dist;
+    if (s >= float(SLICES)) return far_dist;
+    return near_dist * pow(far_dist / near_dist, s / float(SLICES));
+}
+
+// The transmittance over len, as vfog_extinction in vfog_math.h.
+float extinction(float sigma, float len) {
+    if (!(len > 0.0) || !(sigma > 0.0)) return 1.0;
+    return exp(-sigma * len);
+}
+
+// One front-to-back step, as vfog_integrate_step in vfog_math.h: S uses T before the update, then T *= ext.
+void integrate_step(vec3 colour, float sigma, float len, inout vec3 s, inout float t) {
+    float ext = extinction(sigma, len);
+    s += colour * (1.0 - ext) * t;
+    t *= ext;
+}
+
+// The column loop, as vfog_integrate_column in vfog_math.h.
+void main() {
+    ivec2 col = ivec2(gl_GlobalInvocationID.xy);
+    if (col.x >= GRID_X || col.y >= GRID_Y) return;
+    vec3 s = vec3(0.0);
+    float t = 1.0;
+    for (int i = 0; i < SLICES; ++i) {
+        vec4 voxel = texelFetch(u_density, ivec3(col, i), 0);
+        float d0 = slice_depth(float(i));
+        float dc = slice_depth(float(i) + 0.5);
+        float d1 = slice_depth(float(i) + 1.0);
+        integrate_step(voxel.rgb, voxel.a, dc - d0, s, t);
+        imageStore(u_integrated, ivec3(col, i), vec4(s, t));
+        integrate_step(voxel.rgb, voxel.a, d1 - dc, s, t);
+    }
+}

@@ -699,6 +699,13 @@ snx_test_target(snx-test-foliage-math 11)
 target_link_libraries(snx-test-foliage-math PRIVATE m)
 add_test(NAME foliage_math COMMAND snx-test-foliage-math)
 
+# The rules of the volumetric fog pass (src/nx/gpu/vk/vfog_math.h): the lit program hashes, the bank sizes, the mute
+# of the fog alpha, the fog factor and the replica colour.
+add_executable(snx-test-vfog-math vfog_math.c)
+snx_test_target(snx-test-vfog-math 11)
+target_link_libraries(snx-test-vfog-math PRIVATE m)
+add_test(NAME vfog_math COMMAND snx-test-vfog-math)
+
 # The rules of the colour grade (src/nx/gpu/vk/grade_math.h): the four settings' neutral values, U and u, saturation,
 # contrast, brightness and temperature, and the change of the look bank.
 add_executable(snx-test-grade-math grade_math.c)
