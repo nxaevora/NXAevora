@@ -29,6 +29,7 @@
 #include <string.h>
 #include "common/utilities/common.h"
 #include "common/utilities/endian.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
@@ -1313,10 +1314,21 @@ GpuChannel* gpu_channel_open(u32 channel) {
     pm_unlock(&g_qlk);
     return ch;
 }
+/* A channel object is replaced: the chunk keeps the header of its id, so end it before the new object can get an event.
+   On the GPU thread the end runs here; the state install's drop runs on the frontend thread, which stores the cut for
+   the next GPU-thread hook (chunk_packet.c) */
+static void chunk_cut_channel_replaced(void) {
+    if (!g_replay_chunks) return;
+    if (gpu_on_gpu_thread())
+        chunk_packet_end(CHUNK_CUT_CHANNEL);
+    else
+        chunk_packet_defer_cut(CHUNK_CUT_CHANNEL);
+}
 void gpu_channel_close(u32 channel) {
     GpuChannel* ch;
     if (channel >= GPU_CHANNELS) return;
     r3d_pending_flush(); /* a draw it merged goes first */
+    chunk_cut_channel_replaced();
     pm_lock(&g_qlk);
     ch = g_gpu.chan[channel];
     g_gpu.chan[channel] = NULL;
@@ -1576,6 +1588,7 @@ void gpu_state_install(GpuStaged* s) {
             g_gpu.nchan++;
             s->chan[c] = NULL;
         }
+    chunk_cut_channel_replaced();
     for (it = s->head; it; it = it->next)
         if (!it->fn) {
             g_qjobs[it->chan]++;

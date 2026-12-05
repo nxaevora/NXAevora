@@ -12,12 +12,13 @@ int g_replay_chunks;
 
 typedef struct {
     uint64_t draws, gpu_ops;
-    uint64_t mismatches;
+    uint64_t mismatches, view_mismatches;
 } ChunkCounts;
 
 static ChunkPacketLog s_log;
 static int s_capture_off;
 
+static uint32_t s_gen; /* a new value at each chunk: a view taken under another generation re-applies from its header */
 static uint32_t* s_words;
 static uint32_t s_word_n, s_word_cap;
 static uint32_t s_event_n; /* the events in the stream, each a tag word plus its payload */
@@ -81,6 +82,7 @@ void chunk_packet_reset(void) {
     s_word_n = 0;
     s_event_n = 0;
     s_header_n = 0;
+    s_gen++;
     memset(&s_current, 0, sizeof s_current);
 }
 
@@ -95,7 +97,7 @@ void chunk_packet_release(void) {
 }
 
 void chunk_packet_configure(int level) {
-    g_replay_chunks = level < 0 || level > 3 ? 0 : level;
+    g_replay_chunks = level < 0 || level > 5 ? 0 : level;
     s_capture_off = 0;
     s_pending_cut = 0;
     memset(&s_window, 0, sizeof s_window);
@@ -109,6 +111,10 @@ int chunk_packet_check_on(void) { return g_replay_chunks == 2 && !s_capture_off;
 int chunk_packet_count_cut_on(void) {
     return (g_replay_chunks == 1 || g_replay_chunks == 2) && !s_capture_off;
 }
+int chunk_packet_view_on(void) {
+    return (g_replay_chunks == 4 || g_replay_chunks == 5) && !s_capture_off;
+}
+int chunk_packet_view_check_on(void) { return g_replay_chunks == 5 && !s_capture_off; }
 
 /* the first header of a channel in the chunk: a copy of the live state, before the event changes it */
 static int header_need(const ChunkChannelRef* ch) {
@@ -117,6 +123,7 @@ static int header_need(const ChunkChannelRef* ch) {
     if (!ch->r3d || !ch->cbind || !ch->cbind_size) {
         log_line("replay-chunks: capture off, a channel hook gave a null state\n");
         s_capture_off = 1;
+        s_window.capture_off = 1;
         return 0;
     }
     if (!grow((void**)&s_headers, &s_header_cap, s_header_n + 1, sizeof s_headers[0], CHUNK_HEADERS_INITIAL, "headers"))
@@ -126,6 +133,7 @@ static int header_need(const ChunkChannelRef* ch) {
     memcpy(header->r3d, ch->r3d, sizeof header->r3d);
     memcpy(header->cbind, ch->cbind, sizeof header->cbind);
     memcpy(header->cbind_size, ch->cbind_size, sizeof header->cbind_size);
+    header->dirty = ch->dirty;
     return 1;
 }
 
@@ -166,6 +174,7 @@ static void end_current(int cause) {
     if (s_current.gpu_ops > s_window.gpu_ops_max) s_window.gpu_ops_max = s_current.gpu_ops;
     if (cause >= 0 && cause < CHUNK_CUT_N) s_window.cuts[cause]++;
     s_window.mismatches += s_current.mismatches;
+    s_window.view_mismatches += s_current.view_mismatches;
     chunk_packet_reset();
 }
 
@@ -195,15 +204,16 @@ static int event_begin(const ChunkChannelRef* ch) {
     return 1;
 }
 
-int chunk_packet_method(const ChunkChannelRef* ch, uint32_t method, uint32_t value) {
+int chunk_packet_method(const ChunkChannelRef* ch, uint32_t method, uint32_t value, uint32_t dirty) {
     if (!event_begin(ch)) return 0;
     if (!field_fits(ch->channel, CHUNK_TAG_CHANNEL_BITS, "channel") ||
-        !field_fits(method, CHUNK_TAG_METHOD_BITS, "method"))
+        !field_fits(method, CHUNK_TAG_METHOD_BITS, "method") ||
+        !field_fits(dirty, CHUNK_TAG_DIRTY_BITS, "dirty"))
         return 0;
     if (!header_need(ch)) return 0;
     uint32_t* w = stream_push(CHUNK_METHOD_WORDS);
     if (!w) return 0;
-    w[0] = tag_base(CHUNK_EV_METHOD, ch->channel) | (method << CHUNK_TAG_FIELD_SHIFT);
+    w[0] = tag_base(CHUNK_EV_METHOD, ch->channel) | (method << CHUNK_TAG_FIELD_SHIFT) | (dirty << CHUNK_TAG_DIRTY_SHIFT);
     w[1] = value;
     s_event_n++;
     return 1;
@@ -279,6 +289,7 @@ static int decode_at(uint32_t at, ChunkEvent* out, uint32_t* next) {
             out->u.method.channel = channel;
             out->u.method.method = field_get(tag, CHUNK_TAG_FIELD_SHIFT, CHUNK_TAG_METHOD_BITS);
             out->u.method.value = s_words[at + 1];
+            out->u.method.dirty = field_get(tag, CHUNK_TAG_DIRTY_SHIFT, CHUNK_TAG_DIRTY_BITS);
             *next = at + CHUNK_METHOD_WORDS;
             return 1;
         case CHUNK_EV_BIND:
@@ -346,6 +357,122 @@ int chunk_packet_check(const ChunkChannelRef* ch, ChunkMismatch* out) {
     return 0;
 }
 
+uint32_t chunk_packet_generation(void) { return s_gen; }
+
+/* the header of a channel, or NULL when the chunk has no event of it yet */
+static const ChunkChannelState* header_of(uint32_t channel) {
+    for (uint32_t i = 0; i < s_header_n; i++)
+        if (s_headers[i].channel == channel) return &s_headers[i];
+    return NULL;
+}
+
+/* one event's change to the view of a channel: a method sets r3d and its groups, a bind the cbinding; others none */
+static void view_apply(ChunkView* v, uint32_t channel, const ChunkEvent* e) {
+    if (e->kind == CHUNK_EV_METHOD) {
+        if (e->u.method.channel != channel) return;
+        v->r3d[e->u.method.method] = e->u.method.value;
+        v->dirty |= e->u.method.dirty;
+    } else if (e->kind == CHUNK_EV_BIND) {
+        if (e->u.bind.channel != channel) return;
+        v->cbind[e->u.bind.stage][e->u.bind.slot] = e->u.bind.address;
+        v->cbind_size[e->u.bind.stage][e->u.bind.slot] = e->u.bind.size;
+    }
+}
+
+void chunk_packet_view_sync(ChunkView* v, uint32_t channel) {
+    if (!v) return;
+    if (v->gen != s_gen || v->channel != channel) { /* a new chunk or channel: its header, then the stream from 0 */
+        const ChunkChannelState* header = header_of(channel);
+        v->gen = s_gen;
+        v->channel = channel;
+        v->cursor = 0;
+        if (header) {
+            memcpy(v->r3d, header->r3d, sizeof v->r3d);
+            memcpy(v->cbind, header->cbind, sizeof v->cbind);
+            memcpy(v->cbind_size, header->cbind_size, sizeof v->cbind_size);
+            v->dirty = header->dirty;
+        } else {
+            memset(v->r3d, 0, sizeof v->r3d);
+            memset(v->cbind, 0, sizeof v->cbind);
+            memset(v->cbind_size, 0, sizeof v->cbind_size);
+            v->dirty = 0;
+        }
+    }
+    while (v->cursor < s_word_n) {
+        ChunkEvent e;
+        uint32_t next;
+        if (!decode_at(v->cursor, &e, &next)) break;
+        view_apply(v, channel, &e);
+        v->cursor = next;
+    }
+}
+
+/* the first difference between the view and the live state, or NULL when they match; index for cbind is stage*18+slot */
+static const char* view_differs(const ChunkView* v, const ChunkChannelRef* live, uint32_t* index, uint64_t* expected,
+                                uint64_t* actual) {
+    if (v->channel != live->channel) {
+        *index = 0;
+        *expected = v->channel;
+        *actual = live->channel;
+        return "channel";
+    }
+    for (uint32_t i = 0; i < CHUNK_R3D_WORDS; i++)
+        if (v->r3d[i] != live->r3d[i]) {
+            *index = i;
+            *expected = v->r3d[i];
+            *actual = live->r3d[i];
+            return "r3d";
+        }
+    for (uint32_t s = 0; s < CHUNK_CB_STAGES; s++)
+        for (uint32_t b = 0; b < CHUNK_CB_SLOTS; b++) {
+            const uint32_t i = s * CHUNK_CB_SLOTS + b;
+            if (v->cbind[s][b] != live->cbind[i]) {
+                *index = i;
+                *expected = v->cbind[s][b];
+                *actual = live->cbind[i];
+                return "cbind";
+            }
+            if (v->cbind_size[s][b] != live->cbind_size[i]) {
+                *index = i;
+                *expected = v->cbind_size[s][b];
+                *actual = live->cbind_size[i];
+                return "cbind_size";
+            }
+        }
+    if (v->dirty != live->dirty) {
+        *index = 0;
+        *expected = v->dirty;
+        *actual = live->dirty;
+        return "dirty";
+    }
+    return NULL;
+}
+
+int chunk_packet_view_check(const ChunkView* v, const ChunkChannelRef* live, ChunkViewMismatch* out) {
+    if (out) memset(out, 0, sizeof *out);
+    if (!chunk_packet_view_check_on() || !v || !live) return 1;
+    uint32_t index = 0;
+    uint64_t expected = 0, actual = 0;
+    const char* array = view_differs(v, live, &index, &expected, &actual);
+    if (!array) return 1;
+    s_current.view_mismatches++;
+    if (s_current.view_mismatches == 1) {
+        if (out) {
+            out->present = 1;
+            out->channel = v->channel;
+            out->array = array;
+            out->index = index;
+            out->expected = expected;
+            out->actual = actual;
+        }
+        char line[192];
+        snprintf(line, sizeof line, "replay-chunks: view mismatch channel=%u %s[%u] view=%llx live=%llx\n", v->channel,
+                 array, index, (unsigned long long)expected, (unsigned long long)actual);
+        log_line(line);
+    }
+    return 0;
+}
+
 const ChunkPacketWindow* chunk_packet_window(void) { return &s_window; }
 
 uint32_t chunk_packet_header_count(void) { return s_header_n; }
@@ -377,8 +504,8 @@ size_t chunk_packet_line(char* out, size_t size) {
     const int at = snprintf(
         out, size,
         "replay-chunks: chunks=%llu entries=%.1f/%llu bytes=%.0f/%llu draws=%.1f/%llu gpuops=%.1f/%llu "
-        "cuts=count:%llu time:%llu cap:%llu readback:%llu swapchain:%llu finish:%llu present:%llu other:%llu check=%llu "
-        "capture=%s",
+        "cuts=count:%llu time:%llu cap:%llu readback:%llu swapchain:%llu finish:%llu present:%llu other:%llu "
+        "channel:%llu check=%llu view=%llu capture=%s",
         (unsigned long long)w->chunks, mean(w->entries_sum, w->chunks), (unsigned long long)w->entries_max,
         mean(w->bytes_sum, w->chunks), (unsigned long long)w->bytes_max, mean(w->draws_sum, w->chunks),
         (unsigned long long)w->draws_max, mean(w->gpu_ops_sum, w->chunks), (unsigned long long)w->gpu_ops_max,
@@ -386,8 +513,8 @@ size_t chunk_packet_line(char* out, size_t size) {
         (unsigned long long)w->cuts[CHUNK_CUT_CAP],
         (unsigned long long)w->cuts[CHUNK_CUT_READBACK], (unsigned long long)w->cuts[CHUNK_CUT_SWAPCHAIN],
         (unsigned long long)w->cuts[CHUNK_CUT_FINISH], (unsigned long long)w->cuts[CHUNK_CUT_PRESENT],
-        (unsigned long long)w->cuts[CHUNK_CUT_OTHER], (unsigned long long)w->mismatches,
-        s_capture_off ? "off" : "on");
+        (unsigned long long)w->cuts[CHUNK_CUT_OTHER], (unsigned long long)w->cuts[CHUNK_CUT_CHANNEL],
+        (unsigned long long)w->mismatches, (unsigned long long)w->view_mismatches, s_capture_off ? "off" : "on");
     memset(&s_window, 0, sizeof s_window);
     return at > 0 ? (size_t)at : 0;
 }

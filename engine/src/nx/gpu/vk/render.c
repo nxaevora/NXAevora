@@ -29,6 +29,27 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/chunk_packet.h"
 
+/* The registers and constant buffer bindings a draw reads: the live channel at levels 0 to 3, the chunk view at 4
+   and 5. Read only: the array's owner writes it. */
+typedef struct {
+    const u32* r3d;
+    const u64 (*cbind)[CHUNK_CB_SLOTS];
+    const u32 (*cbind_size)[CHUNK_CB_SLOTS];
+    u32 dirty;
+} RegView;
+
+/* the chunk view (switch 4 and 5): one per process, about 18 KiB, never a stack object */
+static ChunkView g_view;
+
+static RegView reg_view_of_channel(GpuChannel* ch) {
+    RegView v = {ch->r3d, ch->cbind, ch->cbind_size, ch->r3d_dirty};
+    return v;
+}
+static RegView reg_view_of_chunk(const ChunkView* view) {
+    RegView v = {view->r3d, view->cbind, view->cbind_size, view->dirty};
+    return v;
+}
+
 static struct {
     Surf* rt[8];
     Surf* zt;
@@ -842,12 +863,12 @@ static u32 attr_component_bytes(u32 size) {
 }
 
 /* ------------------------------------------------------------ resources of a draw */
-static u32 tex_handle(const GpuChannel* ch, int stage, u32 tcb, const ShTex* st) {
+static u32 tex_handle(const RegView* v, int stage, u32 tcb, const ShTex* st) {
     u32 ci = (st->bindless ? st->bl_cbuf : tcb) & 31, c2i = st->bl2_cbuf & 31;
-    u64 cba = ci < 18 ? ch->cbind[stage][ci] : 0;
+    u64 cba = ci < 18 ? v->cbind[stage][ci] : 0;
     u32 h = cba ? gmem_r32(cba + st->cbuf_off * 4) : 0;
     if (st->bindless && st->bl2) {
-        u64 c2 = c2i < 18 ? ch->cbind[stage][c2i] : 0;
+        u64 c2 = c2i < 18 ? v->cbind[stage][c2i] : 0;
         if (c2) h |= gmem_r32(c2 + st->bl2_off * 4);
     }
     return h;
@@ -1139,8 +1160,8 @@ typedef struct {
 } TexMemo;
 #define TEX_MEMO 1024
 static TexMemo g_tex_memo[TEX_MEMO];
-static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
-    u32* r = ch->r3d;
+static void tex_resolve(GpuChannel* ch, const RegView* v, u32 handle, TexRes* x) {
+    const u32* r = v->r3d;
     if (r[0x48D]) {
         /* samplers are taken by the handle's sampler index. Ryujinx reads this register as the sampler index mode,
            where one mode takes the texture's index instead: whether a game uses it isn't known yet */
@@ -1216,13 +1237,14 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
    when no slot has that word or its handle names no surface. */
 Surf* vk_tex_slot_surface(GpuChannel* ch, const VkSh* fs0, u32 word) {
     if (!ch || !fs0) return NULL;
+    const RegView v = reg_view_of_channel(ch); /* a diagnostic, live at the draw */
     const int nt = fs0->si.ntex > SH_MAXTEX ? SH_MAXTEX : (int)fs0->si.ntex;
-    const u32 tcb = ch->r3d[0x982];
+    const u32 tcb = v.r3d[0x982];
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &fs0->si.tex[i];
         if (st->cbuf_off != word) continue;
         TexRes res = {0};
-        tex_resolve(ch, tex_handle(ch, ST_FS, tcb, st), &res);
+        tex_resolve(ch, &v, tex_handle(&v, ST_FS, tcb, st), &res);
         return res.t;
     }
     return NULL;
@@ -1277,8 +1299,8 @@ u32 vk_gbuf_desc(int stage, u32 off, const u32* v, u64* addr) {
 
 /* the images of s, stage's program, whose bound texture is integer where the program's handle form stores floats, or
    the other way (vk_image_key): a bit each, which bits 8 on of the program's rt_int_mask take to pick its variant */
-static u32 image_variant(const GpuChannel* ch, int stage, const VkSh* s, u32* signed_images) {
-    const u32* r = ch->r3d;
+static u32 image_variant(const RegView* v, int stage, const VkSh* s, u32* signed_images) {
+    const u32* r = v->r3d;
     u64 tic_base = ((u64)r[0x55D] << 32) | r[0x55E];
     u32 bits = 0;
     *signed_images = 0;
@@ -1286,7 +1308,7 @@ static u32 image_variant(const GpuChannel* ch, int stage, const VkSh* s, u32* si
         if (!vk_image_keyable(&s->si, i)) continue;
         ShTex handle_info = {
             .cbuf_off = s->si.img[i].cbuf_off, .bindless = s->si.img[i].bindless, .bl_cbuf = s->si.img[i].bl_cbuf};
-        u32 handle = tex_handle(ch, stage, r[0x982], &handle_info), tic[8];
+        u32 handle = tex_handle(v, stage, r[0x982], &handle_info), tic[8];
         vk_gmem_words(tic_base + (handle & 0xFFFFF) * 32ull, tic, 8);
         if (vk_image_key(&s->si, i, tic)) bits |= 1u << i;
         if (vk_tex_num(tic, NULL) == 2) *signed_images |= 1u << i;
@@ -1320,14 +1342,15 @@ static void rt_int_targets(const u32* r, u32* rm, u32* rs) {
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
    writes */
-static void fs_key(GpuChannel* ch, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, FsKey* fk) {
-    u32* r = ch->r3d;
+static void fs_key(GpuChannel* ch, const RegView* v, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int,
+                   u32 rt_sint, FsKey* fk) {
+    const u32* r = v->r3d;
     u32 nd = 0;
     *fk = (FsKey){.rm = rt_int, .rs = rt_sint, .unfed = s0->si.in_mask & ~last_out};
     int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &s0->si.tex[i];
-        tex_resolve(ch, tex_handle(ch, 4, r[0x982], st), &res[i]);
+        tex_resolve(ch, v, tex_handle(v, 4, r[0x982], st), &res[i]);
         if (st->shadow) {
             if (st->flags & SNX_TEX_INDEXED) continue; /* the selected entry's function comes from the table */
             /* a depth compare of a color texture compares its first component, which Vulkan's compare samplers
@@ -1349,7 +1372,7 @@ static void fs_key(GpuChannel* ch, const VkSh* s0, TexRes* res, u32 last_out, u3
     fk->rm &= s0->si.sph[18] ? 0xFF : 0;
     fk->rs &= fk->rm;
     u32 signed_images;
-    fk->rm |= image_variant(ch, 4, s0, &signed_images) << 8;
+    fk->rm |= image_variant(v, 4, s0, &signed_images) << 8;
     fk->rs |= signed_images << 8;
 }
 
@@ -1534,14 +1557,14 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
 }
 
 /* a constant buffer's bytes for this draw, reused while the guest can't have changed them */
-static int cb_get_impl(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+static int cb_get_impl(const RegView* v, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     static struct {
         u64 a, gw, frame, cs_adds, gfx_adds;
         u32 sz, epoch;
         VkBuffer buf;
         u64 off;
     } c[5][18];
-    u64 a = ch->cbind[stage][i];
+    u64 a = v->cbind[stage][i];
     int pending;
     /* checked as it is cached, with no compute or graphics result added since: none can cover it, and only a write of
        its memory leaves the copy stale. The pending checks were the most of cb_get's time in one game */
@@ -1584,16 +1607,16 @@ static int cb_get_impl(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer*
 }
 
 /* PERF-SPLIT (b): cb_get's time, only its outermost call in a draw */
-static int cb_get(const GpuChannel* ch, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+static int cb_get(const RegView* v, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     const uint64_t t0 = perf_split_buf_enter();
-    const int got = cb_get_impl(ch, stage, i, sz, buf, off);
+    const int got = cb_get_impl(v, stage, i, sz, buf, off);
     perf_split_buf_leave(t0);
     return got;
 }
 
 /* the bytes of constant buffer i that stage s reads, as its descriptor binds them */
-static u32 cb_range(const GpuChannel* ch, int stage, const VkSh* s, int i) {
-    u32 sz = ch->cbind_size[stage][i];
+static u32 cb_range(const RegView* v, int stage, const VkSh* s, int i) {
+    u32 sz = v->cbind_size[stage][i];
     if (sz > 65536 || !sz) sz = 65536;
     if (s->si.cbuf_max[i] && sz > s->si.cbuf_max[i]) sz = s->si.cbuf_max[i]; /* only the bytes the shader reads */
     sz = (sz + 15) & ~15u;
@@ -1604,10 +1627,10 @@ static u32 cb_range(const GpuChannel* ch, int stage, const VkSh* s, int i) {
    cache: two cache misses in a row, the index's slot and then the entry it names, which were most of buf_get's time
    in one game. A draw fetches every slot early (step 0) and the entries they name once the slots are in (step 1), as
    it does for its vertex streams (vk_buf_prefetch) */
-static void cb_prefetch(const GpuChannel* ch, int stage, const VkSh* s, int step) {
+static void cb_prefetch(const RegView* v, int stage, const VkSh* s, int step) {
     for (u32 m = s->si.cbuf_mask & 0x3FFFF; m; m &= m - 1) {
         int i = __builtin_ctz(m);
-        if (ch->cbind[stage][i]) vk_buf_prefetch(ch->cbind[stage][i], cb_range(ch, stage, s, i), step);
+        if (v->cbind[stage][i]) vk_buf_prefetch(v->cbind[stage][i], cb_range(v, stage, s, i), step);
     }
 }
 
@@ -1885,8 +1908,8 @@ static int is_target(Surf* s, Surf** rt, Surf* zt, u32 n) {
    pool's limit (no texture on hardware either), reads as the null texture. So does a texture of another kind than
    the slot's, and a target the draw renders to (the bound path's snapshot, for every element, would copy each
    target the table names on every draw). */
-static int tex_tables_set(GpuChannel* ch, int stage, const VkSh* s, const int* first, int count, Surf** rt, Surf* zt,
-                          u32 n, VkImageLayout layout, DescWrites* d, VkDescriptorSet set) {
+static int tex_tables_set(GpuChannel* ch, const RegView* v, int stage, const VkSh* s, const int* first, int count,
+                          Surf** rt, Surf* zt, u32 n, VkImageLayout layout, DescWrites* d, VkDescriptorSet set) {
     const ShTex* kind = &s->si.tex[first[0]];
     VkImageViewType want = vk_tex_view_type(kind);
     int num = kind->shadow || !((s->si.tex_int_mask >> first[0]) & 1) ? 0
@@ -1919,8 +1942,8 @@ static int tex_tables_set(GpuChannel* ch, int stage, const VkSh* s, const int* f
     for (int table = 0; table < count; table++) {
         const ShTex* st = &s->si.tex[first[table]];
         u32 shift = (u32)st->flags >> 4, bank = st->bl_cbuf & 31;
-        u64 cba = bank < 18 ? ch->cbind[stage][bank] : 0;
-        u32 size = cba ? ch->cbind_size[stage][bank] : 0;
+        u64 cba = bank < 18 ? v->cbind[stage][bank] : 0;
+        u32 size = cba ? v->cbind_size[stage][bank] : 0;
         if (size > 65536 || !size) size = 65536;
         for (u32 k = 0; k < SNX_TEX_ARRAY; k++) {
             u32 at = st->cbuf_off * 4 + (k << shift);
@@ -1943,8 +1966,8 @@ static int tex_tables_set(GpuChannel* ch, int stage, const VkSh* s, const int* f
                 used++;
                 TexRes x = {0};
                 VkImageView view = VK_NULL_HANDLE;
-                if ((handle & 0xFFFFF) <= ch->r3d[0x55F] && ((handle >> 20) & 0xFFF) <= ch->r3d[0x559]) {
-                    tex_resolve(ch, handle, &x);
+                if ((handle & 0xFFFFF) <= v->r3d[0x55F] && ((handle >> 20) & 0xFFF) <= v->r3d[0x559]) {
+                    tex_resolve(ch, v, handle, &x);
                     vk_temporal_watch_bound(x.t); /* an element over the scene's memory (spatial) */
                     if (x.t && (!kind->shadow || !x.t->f.is_int) && !is_target(x.t, rt, zt, n))
                         view = vk_tex_bind_view(x.t, want, x.tic, x.tsc, num);
@@ -2027,13 +2050,13 @@ static int tex_tables_set(GpuChannel* ch, int stage, const VkSh* s, const int* f
     return 1;
 }
 
-static void draw_storage_read(const GpuChannel* ch, VkDrawStorage* draw, VkSh* vs, VkSh* fs) {
+static void draw_storage_read(const RegView* rv, VkDrawStorage* draw, VkSh* vs, VkSh* fs) {
     VkSh* sh[2] = {vs, fs};
     memset(draw, 0, sizeof *draw);
     for (int s = 0; s < 2; s++) {
         if (!sh[s]) continue;
         int stage = s ? 4 : 0;
-        u64 cb0 = ch->cbind[stage][0];
+        u64 cb0 = rv->cbind[stage][0];
         draw->n[s] = sh[s]->si.ngbuf < 16 ? sh[s]->si.ngbuf : 16;
         if (cb0 && draw->n[s]) vk_buf_mem_need(cb0, 0x610);
         for (int i = 0; i < draw->n[s]; i++) {
@@ -2041,7 +2064,7 @@ static void draw_storage_read(const GpuChannel* ch, VkDrawStorage* draw, VkSh* v
             u32 v[3] = {0, 0, 0}, desc = sh[s]->si.gbuf_cbuf_off[i];
             /* the constant buffer holding the address (SH_GBUF_*): NVN's descriptors in cbuf 0, or one of the
                program's own */
-            u64 cb = ch->cbind[stage][SH_GBUF_BANK(desc)];
+            u64 cb = rv->cbind[stage][SH_GBUF_BANK(desc)];
             if (cb && SH_GBUF_BANK(desc)) vk_buf_mem_need(cb + SH_GBUF_OFFSET(desc), 8);
             if (cb) vk_gmem_words(cb + SH_GBUF_OFFSET(desc), v, SH_GBUF_BANK(desc) ? 2 : 3);
             b->size = vk_gbuf_desc(stage, desc, v, &b->addr);
@@ -2112,16 +2135,17 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
     *e = (typeof(cache[0])){h1, h2, frame, set};
     return set;
 }
-static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
-                                  u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
+static VkDescriptorSet stage_set_(GpuChannel* ch, const RegView* v, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n,
+                                  int* zt_ro, u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
                                   DrawImages* images, u64 base_fs);
 /* scaled: a bit for each texture slot bound to a scaled render target; aspect: the same for the slots at the
    target's aspect ratio (scaled_coords in spirv_translate.c) */
-static VkDescriptorSet stage_set(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro, u32* fb,
-                                 u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
+static VkDescriptorSet stage_set(GpuChannel* ch, const RegView* v, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n,
+                                 int* zt_ro, u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
                                  DrawImages* images, u64 base_fs) {
     SNX_ZONE(z, "stage set");
-    VkDescriptorSet set = stage_set_(ch, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs);
+    VkDescriptorSet set =
+        stage_set_(ch, v, stage, s, rt, zt, n, zt_ro, fb, scaled, aspect, res, draw, images, base_fs);
     SNX_ZONE_END(z);
     return set;
 }
@@ -2145,20 +2169,20 @@ static Surf* pass_guest_source(Surf* t) {
     g_pg_textures++;
     return g;
 }
-static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
-                                  u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
+static VkDescriptorSet stage_set_(GpuChannel* ch, const RegView* v, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n,
+                                  int* zt_ro, u32* fb, u64* scaled, u64* aspect, TexRes* res, const VkDrawStorage* draw,
                                   DrawImages* images, u64 base_fs) {
-    u32* r = ch->r3d;
+    const u32* r = v->r3d;
     VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][shader_vk_set(stage)];
     VkDescriptorSet set = VK_NULL_HANDLE; /* the writes take it once their contents are known (desc_set_cached) */
     DescWrites d;
     d.n = 0;
     for (int i = 0; i < 18; i++) {
         if (!(s->si.cbuf_mask & (1u << i))) continue;
-        u32 sz = cb_range(ch, stage, s, i);
+        u32 sz = cb_range(v, stage, s, i);
         VkBuffer b;
         u64 o;
-        if (!cb_get(ch, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
+        if (!cb_get(v, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
         /* the scene camera's block with this frame's jitter, when temporal anti-aliasing is on */
         if (i == 4 && vk_temporal_enabled())
             vk_temporal_camera_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
@@ -2207,7 +2231,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         }
     }
     if (table_count &&
-        !tex_tables_set(ch, stage, s, table_first, table_count, rt, zt, n,
+        !tex_tables_set(ch, v, stage, s, table_first, table_count, rt, zt, n,
                         s->si.nimg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &d, set))
         return VK_NULL_HANDLE;
     for (int i = 0; i < nt; i++) {
@@ -2219,7 +2243,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
             plain.shadow = 0;
             st = &plain;
         }
-        u32 handle = tex_handle(ch, stage, tcb, st);
+        u32 handle = tex_handle(v, stage, tcb, st);
         /* what fs_key resolved, unless it is a render target or a copy of one: a crop of the same target at
            another size, for another stage, replaces it. Other textures stay until the next present */
         /* SNX_ARCEUS_UPSCALER=spatial: a binding given the larger texture (spatial_draw) is bound from the resolution
@@ -2228,7 +2252,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
         TexRes own, *x = res ? &res[i] : NULL;
         if (!larger && (!x || !x->have || x->handle != handle || (x->t && x->t->is_rt))) {
             x = &own;
-            tex_resolve(ch, handle, x);
+            tex_resolve(ch, v, handle, x);
         }
         Surf* t = x->t;
         if (st->flags & 2) return VK_NULL_HANDLE;
@@ -2322,7 +2346,7 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
     }
     for (int i = 0; i < s->si.nimg; i++) {
         const u32 bank = s->si.img[i].bindless ? s->si.img[i].bl_cbuf : tcb;
-        u64 cba = bank < 18 ? ch->cbind[stage][bank] : 0;
+        u64 cba = bank < 18 ? v->cbind[stage][bank] : 0;
         if (!cba || !images) return VK_NULL_HANDLE;
         u32 handle = gmem_r32(cba + (u64)s->si.img[i].cbuf_off * 4);
         u64 tic_base = ((u64)r[0x55D] << 32) | r[0x55E];
@@ -2628,7 +2652,7 @@ static int vertex_regs_hold(const u32* r, const DrawShaders* s) {
     return 1;
 }
 /* whether the state kept in g_draw holds for this draw of ch, as far as what is checked before drawing tells */
-static int draw_kept(const GpuChannel* ch, u32 topology, u32 epoch) {
+static int draw_kept(const GpuChannel* ch, const RegView* v, u32 topology, u32 epoch) {
     const DrawShaders* s = &g_draw.sh;
     u32 pend = g_draw.pend & DRAW_GROUPS;
 	if (g_draw.shader_generation != g_vk.shader_generation)
@@ -2636,10 +2660,10 @@ static int draw_kept(const GpuChannel* ch, u32 topology, u32 epoch) {
     if (!s->vs || (pend & ~(R3D_VATTR | R3D_VFORMAT)) || g_draw.topology != topology || g_draw.epoch != epoch)
         return 0;
     if (pend) { /* the vertex registers changed: those the state read may not have */
-        if (!vertex_regs_hold(ch->r3d, s)) return 0;
+        if (!vertex_regs_hold(v->r3d, s)) return 0;
         g_draw.pend &= ~pend;
     }
-    if (s->xfb_on != (g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters())) return 0; /* the counters were made since */
+    if (s->xfb_on != (g_vk.has_xfb && v->r3d[0x1D1] && xfb_counters())) return 0; /* the counters were made since */
     const VkSh* used[6] = {s->vs, s->tcs, s->tes, s->gs, s->fs0, g_draw.fs};
     for (int i = 0; i < 6; i++)
         if (used[i] && used[i]->cbr.n && !vk_shader_cb_hold(ch, used[i])) return 0;
@@ -2650,8 +2674,8 @@ static int draw_shaders_same(const DrawShaders* a, const DrawShaders* b) {
            a->attr_int == b->attr_int && a->attr_sint == b->attr_sint && a->rt_int == b->rt_int && a->rt_sint == b->rt_sint && a->topology == b->topology && a->xfb_on == b->xfb_on;
 }
 /* the shaders of ch's registers for a draw of topology: 0 when the draw is skipped */
-static int draw_shaders(GpuChannel* ch, u32 topology, DrawShaders* o) {
-    const u32* r = ch->r3d;
+static int draw_shaders(GpuChannel* ch, const RegView* v, u32 topology, DrawShaders* o) {
+    const u32* r = v->r3d;
     /* shaders: VertexB always runs (after VertexA when that is on), the fragment stage when enabled */
     u64 code = ((u64)r[0x582] << 32) | r[0x583];
     u32 attr_int, attr_sint, clip;
@@ -2700,7 +2724,7 @@ static int draw_shaders(GpuChannel* ch, u32 topology, DrawShaders* o) {
                           xfb_on && !tes_on && !gs_on ? &xfb : NULL, NULL);
     /* a vertex program's images pick its variant as a fragment program's do (fs_key) */
     u32 vs_signed_images = 0;
-    u32 vs_images = o->vs && !o->vs->failed && o->vs->si.nimg ? image_variant(ch, 0, o->vs, &vs_signed_images) : 0;
+    u32 vs_images = o->vs && !o->vs->failed && o->vs->si.nimg ? image_variant(v, 0, o->vs, &vs_signed_images) : 0;
     if (vs_images || vs_signed_images)
         o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint,
                               vs_images << 8, vs_signed_images << 8, tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0,
@@ -2775,9 +2799,9 @@ static int slot_blend(const u32* r, u32 i, const Surf* target, AoBlend* out) {
 }
 /* the pipeline key of the shaders (fs the fragment variant drawn), ch's registers and the targets drawn to, all but
    the feedback loop, and the vertex bindings it describes: 0 when the draw is skipped */
-static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs, Surf* const* rt, const Surf* zt,
-                    u32 n, PipeKey* k, VertexPlan* pl) {
-    const u32* r = ch->r3d;
+static int draw_key(const RegView* v, const DrawShaders* sh, const VkSh* fs, Surf* const* rt, const Surf* zt, u32 n,
+                    PipeKey* k, VertexPlan* pl) {
+    const u32* r = v->r3d;
     const VkSh* vs = sh->vs;
     u32 topology = sh->topology;
     memset(k, 0, sizeof *k);
@@ -2972,8 +2996,8 @@ static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52
 /* A draw's entry above and its indices' range in the buffer cache, fetched when the draw starts: each was a cache miss
    in the middle of its setup, the entry above the most frequent last-level miss in vk_render_draw's own code in one
    game */
-static void draw_indices_prefetch(const GpuChannel* ch, int indexed, u32 first, u32 count, int step) {
-    const u32* r = ch->r3d;
+static void draw_indices_prefetch(const RegView* v, int indexed, u32 first, u32 count, int step) {
+    const u32* r = v->r3d;
     u32 ifmt = r[0x5F6], isz = ifmt == 0 ? 1 : ifmt == 1 ? 2 : 4;
     u64 a = (((u64)r[0x5F2] << 32) | r[0x5F3]) + (u64)first * isz;
     if (indexed != 1 && indexed != 2) return;
@@ -3007,8 +3031,8 @@ static int copy_restrided(u64 gva, u64 len, u32 gstride, u32 stride, VkBuffer* b
    vertices through, so its range from the draw's start to the limit was megabytes for a few hundred vertices: one
    game copied 100 to 360 MB a frame that way */
 static int g_last_pending; /* SNX_ARCEUS_PERF_TIMES: draw_last_vertex's unknown came from a pending result */
-static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u32 base_vertex) {
-    const u32* r = ch->r3d;
+static u64 draw_last_vertex(GpuChannel* ch, const RegView* v, int indexed, u32 first, u32 count, u32 base_vertex) {
+    const u32* r = v->r3d;
     u64 top = 0;
     g_last_pending = 0;
     if (!indexed) return (u64)first + count - 1;
@@ -3222,7 +3246,7 @@ static int split_draw_breaks(const GpuChannel* ch) {
 /* CHUNK (issue #184): vk_frame_check ran above, so this draw starts the chunk it belongs to. The check reads only */
 static void chunk_draw_hook(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                             u32 base_instance, u32 instances) {
-    const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
+    const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0], ch->r3d_dirty};
     if (g_replay_chunks == 2) {
         ChunkMismatch mismatch;
         if (!chunk_packet_check(&ref, &mismatch) && mismatch.present)
@@ -3230,6 +3254,11 @@ static void chunk_draw_hook(GpuChannel* ch, int indexed, u32 topology, u32 first
                 mismatch.channel, mismatch.method, mismatch.expected, mismatch.actual, mismatch.entries);
     }
     chunk_packet_draw(&ref, (u32)(indexed != 0), topology, first, count, base_vertex, base_instance, instances);
+    if (chunk_packet_view_on()) {
+        /* after the draw event: every write before this draw is in the stream */
+        chunk_packet_view_sync(&g_view, ch->id);
+        if (chunk_packet_view_check_on()) chunk_packet_view_check(&g_view, &ref, NULL);
+    }
 }
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
@@ -3247,7 +3276,6 @@ void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 co
 }
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances) {
-    u32* r = ch->r3d;
     /* the stages between the vertex and fragment programs and their sets */
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
@@ -3255,6 +3283,9 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     if (!count || !instances) return;
     vk_frame_check();
     if (g_replay_chunks) chunk_draw_hook(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
+    /* the registers and bindings this draw reads: the synced view at 4 and 5, else the live channel */
+    RegView rv = chunk_packet_view_on() ? reg_view_of_chunk(&g_view) : reg_view_of_channel(ch);
+    const u32* r = rv.r3d;
     vk_query_room(); /* SNX_ARCEUS_PERF_QUERY=1: before the draw's setup, as its query segment may begin a new one */
     if (g_draw.check < 0) {
         const char* e = getenv("SNX_DIRTY_CHECK");
@@ -3268,8 +3299,9 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
         g_draw.ch_id = ch->id;
         g_draw.pend = ~0u;
     }
-    g_draw.pend |= ch->r3d_dirty;
+    g_draw.pend |= rv.dirty;
     ch->r3d_dirty = 0;
+    if (chunk_packet_view_on()) g_view.dirty = 0;
     u32 initial_first = first, initial_count = count, draw_topo = topology;
     int retries = 0, initial_indexed = indexed;
 retry:
@@ -3282,13 +3314,13 @@ retry:
     u32 epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED);
     /* kept: the state the last draw made holds for this one, as far as each check below tells. Each part is made
        here when it doesn't (and when SNX_DIRTY_CHECK compares) */
-    int kept = draw_kept(ch, draw_topo, epoch);
+    int kept = draw_kept(ch, &rv, draw_topo, epoch);
     if (kept && g_draw.check) g_vk_draw_checked++;
     DrawShaders sh;
     if (kept) sh = g_draw.sh;
     if (!kept || g_draw.check) {
         DrawShaders made;
-        if (!draw_shaders(ch, draw_topo, &made)) {
+        if (!draw_shaders(ch, &rv, draw_topo, &made)) {
             if (kept) {
                 draw_differs("shaders");
                 g_draw.sh.vs = NULL;
@@ -3339,7 +3371,7 @@ retry:
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
     if (sh.fs0) {
-        fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
+        fs_key(ch, &rv, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
         static int ao_probed;
         int ao_pass = 0;
         if (ao_on && !ao_probed && vk_ao_hook_lit(&ao_pass) && ao_probe(ch, sh.fs0, fres, ao_pass)) ao_probed = 1;
@@ -3378,9 +3410,9 @@ retry:
             return;
         }
     }
-    cb_prefetch(ch, 0, vs, 0);
-    if (fs) cb_prefetch(ch, 4, fs, 0);
-    draw_indices_prefetch(ch, indexed, first, count, 0);
+    cb_prefetch(&rv, 0, vs, 0);
+    if (fs) cb_prefetch(&rv, 4, fs, 0);
+    draw_indices_prefetch(&rv, indexed, first, count, 0);
     if (!targets_early) read_targets(ch, rt, &zt, &n);
     if (g_perf_times && perf_here()) { /* a draw set up again (retry) counts again */
         const PerfTarget t = perf_target(n ? rt[0] : NULL, zt);
@@ -3464,7 +3496,7 @@ retry:
     const PipeKey* k = &g_draw.k;
     const VertexPlan* pl = &g_draw.plan;
     if (!kept || g_draw.check) {
-        if (!draw_key(ch, &sh, fs, rt, zt, n, &made_k, &made_pl)) {
+        if (!draw_key(&rv, &sh, fs, rt, zt, n, &made_k, &made_pl)) {
             if (kept) {
                 draw_differs("pipeline key");
                 g_draw.sh.vs = NULL;
@@ -3488,7 +3520,7 @@ retry:
     } vq[33];
     u32 nvq = 0;
     /* each stream up to the last vertex or instance the draw reads, rather than to its limit */
-    u64 last_vertex = k->nbind ? draw_last_vertex(ch, indexed, first, count, base_vertex) : ~0ull;
+    u64 last_vertex = k->nbind ? draw_last_vertex(ch, &rv, indexed, first, count, base_vertex) : ~0ull;
     u64 last_instance = (u64)base_instance + instances - 1;
     for (u32 v = 0; v < k->nbind; v++) {
         if (pl->key[v] == ~0u || pl->key[v] == ~1u) {
@@ -3569,11 +3601,11 @@ retry:
     VkPrimitiveTopology topo = topology_vk(topology);
 
     /* descriptor sets (may record uploads and barriers, so before the pass opens) */
-    cb_prefetch(ch, 0, vs, 1);
-    if (fs) cb_prefetch(ch, 4, fs, 1);
-    draw_indices_prefetch(ch, indexed, first, count, 1);
+    cb_prefetch(&rv, 0, vs, 1);
+    if (fs) cb_prefetch(&rv, 4, fs, 1);
+    draw_indices_prefetch(&rv, indexed, first, count, 1);
     VkDrawStorage storage;
-    draw_storage_read(ch, &storage, vs, fs);
+    draw_storage_read(&rv, &storage, vs, fs);
     int alias = storage.n[0] || storage.n[1] ? vk_buf_draw_has_alias(&storage) : 0;
     if (alias < 0) {
         g_vk_skipped++;
@@ -3592,11 +3624,11 @@ retry:
         VkSh* const stages[5] = {vs, tcs, tes, gs, fs};
         for (int st = 0; st < 5; st++)
             if (stages[st] && (stages[st]->si.cbuf_mask & (1u << 4)))
-                vk_temporal_camera_seen(ch->cbind[st][4], ch->cbind_size[st][4], cb_range(ch, st, stages[st], 4),
+                vk_temporal_camera_seen(ch->cbind[st][4], ch->cbind_size[st][4], cb_range(&rv, st, stages[st], 4),
                                         stages[st]->hash);
     }
     g_scene_shift = vk_temporal_enabled() ? vk_temporal_mip_bias(zt) : 0.0f;
-    VkDescriptorSet vset = stage_set(ch, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0);
+    VkDescriptorSet vset = stage_set(ch, &rv, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, &images, 0);
     /* SNX_ARCEUS_PASS_GUEST: a reduced pass reads the scaled color targets it samples through guest-size copies */
     if (fs && g_pass_guest && pass_guest_on(g_vk_scale) > 0) {
         u32 tw[8] = {0}, th[8] = {0};
@@ -3607,7 +3639,7 @@ retry:
         g_pg_textures = 0;
     }
     VkDescriptorSet fset =
-        fs ? stage_set(ch, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
+        fs ? stage_set(ch, &rv, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, &aspect, fres, &storage, &images,
                        sh.fs0 ? sh.fs0->hash : 0)
            : VK_NULL_HANDLE;
     if (g_pg_draw && g_pg_textures) pass_guest_served(fs->hash, g_pg_textures);
@@ -3625,7 +3657,7 @@ retry:
             bset_ok = 0;
             break;
         }
-        bset[b] = stage_set(ch, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL, 0);
+        bset[b] = stage_set(ch, &rv, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, NULL, &storage, NULL, 0);
         if (!bset[b]) bset_ok = 0;
     }
     g_scene_shift = 0.0f; /* the draw's textures are bound */
@@ -4340,7 +4372,8 @@ void vk_render_draw_texture(GpuChannel* ch) {
     if (r[0x4EB] & 1) y0 = (float)(r[0x3FE] >> 16) - y0;
     float sx1 = sx0 + (float)(du * w), sy1 = sy0 + (float)(dv * h);
     TexRes x;
-    tex_resolve(ch, (r[0x428] & 0xFFF) << 20 | (r[0x429] & 0xFFFFF), &x);
+    const RegView view = reg_view_of_channel(ch); /* outside the chunk draw path: live */
+    tex_resolve(ch, &view, (r[0x428] & 0xFFF) << 20 | (r[0x429] & 0xFFFFF), &x);
     Surf *rt[8], *zt, *t = x.t;
     vk_temporal_watch_bound(t);
     u32 n;

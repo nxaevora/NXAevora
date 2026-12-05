@@ -219,8 +219,8 @@ void mme_out(GpuChannel* ch, MmeRec* rec, u32 m, u32 v) {
                                 over the parameters the running macro is still reading is nothing the hardware does
                                 (Eden would nest one) */
         if (g_replay_chunks) {
-            const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
-            chunk_packet_method(&ref, m, v);
+            const ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0], ch->r3d_dirty};
+            chunk_packet_method(&ref, m, v, 0); /* a macro method sets its register: no group bit */
         }
         ch->r3d[m] = v;
     }

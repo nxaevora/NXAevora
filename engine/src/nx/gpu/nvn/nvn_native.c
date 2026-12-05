@@ -6270,7 +6270,7 @@ static int replay_host_gpu_op(void* ctx, NvnOpCode code, const void* payload) {
     if (code >= NVN_OP_COUNT) return 0;
     if (g_replay_chunks && host->channel) { /* CHUNK (issue #184): one GPU op event, on the GPU thread */
         const ChunkChannelRef ref = {host->channel->id, host->channel->r3d, &host->channel->cbind[0][0],
-                                     &host->channel->cbind_size[0][0]};
+                                     &host->channel->cbind_size[0][0], host->channel->r3d_dirty};
         chunk_packet_gpu_op(&ref, (uint32_t)code);
     }
     if (g_perf_probes) perf_split_break(&g_perf_split, SPL_GPU_OP); /* PERF-SPLIT (c): a GPU op ends a run */
@@ -8372,22 +8372,26 @@ static void bootstrap_native(CPU* c, u64 entry) {
 /* CHUNK (issue #184): the packet's log lines go through the runtime log */
 static void chunk_packet_log_line(const char* line) { LOG("%s", line); }
 /* SNX_ARCEUS_REPLAY_CHUNKS, read once before the first replay: 0 or unset off, 1 capture and the count cut, 2 also
-   the check, 3 capture with the time cut. Another value is one line, then off (the SNX_ARCEUS_* reads of
-   runtime/main.c) */
+   the check, 3 capture with the time cut, 4 that and the register view, 5 that and the view check. Another value is
+   one line, then off (the SNX_ARCEUS_* reads of runtime/main.c) */
 static void replay_chunks_read(void) {
     static int read;
     if (read) return;
     read = 1;
     const char* value = getenv("SNX_ARCEUS_REPLAY_CHUNKS");
     int level = 0;
-    if (value && value[0] >= '0' && value[0] <= '3' && !value[1]) level = value[0] - '0';
+    if (value && value[0] >= '0' && value[0] <= '5' && !value[1]) level = value[0] - '0';
     chunk_packet_set_logger(chunk_packet_log_line);
     chunk_packet_configure(level);
     if (level)
         LOG("replay-chunks: on, level %d: the chunk packet%s\n", level,
-            level == 3 ? " with the time cut" : level == 2 ? " and its check" : " and the count cut");
+            level == 5   ? " with the time cut, its view and the view check"
+            : level == 4 ? " with the time cut and its view"
+            : level == 3 ? " with the time cut"
+            : level == 2 ? " and its check"
+                         : " and the count cut");
     else if (value && *value && strcmp(value, "0"))
-        LOG("replay-chunks: '%s' is not 0 to 3, off\n", value);
+        LOG("replay-chunks: '%s' is not 0 to 5, off\n", value);
 }
 
 void nvn_native_init(void) {

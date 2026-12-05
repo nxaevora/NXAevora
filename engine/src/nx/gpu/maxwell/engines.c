@@ -17,12 +17,13 @@
 
 /* CHUNK (issue #184): the 3D register and bind table writes go to the replay's chunk packet. GPU thread only */
 static inline ChunkChannelRef chunk_ref(const GpuChannel* ch) {
-    ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0]};
+    ChunkChannelRef ref = {ch->id, ch->r3d, &ch->cbind[0][0], &ch->cbind_size[0][0], ch->r3d_dirty};
     return ref;
 }
-static inline void chunk_method_write(GpuChannel* ch, u32 m, u32 v) {
+/* dirty: the bits this write adds to ch->r3d_dirty, 0 for a method that changes none */
+static inline void chunk_method_write(GpuChannel* ch, u32 m, u32 v, u32 dirty) {
     const ChunkChannelRef ref = chunk_ref(ch);
-    chunk_packet_method(&ref, m, v);
+    chunk_packet_method(&ref, m, v, dirty);
 }
 /* before r3d_cb_bind applies it: the stored address and size, and the slot the current v names */
 static inline void chunk_bind_write(GpuChannel* ch, int stage, u32 v) {
@@ -318,7 +319,7 @@ static void draw_end(GpuChannel* ch) {
     } else if (r[MAXWELL3D_INDEX_BUFFER_COUNT]) {
         queue_draw(ch, DRAW_INDEXED, R3D_DRAW_INDEX_BUFFER, topology, r[MAXWELL3D_INDEX_BUFFER_FIRST],
                    r[MAXWELL3D_INDEX_BUFFER_COUNT], r[MAXWELL3D_GLOBAL_BASE_VERTEX_INDEX], ch->instance_count);
-        if (g_replay_chunks) chunk_method_write(ch, MAXWELL3D_INDEX_BUFFER_COUNT, 0);
+        if (g_replay_chunks) chunk_method_write(ch, MAXWELL3D_INDEX_BUFFER_COUNT, 0, 0);
         r[MAXWELL3D_INDEX_BUFFER_COUNT] = 0;
     } else
         queue_draw(ch, DRAW_ARRAYS, R3D_DRAW_VERTICES, topology, r[MAXWELL3D_VERTEX_BUFFER_FIRST],
@@ -517,7 +518,7 @@ __attribute__((noinline)) static void plain_flushed(GpuChannel* ch, u32 m, u32 v
     r3d_pending_flush();
     if (ch->r3d[m] == v) return;
     ch->r3d_dirty |= g_m3d_group[m];
-    if (g_replay_chunks) chunk_method_write(ch, m, v);
+    if (g_replay_chunks) chunk_method_write(ch, m, v, g_m3d_group[m]);
     ch->r3d[m] = v;
 }
 /* the shadow RAM's part in a write of v to m: the value replayed, or tracked */
@@ -546,7 +547,7 @@ void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last) {
             return;
         }
         ch->r3d_dirty |= g_m3d_group[m];
-        if (g_replay_chunks) chunk_method_write(ch, m, v);
+        if (g_replay_chunks) chunk_method_write(ch, m, v, g_m3d_group[m]);
         r[m] = v;
     } else if (g_engines.deferred.ch && g_engines.deferred.ch != ch)
         plain_flushed(ch, m, v);
@@ -561,14 +562,14 @@ static void method_acts(GpuChannel* ch, u32 m, u32 v, int last) {
     }
     if (m >= MAXWELL3D_MACRO_REGISTERS_START) {
         r3d_const_flush(ch);
-        if (g_replay_chunks) chunk_method_write(ch, m, v);
+        if (g_replay_chunks) chunk_method_write(ch, m, v, 0);
         r[m] = v;
         macro_call(ch, m, v, last);
         return;
     }
     if (m >= MAXWELL3D_CONST_BUFFER_BUFFER && m <= MAXWELL3D_CONST_BUFFER_BUFFER_LAST) {
         r3d_pending_flush(); /* constant buffer data: the held draw read the constants before it */
-        if (g_replay_chunks) chunk_method_write(ch, m, v);
+        if (g_replay_chunks) chunk_method_write(ch, m, v, 0);
         r[m] = v;
         r3d_const_upload(ch, v, last);
         return;
@@ -576,8 +577,9 @@ static void method_acts(GpuChannel* ch, u32 m, u32 v, int last) {
     r3d_const_flush(ch);
     if (shadowed(m)) v = shadow_ram(ch, m, v);
     if (g_engines.deferred.ch && (g_engines.deferred.ch != ch || !keeps_draw(r, m, v))) r3d_pending_flush();
-    if (r[m] != v) ch->r3d_dirty |= g_m3d_group[m] & ~G_ACTS;
-    if (g_replay_chunks) chunk_method_write(ch, m, v);
+    const int changed = r[m] != v;
+    if (changed) ch->r3d_dirty |= g_m3d_group[m] & ~G_ACTS;
+    if (g_replay_chunks) chunk_method_write(ch, m, v, changed ? (g_m3d_group[m] & ~G_ACTS) : 0);
     r[m] = v;
     switch (m) { /* a new case, or a new one in keeps_draw, needs G_ACTS in its g_m3d_group too */
         case MAXWELL3D_WAIT_FOR_IDLE:
@@ -660,7 +662,7 @@ static void method_acts(GpuChannel* ch, u32 m, u32 v, int last) {
         /* firmware call 4 changes registers that don't matter here, and signals its completion in shadow scratch 0
            (Eden's ProcessFirmwareCall4) */
         case MAXWELL3D_FIRMWARE_CALL_4:
-            if (g_replay_chunks) chunk_method_write(ch, MAXWELL3D_SHADOW_SCRATCH, 1);
+            if (g_replay_chunks) chunk_method_write(ch, MAXWELL3D_SHADOW_SCRATCH, 1, 0);
             r[MAXWELL3D_SHADOW_SCRATCH] = 1;
             break;
         case BIND_GROUP_CONFIG(0):

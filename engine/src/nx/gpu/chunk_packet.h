@@ -3,7 +3,7 @@
 /* The replay chunk packet (issue #184, option D, unit 1a): the 3D registers and bind table a channel had at the
    chunk's first event, then the ordered events of the chunk. Pure host code: no Vulkan and no game memory. The
    switch SNX_ARCEUS_REPLAY_CHUNKS reads 0 off, 1 capture and the count cut, 2 also the check, 3 capture with
-   the time cut. */
+   the time cut, 4 that and the register view, 5 that and the view check. */
 #ifndef SNX_CHUNK_PACKET_H
 #define SNX_CHUNK_PACKET_H
 #include <stddef.h>
@@ -18,13 +18,17 @@
 /* the first allocation of the stream's words and the headers; both double */
 #define CHUNK_STREAM_WORDS_INITIAL 128u
 #define CHUNK_HEADERS_INITIAL 4u
-/* the tag word's bit fields, low bit first: the kind, the channel, then the method or the stage and slot */
+/* the tag word's bit fields, low bit first: the kind, the channel, then the method or the stage and slot, then the
+   method write's register groups (GpuChannel.r3d_dirty; 0x80 is maxwell/engines.c:445's G_ACTS, the switch's own
+   methods) */
 #define CHUNK_TAG_KIND_SHIFT 0u
 #define CHUNK_TAG_KIND_BITS 2u
 #define CHUNK_TAG_CHANNEL_SHIFT (CHUNK_TAG_KIND_SHIFT + CHUNK_TAG_KIND_BITS)
 #define CHUNK_TAG_CHANNEL_BITS 7u
 #define CHUNK_TAG_FIELD_SHIFT (CHUNK_TAG_CHANNEL_SHIFT + CHUNK_TAG_CHANNEL_BITS)
 #define CHUNK_TAG_METHOD_BITS 12u
+#define CHUNK_TAG_DIRTY_SHIFT (CHUNK_TAG_FIELD_SHIFT + CHUNK_TAG_METHOD_BITS)
+#define CHUNK_TAG_DIRTY_BITS 8u
 #define CHUNK_TAG_STAGE_SHIFT CHUNK_TAG_FIELD_SHIFT
 #define CHUNK_TAG_STAGE_BITS 3u
 #define CHUNK_TAG_SLOT_SHIFT (CHUNK_TAG_STAGE_SHIFT + CHUNK_TAG_STAGE_BITS)
@@ -45,6 +49,7 @@ enum {
     CHUNK_CUT_PRESENT,   /* vk_frame_next at the present */
     CHUNK_CUT_OTHER,     /* any other submit: release, image, compute, nvdec */
     CHUNK_CUT_TIME,      /* vk_frame_check's time cut: SUBMIT_EVERY_NS */
+    CHUNK_CUT_CHANNEL,   /* a channel object was replaced: close or save-state install */
     CHUNK_CUT_N
 };
 
@@ -55,6 +60,7 @@ typedef struct {
     uint32_t channel;
     uint32_t method; /* the 3D method index, byte offset / 4 */
     uint32_t value;
+    uint32_t dirty; /* the register groups the write adds to GpuChannel.r3d_dirty */
 } ChunkMethodWrite;
 
 typedef struct {
@@ -97,6 +103,7 @@ typedef struct {
     uint32_t r3d[CHUNK_R3D_WORDS];
     uint64_t cbind[CHUNK_CB_STAGES][CHUNK_CB_SLOTS];
     uint32_t cbind_size[CHUNK_CB_STAGES][CHUNK_CB_SLOTS];
+    uint32_t dirty; /* GpuChannel.r3d_dirty when the header was taken */
 } ChunkChannelState;
 
 /* what a hook passes to take the header lazily: the channel and its live state */
@@ -105,6 +112,7 @@ typedef struct {
     const uint32_t* r3d;
     const uint64_t* cbind;      /* CHUNK_CB_STAGES * CHUNK_CB_SLOTS */
     const uint32_t* cbind_size; /* CHUNK_CB_STAGES * CHUNK_CB_SLOTS */
+    uint32_t dirty;             /* GpuChannel.r3d_dirty before the write */
 } ChunkChannelRef;
 
 typedef struct {
@@ -116,6 +124,26 @@ typedef struct {
     uint32_t entries;
 } ChunkMismatch;
 
+/* a register view the chunk's events rebuilt, for the draw record path. One channel's state at the stream cursor */
+typedef struct {
+    uint32_t gen;    /* chunk_packet_generation when the view was taken */
+    uint32_t channel;
+    uint32_t r3d[CHUNK_R3D_WORDS];
+    uint64_t cbind[CHUNK_CB_STAGES][CHUNK_CB_SLOTS];
+    uint32_t cbind_size[CHUNK_CB_STAGES][CHUNK_CB_SLOTS];
+    uint32_t dirty;
+    uint32_t cursor; /* the stream word the view has applied up to */
+} ChunkView;
+
+typedef struct {
+    int present; /* 1 when this is the first mismatch of the chunk */
+    uint32_t channel;
+    const char* array; /* "channel", "r3d", "cbind", "cbind_size" or "dirty" */
+    uint32_t index;
+    uint64_t expected;
+    uint64_t actual;
+} ChunkViewMismatch;
+
 /* the window's totals, for the replay-chunks line and the tests */
 typedef struct {
     uint64_t chunks;
@@ -125,12 +153,14 @@ typedef struct {
     uint64_t gpu_ops_sum, gpu_ops_max;
     uint64_t cuts[CHUNK_CUT_N];
     uint64_t mismatches;
+    uint64_t view_mismatches;
     int capture_off; /* a realloc failed: the capture is off for the rest of the run */
 } ChunkPacketWindow;
 
 typedef void (*ChunkPacketLog)(const char* line);
 
-/* the switch: 0 off, 1 capture and count cut, 2 also the check. nvn_native's init reads it once */
+/* the switch: 0 off, 1 capture and count cut, 2 also the check, 3 capture with the time cut, 4 that and the register
+   view, 5 that and the view check. nvn_native's init reads it once */
 extern int g_replay_chunks;
 
 void chunk_packet_configure(int level);
@@ -138,12 +168,14 @@ void chunk_packet_set_logger(ChunkPacketLog log);
 int chunk_packet_capture(void);
 int chunk_packet_check_on(void);
 int chunk_packet_count_cut_on(void);
+int chunk_packet_view_on(void);
+int chunk_packet_view_check_on(void);
 
 void chunk_packet_reset(void);
 void chunk_packet_release(void); /* no shutdown hook calls it: the packet lives to the end of the process */
 
 /* the ordered events; each takes the channel's header first if this is its first event in the chunk */
-int chunk_packet_method(const ChunkChannelRef* ch, uint32_t method, uint32_t value);
+int chunk_packet_method(const ChunkChannelRef* ch, uint32_t method, uint32_t value, uint32_t dirty);
 int chunk_packet_bind(const ChunkChannelRef* ch, uint32_t stage, uint32_t slot, uint64_t address, uint32_t size);
 int chunk_packet_draw(const ChunkChannelRef* ch, uint32_t indexed, uint32_t topology, uint32_t first, uint32_t count,
                       uint32_t base_vertex, uint32_t base_instance, uint32_t instances);
@@ -154,6 +186,12 @@ uint32_t chunk_packet_items(void);
 
 /* the check (switch 2): the header plus the method stream against the live r3d. 1 match, 0 mismatch */
 int chunk_packet_check(const ChunkChannelRef* ch, ChunkMismatch* out);
+
+/* the view (switch 4 and 5): apply the channel's events from the cursor to the stream end */
+uint32_t chunk_packet_generation(void);
+void chunk_packet_view_sync(ChunkView* v, uint32_t channel);
+/* the view check (switch 5): the view against the live state. 1 match, 0 mismatch; the first mismatch of a chunk logs */
+int chunk_packet_view_check(const ChunkView* v, const ChunkChannelRef* live, ChunkViewMismatch* out);
 
 /* the host submit: record the cause and the counts, then start the next chunk. On the GPU thread;
    a submit on another thread uses chunk_packet_defer_cut instead */
