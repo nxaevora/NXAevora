@@ -33,6 +33,8 @@ typedef struct {
     void (*landed)(u64 addr, u64 size, const u8* bytes);
 } OwnHooks;
 
+/* whether SNX_OWN_TRAPS asks for traps: 0 only for the exact value "0", which owns nothing and lands at the fence */
+int own_traps_wanted(const char* value);
 /* 0 when the host can trap guest memory (plat_trap_init): own_begin can work from then on. -1: producers land their
    results in guest memory at their own fence */
 int own_init(const OwnHooks* h);

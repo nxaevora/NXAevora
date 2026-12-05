@@ -958,7 +958,10 @@ static HANDLE g_trap_free; /* a count for each free slot */
 static HANDLE g_trap_work; /* a count for each queued fault */
 static volatile LONG g_trap_stop; /* set when the service thread is asked to end: a failed trap init */
 static u32 g_trap_service_tid;
+static volatile LONG g_trap_on; /* plat_trap_init's service is ready: the handler does the trap part too */
 static PVOID g_trap_veh;
+static DWORD g_trap_veh_err;
+static INIT_ONCE g_trap_veh_once = INIT_ONCE_STATIC_INIT;
 static u8 *g_frz_lo, *g_frz_hi;
 static volatile LONG g_frozen;
 static __thread u8* t_frz_retried; /* an address a thawed write was let go again at once */
@@ -1071,10 +1074,10 @@ static DWORD WINAPI trap_service(LPVOID arg) {
     return 0;
 }
 
-/* The vectored handler: only an access to the reservation is ours. It calls no allocator and takes no lock; a fault of
-   the service thread is a runtime bug and goes to the crash path. A fault on a page that was armed when it rose, but is
-   accessible and disarmed by the time the handler reads the mask (a continue and disarm of an arm/unmap race), goes on
-   once: the access is valid, and a real bad access still fails the check */
+/* The vectored handler: an access to the reservation is ours, and before plat_trap_init a frozen write. It calls no
+   allocator and takes no lock; a fault of the service thread is a runtime bug and goes to the crash path. A fault on a
+   page that was armed when it rose, but is accessible and disarmed by the time the handler reads the mask (a continue
+   and disarm of an arm/unmap race), goes on once: the access is valid, and a real bad access still fails the check */
 static LONG WINAPI trap_handler(EXCEPTION_POINTERS* e) {
     EXCEPTION_RECORD* r = e->ExceptionRecord;
     u64 a;
@@ -1086,6 +1089,11 @@ static LONG WINAPI trap_handler(EXCEPTION_POINTERS* e) {
     if (r->ExceptionInformation[0] != 0 && r->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
     write = (int)r->ExceptionInformation[0];
     a = (u64)r->ExceptionInformation[1];
+    /* before plat_trap_init the handler answers only the freeze: no trap state is read */
+    if (!__atomic_load_n(&g_trap_on, __ATOMIC_ACQUIRE)) {
+        if (freeze_retry(a)) return EXCEPTION_CONTINUE_EXECUTION;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (!g_ww_base || a < (u64)(uintptr_t)g_ww_base || a >= (u64)(uintptr_t)g_ww_base + g_ww_size)
         return EXCEPTION_CONTINUE_SEARCH;
     tid = (u32)GetCurrentThreadId();
@@ -1127,11 +1135,31 @@ static LONG WINAPI trap_handler(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+/* the process's one handler, added by the first of plat_freeze and plat_trap_init */
+static BOOL CALLBACK trap_veh_add(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    g_trap_veh = AddVectoredExceptionHandler(1, trap_handler);
+    g_trap_veh_err = g_trap_veh ? 0 : GetLastError();
+    return TRUE;
+}
+/* 0 once the handler is there (added now or by the other caller), or -1 and its error */
+static int trap_veh_ensure(DWORD* err) {
+    (void)InitOnceExecuteOnce(&g_trap_veh_once, trap_veh_add, NULL, NULL);
+    if (!g_trap_veh) {
+        if (err) *err = g_trap_veh_err;
+        return -1;
+    }
+    if (err) *err = 0;
+    return 0;
+}
+
 int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
-    DWORD tid = 0;
+    DWORD tid = 0, err = 0;
     HANDLE th;
     u32 i;
-    if (g_trap_veh) return -1;
+    if (__atomic_load_n(&g_trap_on, __ATOMIC_ACQUIRE)) return -1;
     load_memory_apis();
     if (!fault || !g_placeholder || !g_unit_table || !g_alias_mirror) {
         WARN("memory: refused traps: no fault callback, pool or placeholder reservation\n");
@@ -1173,9 +1201,7 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
         return -1;
     }
     g_trap_service_tid = (u32)tid;
-    g_trap_veh = AddVectoredExceptionHandler(1, trap_handler);
-    if (!g_trap_veh) {
-        DWORD err = GetLastError();
+    if (trap_veh_ensure(&err)) {
         /* the service thread, its events and its semaphores go with the failed init */
         __atomic_store_n(&g_trap_stop, 1, __ATOMIC_RELEASE);
         ReleaseSemaphore(g_trap_work, 1, NULL);
@@ -1191,6 +1217,7 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
         return -1;
     }
     CloseHandle(th);
+    __atomic_store_n(&g_trap_on, 1, __ATOMIC_RELEASE);
     LOG("memory: traps ready in %u slots\n", (unsigned)TRAP_SLOTS);
     return 0;
 }
@@ -1301,8 +1328,15 @@ void plat_trap_disarm(u8* p, u64 size) {
 void plat_freeze(u8* p, u64 size) {
     u64 at, end;
     int said = 0;
+    DWORD err;
     if (!p || !size || ((uint64_t)(uintptr_t)p & (TRAP_PAGE_BYTES - 1)) || (size & (TRAP_PAGE_BYTES - 1))) {
         WARN("memory: refused to freeze %llu bytes at %p: not whole pages\n", (unsigned long long)size, (void*)p);
+        return;
+    }
+    load_memory_apis();
+    if (trap_veh_ensure(&err)) {
+        WARN("memory: refused to freeze %llu bytes at %p: no fault handler (error %lu)\n", (unsigned long long)size,
+             (void*)p, (unsigned long)err);
         return;
     }
     __atomic_store_n(&g_frz_hi, p + size, __ATOMIC_RELEASE);

@@ -251,6 +251,40 @@ static void test_freeze(void) {
     res_free(r);
 }
 
+#if defined(_WIN32)
+/* the freeze handler before plat_trap_init: a write waits for the thaw, then goes on */
+static _Alignas(4096) u8 g_frz_page[4096];
+static volatile u32 g_frz_started, g_frz_done;
+static DWORD WINAPI frozen_write_thread(LPVOID arg) {
+    (void)arg;
+    __atomic_store_n(&g_frz_started, 1, __ATOMIC_RELEASE);
+    g_frz_page[0] = 0x5A;
+    __atomic_store_n(&g_frz_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+static void test_freeze_no_traps(void) {
+    HANDLE t;
+    int spins;
+    g_frz_page[0] = 0;
+    g_frz_started = 0;
+    g_frz_done = 0;
+    plat_freeze(g_frz_page, sizeof g_frz_page);
+    t = CreateThread(NULL, 0, frozen_write_thread, NULL, 0, NULL);
+    CHECK(t != NULL);
+    if (!t) {
+        plat_thaw();
+        return;
+    }
+    for (spins = 0; spins < 2000 && !__atomic_load_n(&g_frz_started, __ATOMIC_ACQUIRE); spins++) Sleep(1);
+    Sleep(50); /* the write has taken the fault by now */
+    CHECK(!__atomic_load_n(&g_frz_done, __ATOMIC_ACQUIRE));
+    plat_thaw();
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CHECK(__atomic_load_n(&g_frz_done, __ATOMIC_ACQUIRE) && g_frz_page[0] == 0x5A);
+}
+#endif
+
 /* the kernel can't fault owned memory in: a system call fails until the range is acquired */
 static void test_syscall(void) {
 #if defined(_WIN32)
@@ -638,6 +672,16 @@ static void test_own_promote_write_neighbour(void) {
 }
 #endif
 
+/* SNX_OWN_TRAPS: traps are off only for the exact value "0" */
+static void test_traps_wanted(void) {
+    CHECK(own_traps_wanted(NULL) == 1);
+    CHECK(own_traps_wanted("0") == 0);
+    CHECK(own_traps_wanted("1") == 1);
+    CHECK(own_traps_wanted("") == 1);
+    CHECK(own_traps_wanted("00") == 1);
+    CHECK(own_traps_wanted("0 ") == 1);
+}
+
 int main(int argc, char** argv) {
     OwnHooks h = {.land = land,
                   .retain = retain,
@@ -669,6 +713,10 @@ int main(int argc, char** argv) {
     }
 #endif
     mem_init();
+    test_traps_wanted();
+#if defined(_WIN32)
+    test_freeze_no_traps();
+#endif
     if (own_init(&h)) {
         printf("skipped: no traps on this host\n");
         return 77;

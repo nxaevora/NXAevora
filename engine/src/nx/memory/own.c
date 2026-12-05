@@ -24,6 +24,10 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 
+/* the environment switch that turns the traps off for an A/B timing run: only the exact value 0 does */
+#define OWN_TRAPS_ENV "SNX_OWN_TRAPS"
+#define OWN_TRAPS_OFF "0"
+
 typedef struct {
     u64 lo, hi;   /* guest bytes */
     u64 pool;     /* the pool offset of lo */
@@ -345,10 +349,16 @@ static void own_fault(u8* p, int write, u32 tid) {
     }
 }
 
+int own_traps_wanted(const char* value) { return !(value && !strcmp(value, OWN_TRAPS_OFF)); }
+
 int own_init(const OwnHooks* h) {
     g_hooks = *h;
     g_page = plat_vm_page();
     pc_init(&g_own_cv);
+    if (!own_traps_wanted(getenv(OWN_TRAPS_ENV))) {
+        LOG("memory: traps off by SNX_OWN_TRAPS=0: GPU engines land their results in guest memory at their fence\n");
+        return -1;
+    }
     if (!plat_alias_mirror() || plat_trap_init(own_fault)) {
         LOG("memory: no traps on this host: GPU engines land their results in guest memory at their fence\n");
         return -1;
