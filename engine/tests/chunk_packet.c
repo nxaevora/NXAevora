@@ -66,7 +66,7 @@ static void test_stream_order(void) {
     const ChunkChannelRef a = ref_for(&s, 3);
     CHECK(chunk_packet_method(&a, 0x10, 0xA, 0));
     CHECK(chunk_packet_bind(&a, 2, 3, 0x1122334455667788ull, 0x99));
-    CHECK(chunk_packet_draw(&a, 1, 2, 3, 4, 5, 6, 7));
+    CHECK(chunk_packet_draw(&a, 1, 2, 3, 4, 5, 6, 7, NULL));
     CHECK(chunk_packet_gpu_op(&a, 0x42));
     CHECK(chunk_packet_event_count() == 4);
 
@@ -128,7 +128,7 @@ static void test_count_rule(void) {
     const ChunkChannelRef a = ref_for(&s, 2);
     for (uint32_t i = 0; i < 100; i++) CHECK(chunk_packet_method(&a, i, i, 0));
     CHECK(chunk_packet_items() == 0); /* method writes do not count */
-    for (uint32_t i = 0; i < CHUNK_MAX_ITEMS - 1; i++) CHECK(chunk_packet_draw(&a, 0, 0, i, 1, 0, 0, 1));
+    for (uint32_t i = 0; i < CHUNK_MAX_ITEMS - 1; i++) CHECK(chunk_packet_draw(&a, 0, 0, i, 1, 0, 0, 1, NULL));
     CHECK(chunk_packet_items() == CHUNK_MAX_ITEMS - 1);
     CHECK(chunk_packet_gpu_op(&a, 1));
     CHECK(chunk_packet_items() == CHUNK_MAX_ITEMS);
@@ -208,7 +208,7 @@ static void test_chunk_end(void) {
     const ChunkChannelRef a = ref_for(&s, 9);
     CHECK(chunk_packet_method(&a, 1, 2, 0));
     CHECK(chunk_packet_method(&a, 3, 4, 0));
-    CHECK(chunk_packet_draw(&a, 0, 5, 6, 7, 8, 9, 10));
+    CHECK(chunk_packet_draw(&a, 0, 5, 6, 7, 8, 9, 10, NULL));
     CHECK(chunk_packet_gpu_op(&a, 11));
     CHECK(chunk_packet_event_count() == 4);
     chunk_packet_end(CHUNK_CUT_FINISH);
@@ -332,7 +332,7 @@ static void test_view_sync(void) {
     CHECK(chunk_packet_method(&a, 0x10, 0x11, 0x01));
     CHECK(chunk_packet_method(&a, 0x20, 0x22, 0x80));
     CHECK(chunk_packet_bind(&a, 1, 2, 0x123456789ABCull, 0x40));
-    CHECK(chunk_packet_draw(&a, 0, 0, 0, 1, 0, 0, 1));
+    CHECK(chunk_packet_draw(&a, 0, 0, 0, 1, 0, 0, 1, NULL));
     chunk_packet_view_sync(&v, 3);
     CHECK(v.gen == chunk_packet_generation());
     CHECK(v.channel == 3);
@@ -513,6 +513,123 @@ static void test_view_check(void) {
     CHECK(chunk_packet_window()->view_mismatches == 0);
 }
 
+static void test_inline_copy(void) {
+    static State s;
+    static ChunkView v;
+    memset(&s, 0, sizeof s);
+    memset(&v, 0, sizeof v);
+    chunk_packet_configure(4);
+    const uint32_t src[6] = {10, 11, 12, 13, 14, 15};
+    const ChunkChannelRef a = ref_for(&s, 2);
+    CHECK(chunk_packet_draw(&a, 3, 5, 2, 3, 0, 0, 1, src));
+    ChunkEvent e;
+    CHECK(chunk_packet_event_at(0, &e));
+    CHECK(e.kind == CHUNK_EV_DRAW && e.u.draw.indexed == 3 && e.u.draw.inline_n == 3);
+    CHECK(chunk_packet_inline_word_count() == 3);
+    chunk_packet_view_sync(&v, 2);
+    const uint32_t* p = chunk_packet_view_inline(&v);
+    CHECK(p && p[0] == 12 && p[1] == 13 && p[2] == 14);
+}
+
+static void test_inline_view_last_draw(void) {
+    static State s;
+    static ChunkView v;
+    memset(&s, 0, sizeof s);
+    memset(&v, 0, sizeof v);
+    chunk_packet_configure(4);
+    const ChunkChannelRef a = ref_for(&s, 2);
+    const uint32_t first[4] = {1, 2, 3, 4};
+    const uint32_t second[4] = {5, 6, 7, 8};
+    CHECK(chunk_packet_draw(&a, 3, 5, 0, 2, 0, 0, 1, first));
+    chunk_packet_view_sync(&v, 2);
+    const uint32_t* p = chunk_packet_view_inline(&v);
+    CHECK(p && p[0] == 1 && p[1] == 2);
+    CHECK(chunk_packet_draw(&a, 3, 5, 1, 2, 0, 0, 1, second));
+    chunk_packet_view_sync(&v, 2);
+    p = chunk_packet_view_inline(&v);
+    CHECK(p && p[0] == 6 && p[1] == 7);
+    CHECK(chunk_packet_inline_word_count() == 4);
+    CHECK(chunk_packet_draw(&a, 1, 5, 0, 2, 0, 0, 1, NULL));
+    chunk_packet_view_sync(&v, 2);
+    CHECK(chunk_packet_view_inline(&v) == NULL); /* the last draw has no inline indices */
+}
+
+static void test_inline_off(void) {
+    static State s;
+    static ChunkView v;
+    memset(&s, 0, sizeof s);
+    memset(&v, 0, sizeof v);
+    chunk_packet_configure(4);
+    const ChunkChannelRef a = ref_for(&s, 2);
+    CHECK(chunk_packet_draw(&a, 3, 5, 0, 3, 0, 0, 1, NULL));
+    ChunkEvent e;
+    CHECK(chunk_packet_event_at(0, &e) && e.u.draw.inline_n == 0);
+    CHECK(chunk_packet_inline_word_count() == 0);
+    chunk_packet_view_sync(&v, 2);
+    CHECK(chunk_packet_view_inline(&v) == NULL);
+}
+
+static void test_inline_bound(void) {
+    static State s;
+    memset(&s, 0, sizeof s);
+    chunk_packet_configure(4);
+    const ChunkChannelRef a = ref_for(&s, 2);
+    const uint32_t one = 7;
+    CHECK(!chunk_packet_draw(&a, 3, 5, 0, CHUNK_INLINE_MAX + 1, 0, 0, 1, &one));
+    CHECK(!chunk_packet_capture());
+    CHECK(chunk_packet_event_count() == 0);
+    CHECK(chunk_packet_word_count() == 0);
+    CHECK(chunk_packet_inline_word_count() == 0);
+}
+
+static void test_new_chunk_signal(void) {
+    static State s, t;
+    static ChunkView v;
+    memset(&s, 0, sizeof s);
+    memset(&t, 0, sizeof t);
+    memset(&v, 0, sizeof v);
+    chunk_packet_configure(4);
+    const ChunkChannelRef a = ref_for(&s, 3);
+    CHECK(chunk_packet_method(&a, 1, 1, 0));
+    CHECK(chunk_packet_view_sync(&v, 3) == 1); /* the first sync takes the chunk's header */
+    CHECK(chunk_packet_view_sync(&v, 3) == 0); /* a later sync of the same chunk */
+    const ChunkChannelRef b = ref_for(&t, 5);
+    CHECK(chunk_packet_method(&b, 2, 2, 0));
+    CHECK(chunk_packet_view_sync(&v, 5) == 0); /* a channel switch inside one chunk */
+    chunk_packet_end(CHUNK_CUT_FINISH);
+    CHECK(chunk_packet_method(&a, 3, 3, 0));
+    CHECK(chunk_packet_view_sync(&v, 3) == 1); /* a new chunk after the end */
+    CHECK(chunk_packet_view_sync(&v, 3) == 0);
+}
+
+static void test_inline_reset(void) {
+    static State s;
+    static ChunkView v;
+    memset(&s, 0, sizeof s);
+    memset(&v, 0, sizeof v);
+    chunk_packet_configure(4);
+    const ChunkChannelRef a = ref_for(&s, 4);
+    const uint32_t src[4] = {1, 2, 3, 4};
+    CHECK(chunk_packet_draw(&a, 3, 1, 0, 4, 0, 0, 1, src));
+    CHECK(chunk_packet_inline_word_count() == 4);
+    chunk_packet_end(CHUNK_CUT_FINISH);
+    CHECK(chunk_packet_inline_word_count() == 0);
+    CHECK(chunk_packet_window()->inline_words == 4);
+    char line[1024];
+    CHECK(chunk_packet_line(line, sizeof line) > 0);
+    CHECK(strstr(line, "inline=4") != NULL);
+    CHECK(chunk_packet_window()->inline_words == 0); /* the next window starts at 0 */
+    CHECK(chunk_packet_method(&a, 1, 1, 0));
+    CHECK(chunk_packet_view_sync(&v, 4) == 1);
+    CHECK(chunk_packet_view_inline(&v) == NULL);
+    const uint32_t src2[2] = {9, 8};
+    CHECK(chunk_packet_draw(&a, 3, 1, 0, 2, 0, 0, 1, src2));
+    chunk_packet_view_sync(&v, 4);
+    const uint32_t* p = chunk_packet_view_inline(&v);
+    CHECK(p && p[0] == 9 && p[1] == 8);
+    CHECK(chunk_packet_inline_word_count() == 2); /* the new chunk's array starts at 0 */
+}
+
 int main(void) {
     test_reset_and_headers();
     test_stream_order();
@@ -532,6 +649,12 @@ int main(void) {
     test_view_generation();
     test_channel_replace();
     test_view_check();
+    test_inline_copy();
+    test_inline_view_last_draw();
+    test_inline_off();
+    test_inline_bound();
+    test_new_chunk_signal();
+    test_inline_reset();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

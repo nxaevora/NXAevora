@@ -34,6 +34,7 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/chunk_packet.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
 #include "vk_mem_alloc.h"
@@ -1000,15 +1001,29 @@ extern u32 g_vk_stage_sets; /* sets in the pipeline layout: 5, or 2 without the 
     (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |                                           \
      VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
 void vk_pipeline_init(void);
+/* The registers and constant buffer bindings a draw reads: the live channel at levels 0 to 3, the chunk view at 4
+   and 5. Read only: the array's owner writes it. inline_first is the current draw's inline indices (indexed == 3). */
+typedef struct {
+    const u32* r3d;
+    const u64 (*cbind)[CHUNK_CB_SLOTS];
+    const u32 (*cbind_size)[CHUNK_CB_SLOTS];
+    u32 dirty;
+    const u32* inline_first;
+} RegView;
+/* a view of the live channel, for a caller that has no draw view near it */
+static inline RegView reg_view_of_channel(const GpuChannel* ch) {
+    RegView v = {ch->r3d, ch->cbind, ch->cbind_size, ch->r3d_dirty, NULL};
+    return v;
+}
 /* the shader at gva (after a VertexA program at gva_a, or 0), keyed by its integer attributes (vertex) or textures and
    targets (fragment), rt_int the tessellation and geometry primitives, clip the clip distances and SNX_SH_NOT_LAST,
    xfb what transform feedback captures (ShaderInfo.xfb, or NULL), txq ShaderInfo.txq_fixed (fragment, or NULL). The
-   translator reads ch's bound constant buffers (ch->cbind) to resolve indirect branches */
-VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
+   translator reads v's bound constant buffers (v->cbind) to resolve indirect branches */
+VkSh* vk_shader_get(const RegView* v, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
                     u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, const ShXfb* xfb, const u32* txq);
-/* whether the constant buffer words s's translation read still hold in ch's bound buffers (vk_shader_get's check on
+/* whether the constant buffer words s's translation read still hold in v's bound buffers (vk_shader_get's check on
    a hit, for a caller that kept s) */
-int vk_shader_cb_hold(const GpuChannel* ch, const VkSh* s);
+int vk_shader_cb_hold(const RegView* v, const VkSh* s);
 typedef struct {
     VkShaderModule vs, fs;
     VkShaderModule tcs, tes, gs; /* tessellation control and evaluation, geometry: VK_NULL_HANDLE when off */

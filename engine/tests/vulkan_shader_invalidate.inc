@@ -22,9 +22,11 @@ static int invalidate_write_code(u64 address, const u64 *code, size_t count)
 static VkSh *invalidate_fragment(GpuChannel *channel, u64 address)
 {
 	VkSh *shader;
+	RegView v;
 
 	vk_lock();
-	shader = vk_shader_get(channel, address, 0, ST_FS, 0, 0, 0, 0,
+	v = reg_view_of_channel(channel);
+	shader = vk_shader_get(&v, address, 0, ST_FS, 0, 0, 0, 0,
 			       0, 0, 0, 0, NULL, NULL);
 	vk_unlock();
 	return shader;

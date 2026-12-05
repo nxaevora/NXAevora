@@ -12,6 +12,7 @@ int g_replay_chunks;
 
 typedef struct {
     uint64_t draws, gpu_ops;
+    uint64_t inline_words;
     uint64_t mismatches, view_mismatches;
 } ChunkCounts;
 
@@ -22,6 +23,9 @@ static uint32_t s_gen; /* a new value at each chunk: a view taken under another 
 static uint32_t* s_words;
 static uint32_t s_word_n, s_word_cap;
 static uint32_t s_event_n; /* the events in the stream, each a tag word plus its payload */
+/* the inline indices the draws of the chunk name, in one array: a draw stores its offset and count in the stream */
+static uint32_t* s_inline;
+static uint32_t s_inline_n, s_inline_cap;
 static ChunkChannelState* s_headers;
 static uint32_t s_header_n, s_header_cap;
 static ChunkCounts s_current;
@@ -58,6 +62,18 @@ static uint32_t field_get(uint32_t word, uint32_t shift, uint32_t bits) {
     return (word >> shift) & ((1u << bits) - 1u);
 }
 
+/* a slice above CHUNK_INLINE_MAX, or one the array cannot hold: one line, then no capture */
+static int inline_fits(uint32_t have, uint32_t count) {
+    if (count <= CHUNK_INLINE_MAX && have <= UINT32_MAX - count) return 1;
+    char line[160];
+    s_capture_off = 1;
+    s_window.capture_off = 1;
+    snprintf(line, sizeof line, "replay-chunks: capture off, %u inline indices at %u, above the packet's limit\n", count,
+             have);
+    log_line(line);
+    return 0;
+}
+
 static int grow(void** array, uint32_t* cap, uint32_t want, size_t elem, uint32_t initial, const char* stage) {
     if (*array && want <= *cap) return 1; /* the hot path of every event: no allocator call */
     uint32_t next = *cap ? *cap : initial;
@@ -81,6 +97,7 @@ static int grow(void** array, uint32_t* cap, uint32_t want, size_t elem, uint32_
 void chunk_packet_reset(void) {
     s_word_n = 0;
     s_event_n = 0;
+    s_inline_n = 0;
     s_header_n = 0;
     s_gen++;
     memset(&s_current, 0, sizeof s_current);
@@ -88,11 +105,14 @@ void chunk_packet_reset(void) {
 
 void chunk_packet_release(void) {
     free(s_words);
+    free(s_inline);
     free(s_headers);
     s_words = NULL;
+    s_inline = NULL;
     s_headers = NULL;
     s_word_n = s_word_cap = 0;
     s_event_n = 0;
+    s_inline_n = s_inline_cap = 0;
     s_header_n = s_header_cap = 0;
 }
 
@@ -172,6 +192,7 @@ static void end_current(int cause) {
     if (s_current.draws > s_window.draws_max) s_window.draws_max = s_current.draws;
     s_window.gpu_ops_sum += s_current.gpu_ops;
     if (s_current.gpu_ops > s_window.gpu_ops_max) s_window.gpu_ops_max = s_current.gpu_ops;
+    s_window.inline_words += s_current.inline_words;
     if (cause >= 0 && cause < CHUNK_CUT_N) s_window.cuts[cause]++;
     s_window.mismatches += s_current.mismatches;
     s_window.view_mismatches += s_current.view_mismatches;
@@ -236,10 +257,22 @@ int chunk_packet_bind(const ChunkChannelRef* ch, uint32_t stage, uint32_t slot, 
 }
 
 int chunk_packet_draw(const ChunkChannelRef* ch, uint32_t indexed, uint32_t topology, uint32_t first, uint32_t count,
-                      uint32_t base_vertex, uint32_t base_instance, uint32_t instances) {
+                      uint32_t base_vertex, uint32_t base_instance, uint32_t instances,
+                      const uint32_t* inline_indices) {
     if (!event_begin(ch)) return 0;
     if (!field_fits(ch->channel, CHUNK_TAG_CHANNEL_BITS, "channel")) return 0;
     if (!header_need(ch)) return 0;
+    uint32_t inline_off = 0, inline_n = 0;
+    if (indexed == 3 && inline_indices && count) {
+        if (!inline_fits(s_inline_n, count)) return 0;
+        if (!grow((void**)&s_inline, &s_inline_cap, s_inline_n + count, sizeof s_inline[0], CHUNK_INLINE_WORDS_INITIAL,
+                  "inline indices"))
+            return 0;
+        inline_off = s_inline_n;
+        inline_n = count;
+        memcpy(s_inline + s_inline_n, inline_indices + first, (size_t)count * sizeof s_inline[0]);
+        s_inline_n += count;
+    }
     uint32_t* w = stream_push(CHUNK_DRAW_WORDS);
     if (!w) return 0;
     w[0] = tag_base(CHUNK_EV_DRAW, ch->channel);
@@ -250,8 +283,11 @@ int chunk_packet_draw(const ChunkChannelRef* ch, uint32_t indexed, uint32_t topo
     w[5] = base_vertex;
     w[6] = base_instance;
     w[7] = instances;
+    w[8] = inline_off;
+    w[9] = inline_n;
     s_event_n++;
     s_current.draws++;
+    s_current.inline_words += inline_n;
     return 1;
 }
 
@@ -311,6 +347,8 @@ static int decode_at(uint32_t at, ChunkEvent* out, uint32_t* next) {
             out->u.draw.base_vertex = s_words[at + 5];
             out->u.draw.base_instance = s_words[at + 6];
             out->u.draw.instances = s_words[at + 7];
+            out->u.draw.inline_off = s_words[at + 8];
+            out->u.draw.inline_n = s_words[at + 9];
             *next = at + CHUNK_DRAW_WORDS;
             return 1;
         case CHUNK_EV_GPU_OP:
@@ -379,13 +417,15 @@ static void view_apply(ChunkView* v, uint32_t channel, const ChunkEvent* e) {
     }
 }
 
-void chunk_packet_view_sync(ChunkView* v, uint32_t channel) {
-    if (!v) return;
-    if (v->gen != s_gen || v->channel != channel) { /* a new chunk or channel: its header, then the stream from 0 */
+int chunk_packet_view_sync(ChunkView* v, uint32_t channel) {
+    if (!v) return 0;
+    const int new_chunk = v->gen != s_gen; /* a new generation: the chunk, not a channel switch inside one */
+    if (new_chunk || v->channel != channel) { /* its header, then the stream from 0 */
         const ChunkChannelState* header = header_of(channel);
         v->gen = s_gen;
         v->channel = channel;
         v->cursor = 0;
+        v->inline_off = v->inline_n = 0;
         if (header) {
             memcpy(v->r3d, header->r3d, sizeof v->r3d);
             memcpy(v->cbind, header->cbind, sizeof v->cbind);
@@ -402,9 +442,19 @@ void chunk_packet_view_sync(ChunkView* v, uint32_t channel) {
         ChunkEvent e;
         uint32_t next;
         if (!decode_at(v->cursor, &e, &next)) break;
+        if (e.kind == CHUNK_EV_DRAW && e.u.draw.channel == channel) {
+            v->inline_off = e.u.draw.inline_off;
+            v->inline_n = e.u.draw.inline_n;
+        }
         view_apply(v, channel, &e);
         v->cursor = next;
     }
+    return new_chunk;
+}
+
+const uint32_t* chunk_packet_view_inline(const ChunkView* v) {
+    if (!v || !v->inline_n || v->inline_off > s_inline_n || v->inline_n > s_inline_n - v->inline_off) return NULL;
+    return &s_inline[v->inline_off];
 }
 
 /* the first difference between the view and the live state, or NULL when they match; index for cbind is stage*18+slot */
@@ -481,6 +531,7 @@ const ChunkChannelState* chunk_packet_header_at(uint32_t index) {
 }
 uint32_t chunk_packet_event_count(void) { return s_event_n; }
 uint32_t chunk_packet_word_count(void) { return s_word_n; }
+uint32_t chunk_packet_inline_word_count(void) { return s_inline_n; }
 int chunk_packet_event_at(uint32_t index, ChunkEvent* out) {
     if (!out || index >= s_event_n) return 0;
     for (uint32_t at = 0, i = 0; at < s_word_n; i++) {
@@ -504,11 +555,13 @@ size_t chunk_packet_line(char* out, size_t size) {
     const int at = snprintf(
         out, size,
         "replay-chunks: chunks=%llu entries=%.1f/%llu bytes=%.0f/%llu draws=%.1f/%llu gpuops=%.1f/%llu "
+        "inline=%llu "
         "cuts=count:%llu time:%llu cap:%llu readback:%llu swapchain:%llu finish:%llu present:%llu other:%llu "
         "channel:%llu check=%llu view=%llu capture=%s",
         (unsigned long long)w->chunks, mean(w->entries_sum, w->chunks), (unsigned long long)w->entries_max,
         mean(w->bytes_sum, w->chunks), (unsigned long long)w->bytes_max, mean(w->draws_sum, w->chunks),
         (unsigned long long)w->draws_max, mean(w->gpu_ops_sum, w->chunks), (unsigned long long)w->gpu_ops_max,
+        (unsigned long long)w->inline_words,
         (unsigned long long)w->cuts[CHUNK_CUT_COUNT], (unsigned long long)w->cuts[CHUNK_CUT_TIME],
         (unsigned long long)w->cuts[CHUNK_CUT_CAP],
         (unsigned long long)w->cuts[CHUNK_CUT_READBACK], (unsigned long long)w->cuts[CHUNK_CUT_SWAPCHAIN],

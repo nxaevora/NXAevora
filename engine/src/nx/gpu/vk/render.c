@@ -29,24 +29,13 @@
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/chunk_packet.h"
 
-/* The registers and constant buffer bindings a draw reads: the live channel at levels 0 to 3, the chunk view at 4
-   and 5. Read only: the array's owner writes it. */
-typedef struct {
-    const u32* r3d;
-    const u64 (*cbind)[CHUNK_CB_SLOTS];
-    const u32 (*cbind_size)[CHUNK_CB_SLOTS];
-    u32 dirty;
-} RegView;
-
-/* the chunk view (switch 4 and 5): one per process, about 18 KiB, never a stack object */
+/* the chunk view (switch 4 and 5): about 17 KiB, never a stack object. A _Thread_local draw object is at most 1 KiB;
+   a larger one is a process static until unit 2. One recording thread uses it until unit 2 gives each worker its own */
 static ChunkView g_view;
 
-static RegView reg_view_of_channel(GpuChannel* ch) {
-    RegView v = {ch->r3d, ch->cbind, ch->cbind_size, ch->r3d_dirty};
-    return v;
-}
+/* the draw's view of the chunk: its registers, bindings and current inline indices */
 static RegView reg_view_of_chunk(const ChunkView* view) {
-    RegView v = {view->r3d, view->cbind, view->cbind_size, view->dirty};
+    RegView v = {view->r3d, view->cbind, view->cbind_size, view->dirty, chunk_packet_view_inline(view)};
     return v;
 }
 
@@ -1432,9 +1421,9 @@ static struct {
     int keyed; /* the larger texture's slot is one the program's size queries read: drawn with the keyed variant */
 } g_spatial;
 /* the fragment shader at addr in the variant fk names, s0 when it names none */
-static VkSh* fs_variant(GpuChannel* ch, u64 addr, VkSh* s0, const FsKey* fk) {
+static VkSh* fs_variant(const RegView* v, u64 addr, VkSh* s0, const FsKey* fk) {
     if (!fk->tm && !fk->rm && !fk->rs && !fk->dm && !fk->unfed && !fk->txq[0]) return s0;
-    return vk_shader_get(ch, addr, 0, ST_FS, fk->tm, fk->ts, fk->rm, fk->rs, 0, fk->dm, fk->df, fk->unfed, NULL,
+    return vk_shader_get(v, addr, 0, ST_FS, fk->tm, fk->ts, fk->rm, fk->rs, 0, fk->dm, fk->df, fk->unfed, NULL,
                          fk->txq);
 }
 
@@ -1488,7 +1477,7 @@ static int tex_map_identity(VkComponentMapping map) {
 /* the texture (NULL for none) and the view type say whether anisotropy= may raise its filtering: 2D textures with
    mipmaps only, as the yuzu family and Ryujinx do (a cube, a 3D LUT or a copied target keeps the game's) */
 /* the level shift of the draw whose textures are being bound: vk_temporal_mip_bias for a scene draw, else 0 */
-static float g_scene_shift;
+static _Thread_local float g_scene_shift;
 VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, int num, const Surf* tex,
                               VkImageViewType want) {
     u32 tc[8];
@@ -1636,11 +1625,11 @@ static void cb_prefetch(const RegView* v, int stage, const VkSh* s, int step) {
 
 /* small constants in this frame's staging: 1/resolution scale (SNX_RS) at 0, the 0,0,0,1 of attributes without
    data at 16 (float) and 32 (integer) */
+static _Thread_local u64 g_frame_consts_frame = ~0ull, g_frame_consts_off;
+static _Thread_local VkBuffer g_frame_consts_buf;
 static int frame_consts(VkBuffer* buf, u64* off) {
-    static u64 frame = ~0ull, o;
-    static VkBuffer b;
-    if (frame != vk_submit_number()) {
-        u8* p = vk_stage(64, vk_stage_align(), &b, &o);
+    if (g_frame_consts_frame != vk_submit_number()) {
+        u8* p = vk_stage(64, vk_stage_align(), &g_frame_consts_buf, &g_frame_consts_off);
         if (!p) return 0;
         float rs[4] = {1 / g_vk_scale, 1 / g_vk_scale, g_vk_scale, 0}, fa[4] = {0, 0, 0, 1};
         u32 ia[4] = {0, 0, 0, 1};
@@ -1649,10 +1638,10 @@ static int frame_consts(VkBuffer* buf, u64* off) {
         memcpy(p + 32, ia, 16);
         memset(p + 48, 0, 16); /* empty vertex bindings retain their original format */
         snx_le32_array(p, 12); /* the device reads them little-endian */
-        frame = vk_submit_number();
+        g_frame_consts_frame = vk_submit_number();
     }
-    *buf = b;
-    *off = o;
+    *buf = g_frame_consts_buf;
+    *off = g_frame_consts_off;
     return 1;
 }
 
@@ -2095,11 +2084,12 @@ static const Surf* any_target(Surf** rt, u32 n, const Surf* zt) {
         if (rt[i]) return rt[i];
     return zt;
 }
+/* the sets stage_set_ reused: one recording thread uses it until unit 2 gives each worker its own */
+static struct {
+    u64 h1, h2, frame;
+    VkDescriptorSet set;
+} g_dset_cache[1u << 14];
 static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites* d) {
-    static struct {
-        u64 h1, h2, frame;
-        VkDescriptorSet set;
-    } cache[1u << 14];
     const u64 m1 = 0x9E3779B97F4A7C15ull, m2 = 0xC2B2AE3D27D4EB4Full;
     u64 h1 = dset_mix(0x243F6A8885A308D3ull, (u64)(uintptr_t)layout, m1),
         h2 = dset_mix(0x13198A2E03707344ull, (u64)(uintptr_t)layout, m2);
@@ -2124,7 +2114,7 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
         }
     }
     u64 frame = vk_frame_id() + 1; /* 0 for an unused slot */
-    typeof(cache[0])* e = &cache[h1 >> 50];
+    typeof(g_dset_cache[0])* e = &g_dset_cache[h1 >> 50];
     if (e->frame == frame && e->h1 == h1 && e->h2 == h2) {
         g_vk_dset_reused++;
         return e->set;
@@ -2132,7 +2122,7 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
     VkDescriptorSet set = vk_rec_new_set(layout, d->n, d->w); /* made on the recording thread, before it is bound */
     if (!set) return VK_NULL_HANDLE;
     g_vk_dset_new++;
-    *e = (typeof(cache[0])){h1, h2, frame, set};
+    *e = (typeof(g_dset_cache[0])){h1, h2, frame, set};
     return set;
 }
 static VkDescriptorSet stage_set_(GpuChannel* ch, const RegView* v, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n,
@@ -2150,8 +2140,8 @@ static VkDescriptorSet stage_set(GpuChannel* ch, const RegView* v, int stage, Vk
     return set;
 }
 /* SNX_ARCEUS_PASS_GUEST: the fragment set being written is a reduced pass's, and the textures it read as copies */
-static int g_pg_draw;
-static u32 g_pg_textures;
+static _Thread_local int g_pg_draw;
+static _Thread_local u32 g_pg_textures;
 /* what a reduced pass samples in place of t, a scaled color target or a crop of one in its format: that region of the
    target at guest size (vk_rt_guest). Anything else, or a copy that can't be made (counted), stays t */
 static Surf* pass_guest_source(Surf* t) {
@@ -2185,10 +2175,10 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, const RegView* v, int stage, V
         if (!cb_get(v, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
         /* the scene camera's block with this frame's jitter, when temporal anti-aliasing is on */
         if (i == 4 && vk_temporal_enabled())
-            vk_temporal_camera_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
+            vk_temporal_camera_block(v->cbind[stage][i], v->cbind_size[stage][i], sz, &b, &o);
         /* the composite's look matrix with the Visuals colour grade, whatever the anti-aliasing mode */
         if (stage == 4 && i == 3 && temporal_readers_program(base_fs) == 2)
-            vk_grade_look_block(ch->cbind[stage][i], ch->cbind_size[stage][i], sz, &b, &o);
+            vk_grade_look_block(v->cbind[stage][i], v->cbind_size[stage][i], sz, &b, &o);
         dw_buffer(&d, set, SNX_VKB_CB + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, o, sz);
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
@@ -2585,7 +2575,7 @@ typedef struct {
    are empty, and whether the draw samples a target it renders to. Draws made all of it again, a 1 KiB key built and
    compared included, for each of the ~3,400 draws a frame in one game, most of them with the state of the draw
    before. SNX_DIRTY_CHECK makes it again for each draw that keeps it, and warns of any difference: a register missing
-   from a group, or an input that isn't compared */
+   from a group, or an input that isn't compared. One recording thread uses it until unit 2 gives each worker its own */
 static struct {
     u32 ch_id, pend;
     u32 topology; /* the draw's argument, before tessellation makes it a patch list */
@@ -2651,8 +2641,8 @@ static int vertex_regs_hold(const u32* r, const DrawShaders* s) {
     }
     return 1;
 }
-/* whether the state kept in g_draw holds for this draw of ch, as far as what is checked before drawing tells */
-static int draw_kept(const GpuChannel* ch, const RegView* v, u32 topology, u32 epoch) {
+/* whether the state kept in g_draw holds for this draw, as far as what is checked before drawing tells */
+static int draw_kept(const RegView* v, u32 topology, u32 epoch) {
     const DrawShaders* s = &g_draw.sh;
     u32 pend = g_draw.pend & DRAW_GROUPS;
 	if (g_draw.shader_generation != g_vk.shader_generation)
@@ -2666,15 +2656,15 @@ static int draw_kept(const GpuChannel* ch, const RegView* v, u32 topology, u32 e
     if (s->xfb_on != (g_vk.has_xfb && v->r3d[0x1D1] && xfb_counters())) return 0; /* the counters were made since */
     const VkSh* used[6] = {s->vs, s->tcs, s->tes, s->gs, s->fs0, g_draw.fs};
     for (int i = 0; i < 6; i++)
-        if (used[i] && used[i]->cbr.n && !vk_shader_cb_hold(ch, used[i])) return 0;
+        if (used[i] && used[i]->cbr.n && !vk_shader_cb_hold(v, used[i])) return 0;
     return 1;
 }
 static int draw_shaders_same(const DrawShaders* a, const DrawShaders* b) {
     return a->vs == b->vs && a->tcs == b->tcs && a->tes == b->tes && a->gs == b->gs && a->fs0 == b->fs0 &&
            a->attr_int == b->attr_int && a->attr_sint == b->attr_sint && a->rt_int == b->rt_int && a->rt_sint == b->rt_sint && a->topology == b->topology && a->xfb_on == b->xfb_on;
 }
-/* the shaders of ch's registers for a draw of topology: 0 when the draw is skipped */
-static int draw_shaders(GpuChannel* ch, const RegView* v, u32 topology, DrawShaders* o) {
+/* the shaders of the draw's registers for a draw of topology: 0 when the draw is skipped */
+static int draw_shaders(const RegView* v, u32 topology, DrawShaders* o) {
     const u32* r = v->r3d;
     /* shaders: VertexB always runs (after VertexA when that is on), the fragment stage when enabled */
     u64 code = ((u64)r[0x582] << 32) | r[0x583];
@@ -2719,29 +2709,29 @@ static int draw_shaders(GpuChannel* ch, const RegView* v, u32 topology, DrawShad
     o->xfb_on = xfb_on;
     o->attr_int = attr_int;
     o->attr_sint = attr_sint;
-    o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint, 0, 0,
+    o->vs = vk_shader_get(v, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint, 0, 0,
                           tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0,
                           xfb_on && !tes_on && !gs_on ? &xfb : NULL, NULL);
     /* a vertex program's images pick its variant as a fragment program's do (fs_key) */
     u32 vs_signed_images = 0;
     u32 vs_images = o->vs && !o->vs->failed && o->vs->si.nimg ? image_variant(v, 0, o->vs, &vs_signed_images) : 0;
     if (vs_images || vs_signed_images)
-        o->vs = vk_shader_get(ch, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint,
+        o->vs = vk_shader_get(v, code + r[0x811], (r[0x800] & 1) ? code + r[0x801] : 0, ST_VS, attr_int, attr_sint,
                               vs_images << 8, vs_signed_images << 8, tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0,
                               xfb_on && !tes_on && !gs_on ? &xfb : NULL, NULL);
     o->tcs =
-        tcs_on ? vk_shader_get(ch, code + r[0x821], 0, ST_TCS, 0, 0, 0, 0, SNX_SH_NOT_LAST, 0, 0, 0, NULL, NULL)
+        tcs_on ? vk_shader_get(v, code + r[0x821], 0, ST_TCS, 0, 0, 0, 0, SNX_SH_NOT_LAST, 0, 0, 0, NULL, NULL)
                : NULL;
-    o->tes = tes_on ? vk_shader_get(ch, code + r[0x831], 0, ST_TES, 0, 0, r[0xC8] & 0x333, 0,
+    o->tes = tes_on ? vk_shader_get(v, code + r[0x831], 0, ST_TES, 0, 0, r[0xC8] & 0x333, 0,
                                     gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0, xfb_on && !gs_on ? &xfb : NULL, NULL)
                     : NULL;
-    o->gs = gs_on ? vk_shader_get(ch, code + r[0x841], 0, ST_GS, 0, 0, gs_input_vertices(topology, tes_on, r[0xC8]),
+    o->gs = gs_on ? vk_shader_get(v, code + r[0x841], 0, ST_GS, 0, 0, gs_input_vertices(topology, tes_on, r[0xC8]),
                                   0, clip, 0, 0, 0, xfb_on ? &xfb : NULL, NULL)
                   : NULL;
     if ((tcs_on && (!o->tcs || o->tcs->failed)) || (tes_on && (!o->tes || o->tes->failed)) ||
         (gs_on && (!o->gs || o->gs->failed)) || !o->vs || o->vs->failed)
         return 0;
-    o->fs0 = (r[0x850] & 1) ? vk_shader_get(ch, code + r[0x851], 0, ST_FS, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL) : NULL;
+    o->fs0 = (r[0x850] & 1) ? vk_shader_get(v, code + r[0x851], 0, ST_FS, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL) : NULL;
     rt_int_targets(r, &o->rt_int, &o->rt_sint);
     return 1;
 }
@@ -2987,7 +2977,8 @@ static int draw_key(const RegView* v, const DrawShaders* sh, const VkSh* fs, Sur
 /* A range's highest index is kept until its memory is written (by the GPU or, through the write tracking, the CPU):
    scanning the indices of every draw was a tenth of one game's GPU thread, most of them meshes' that never change.
    The baselines are taken before the bytes are read, as buf_get takes them. One game reads about 1,900 index ranges a
-   frame: 256 entries answered 55% of them, and scanning the rest again was a twentieth of a draw's setup */
+   frame: 256 entries answered 55% of them, and scanning the rest again was a twentieth of a draw's setup.
+   One recording thread uses it until unit 2 gives each worker its own */
 static struct {
     u64 a, n, gw;
     u32 ws, isz, ri, skip, top;
@@ -3030,15 +3021,15 @@ static int copy_restrided(u64 gva, u64 len, u32 gstride, u32 stride, VkBuffer* b
    memory, or under results the GPU hasn't landed. A stream's limit is often the end of a ring the game streams
    vertices through, so its range from the draw's start to the limit was megabytes for a few hundred vertices: one
    game copied 100 to 360 MB a frame that way */
-static int g_last_pending; /* SNX_ARCEUS_PERF_TIMES: draw_last_vertex's unknown came from a pending result */
-static u64 draw_last_vertex(GpuChannel* ch, const RegView* v, int indexed, u32 first, u32 count, u32 base_vertex) {
+static _Thread_local int g_last_pending; /* SNX_ARCEUS_PERF_TIMES: draw_last_vertex's unknown came from a pending result */
+static u64 draw_last_vertex(const RegView* v, int indexed, u32 first, u32 count, u32 base_vertex) {
     const u32* r = v->r3d;
     u64 top = 0;
     g_last_pending = 0;
     if (!indexed) return (u64)first + count - 1;
     if (indexed == 3) { /* inline indices, 32-bit */
         for (u32 j = 0; j < count; j++)
-            if (ch->inline_indices[first + j] > top) top = ch->inline_indices[first + j];
+            if (v->inline_first[j] > top) top = v->inline_first[j];
     } else {
         u32 ifmt = r[0x5F6], isz = ifmt == 0 ? 1 : ifmt == 1 ? 2 : 4;
         u64 ia = ((u64)r[0x5F2] << 32) | r[0x5F3], iend = ((u64)r[0x5F4] << 32) | r[0x5F5];
@@ -3108,13 +3099,13 @@ static u64 draw_last_vertex(GpuChannel* ch, const RegView* v, int indexed, u32 f
 /* SNX_ARCEUS_UPSCALER=spatial, while the hand-over's watch is armed (vk.h g_vk_watch): each binding of the scene
    colour by the fragment program is described as this draw has it and decided by vk_temporal_spatial_decide. A
    binding given the larger texture keys the size query's variant for its slot. */
-static void spatial_draw(GpuChannel* ch, const VkSh* vs, const VkSh* fs0, int other_stages, const TexRes* res,
-                         int indexed, u32 topology, u32 first, u32 count, u32 base_instance, u32 instances,
-                         Surf* const* rt, u32 n, const Surf* zt, FsKey* fk) {
+static void spatial_draw(GpuChannel* ch, const RegView* v, const VkSh* vs, const VkSh* fs0, int other_stages,
+                         const TexRes* res, int indexed, u32 topology, u32 first, u32 count, u32 base_instance,
+                         u32 instances, Surf* const* rt, u32 n, const Surf* zt, FsKey* fk) {
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
     if (!g_vk_watch || !fs0) return;
-    const u32* r = ch->r3d;
+    const u32* r = v->r3d;
     const Surf* target = zt;
     for (u32 j = 0; j < n; j++)
         if (rt[j]) {
@@ -3243,6 +3234,15 @@ static int split_draw_breaks(const GpuChannel* ch) {
     if (g_vk.has_xfb && ch->r3d[0x1D1] && xfb_counters()) return 1;
     return vk_query_draw_switches(ch->id, ch->r3d[0x574]);
 }
+/* A new chunk at levels 4 and 5: the draw state starts as it does at the first draw of a run. The command buffer's
+   cold paths (fresh in render_draw, vk_cb_begun) record this state again, so the picture is the same. */
+static void draw_cold_start(void) {
+    memset(&g_draw, 0, sizeof g_draw);
+    g_draw.pend = ~0u;
+    g_draw.check = -1;
+    memset(&g_dyn, 0, sizeof g_dyn);
+    g_frame_consts_frame = ~0ull;
+}
 /* CHUNK (issue #184): vk_frame_check ran above, so this draw starts the chunk it belongs to. The check reads only */
 static void chunk_draw_hook(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                             u32 base_instance, u32 instances) {
@@ -3253,10 +3253,13 @@ static void chunk_draw_hook(GpuChannel* ch, int indexed, u32 topology, u32 first
             LOG("replay-chunks: check mismatch channel=%u method=%03x expected=%08x actual=%08x entries=%u\n",
                 mismatch.channel, mismatch.method, mismatch.expected, mismatch.actual, mismatch.entries);
     }
-    chunk_packet_draw(&ref, (u32)(indexed != 0), topology, first, count, base_vertex, base_instance, instances);
+    /* the view's own inline words at 4 and 5; the live channel's otherwise */
+    const uint32_t* inline_indices = indexed == 3 && chunk_packet_view_on() ? ch->inline_indices : NULL;
+    chunk_packet_draw(&ref, (u32)indexed, topology, first, count, base_vertex, base_instance, instances,
+                      inline_indices);
     if (chunk_packet_view_on()) {
         /* after the draw event: every write before this draw is in the stream */
-        chunk_packet_view_sync(&g_view, ch->id);
+        if (chunk_packet_view_sync(&g_view, ch->id)) draw_cold_start();
         if (chunk_packet_view_check_on()) chunk_packet_view_check(&g_view, &ref, NULL);
     }
 }
@@ -3285,6 +3288,8 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     if (g_replay_chunks) chunk_draw_hook(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
     /* the registers and bindings this draw reads: the synced view at 4 and 5, else the live channel */
     RegView rv = chunk_packet_view_on() ? reg_view_of_chunk(&g_view) : reg_view_of_channel(ch);
+    if (!chunk_packet_view_on())
+        rv.inline_first = indexed == 3 && ch->inline_indices ? ch->inline_indices + first : NULL;
     const u32* r = rv.r3d;
     vk_query_room(); /* SNX_ARCEUS_PERF_QUERY=1: before the draw's setup, as its query segment may begin a new one */
     if (g_draw.check < 0) {
@@ -3314,13 +3319,13 @@ retry:
     u32 epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED);
     /* kept: the state the last draw made holds for this one, as far as each check below tells. Each part is made
        here when it doesn't (and when SNX_DIRTY_CHECK compares) */
-    int kept = draw_kept(ch, &rv, draw_topo, epoch);
+    int kept = draw_kept(&rv, draw_topo, epoch);
     if (kept && g_draw.check) g_vk_draw_checked++;
     DrawShaders sh;
     if (kept) sh = g_draw.sh;
     if (!kept || g_draw.check) {
         DrawShaders made;
-        if (!draw_shaders(ch, &rv, draw_topo, &made)) {
+        if (!draw_shaders(&rv, draw_topo, &made)) {
             if (kept) {
                 draw_differs("shaders");
                 g_draw.sh.vs = NULL;
@@ -3372,15 +3377,15 @@ retry:
     g_spatial.keyed = 0;
     if (sh.fs0) {
         fs_key(ch, &rv, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
-        static int ao_probed;
+        static _Thread_local int ao_probed;
         int ao_pass = 0;
         if (ao_on && !ao_probed && vk_ao_hook_lit(&ao_pass) && ao_probe(ch, sh.fs0, fres, ao_pass)) ao_probed = 1;
-        spatial_draw(ch, vs, sh.fs0, tcs || tes || gs, fres, indexed, draw_topo, first, count, base_instance,
+        spatial_draw(ch, &rv, vs, sh.fs0, tcs || tes || gs, fres, indexed, draw_topo, first, count, base_instance,
                      instances, rt, n, zt, &fk);
         if (kept && memcmp(&fk, &g_draw.fkey, sizeof fk)) kept = 0;
         if (kept) fs = g_draw.fs;
         if (!kept || g_draw.check) {
-            VkSh* made = fs_variant(ch, code + r[0x851], sh.fs0, &fk);
+            VkSh* made = fs_variant(&rv, code + r[0x851], sh.fs0, &fk);
             if (kept && made != fs) {
                 draw_differs("fragment shader");
                 kept = 0;
@@ -3401,7 +3406,7 @@ retry:
                                                : "the size query's variant could not be made");
                 memset(fk.txq, 0, sizeof fk.txq);
                 g_spatial.keyed = 0;
-                fs = fs_variant(ch, code + r[0x851], sh.fs0, &fk);
+                fs = fs_variant(&rv, code + r[0x851], sh.fs0, &fk);
                 kept = 0;
             }
         }
@@ -3459,7 +3464,7 @@ retry:
         g_vk_skipped++;
         return;
     }
-    static u32 last_cw, last_ch; /* the size of the last color target drawn to */
+    static _Thread_local u32 last_cw, last_ch; /* the size of the last color target drawn to */
     if (n && rt[0]) {
         last_cw = rt[0]->w;
         last_ch = rt[0]->h;
@@ -3520,7 +3525,7 @@ retry:
     } vq[33];
     u32 nvq = 0;
     /* each stream up to the last vertex or instance the draw reads, rather than to its limit */
-    u64 last_vertex = k->nbind ? draw_last_vertex(ch, &rv, indexed, first, count, base_vertex) : ~0ull;
+    u64 last_vertex = k->nbind ? draw_last_vertex(&rv, indexed, first, count, base_vertex) : ~0ull;
     u64 last_instance = (u64)base_instance + instances - 1;
     for (u32 v = 0; v < k->nbind; v++) {
         if (pl->key[v] == ~0u || pl->key[v] == ~1u) {
@@ -3624,7 +3629,7 @@ retry:
         VkSh* const stages[5] = {vs, tcs, tes, gs, fs};
         for (int st = 0; st < 5; st++)
             if (stages[st] && (stages[st]->si.cbuf_mask & (1u << 4)))
-                vk_temporal_camera_seen(ch->cbind[st][4], ch->cbind_size[st][4], cb_range(&rv, st, stages[st], 4),
+                vk_temporal_camera_seen(rv.cbind[st][4], rv.cbind_size[st][4], cb_range(&rv, st, stages[st], 4),
                                         stages[st]->hash);
     }
     g_scene_shift = vk_temporal_enabled() ? vk_temporal_mip_bias(zt) : 0.0f;
@@ -3698,7 +3703,7 @@ retry:
         u32 nq = count / 4;
         const u8* src = NULL;
         if (indexed)
-            src = indexed == 3 ? (const u8*)(ch->inline_indices + first)
+            src = indexed == 3 ? (const u8*)rv.inline_first
                                : gmem_ptr(ia + (u64)first * isz, (u64)count * isz);
         u32* idx = (u32*)vk_stage((u64)nq * 24 + 4, vk_stage_align(), &ibuf, &ioff);
         if (!idx) {
@@ -3715,7 +3720,7 @@ retry:
                 if (!indexed)
                     v[j] = first + e;
                 else if (indexed == 3)
-                    v[j] = ch->inline_indices[first + e];
+                    v[j] = rv.inline_first[e];
                 else {
                     if (src)
                         memcpy(g, src + (u64)e * isz, isz);
@@ -3738,7 +3743,7 @@ retry:
                 draw_images_discard(&images);
                 return;
             }
-            memcpy(o, ch->inline_indices + first, (size_t)count * 4);
+            memcpy(o, rv.inline_first, (size_t)count * 4);
             if (restart && r[0x592] != 0xFFFFFFFFu)
                 for (u32 j = 0; j < count; j++)
                     if (o[j] == r[0x592]) o[j] = 0xFFFFFFFFu;
@@ -4148,7 +4153,7 @@ retry:
                 "object block %llx, instances %u, depth write %u compare %x\n",
                 (unsigned long long)vs->hash, vb, (unsigned long long)xat, xlen, vq[q].base,
                 (unsigned long long)vq[q].len, (unsigned long long)pl->stride[vb], pl->guest_stride[vb], k->nbind,
-                k->nattr, attrs, (unsigned long long)ch->cbind[0][6], instances, r[0x4BA], r[0x4C3]);
+                k->nattr, attrs, (unsigned long long)rv.cbind[0][6], instances, r[0x4BA], r[0x4C3]);
         }
     /* An object that moved since the last frame is drawn once more for its motion vector (vk_temporal_object):
        the same vertex stage and state, another fragment program, onto the pixels whose depth it wrote. Only plain
@@ -4184,6 +4189,7 @@ retry:
                     position = i;
             if (position == ~0u || !vk_temporal_skin(ch, zt, vq[q].gva + vq[q].base - xat, xat, last_vertex, &skin))
                 continue;
+            /* one recording thread uses this until unit 2 gives each worker its own */
             static struct {
                 PipeKey k;
                 VkPipeline pipe;
@@ -4269,6 +4275,7 @@ retry:
         }
         vk_temporal_object_fate(known, reads, skinned);
         if (!skinned && known && vk_temporal_object(ch, zt, &object)) {
+            /* one recording thread uses this until unit 2 gives each worker its own */
             static struct {
                 PipeKey k;
                 VkPipeline pipe;

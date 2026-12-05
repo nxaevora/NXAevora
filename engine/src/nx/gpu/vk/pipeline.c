@@ -56,14 +56,14 @@ static void pf_shader_record(const VkSh* s, const u32* spv, size_t nw, const u8*
 static u32 src_bytes(u32 mlen);
 static void pf_ship_found(VkSh* s);
 static VkSh* pf_ship_take(u64 h, int stage, const u32 mask[20], u32 len, u64 qh, u32 len_a, u64 qh_a);
-/* the channel and stage whose bound constant buffers the translator reads, for the vk_shader_get call running */
-static const GpuChannel* g_sh_ch;
-static int g_sh_bind;
+/* the view and stage whose bound constant buffers the translator reads, for the vk_shader_get call running */
+static _Thread_local const RegView* g_sh_view;
+static _Thread_local int g_sh_bind;
 
 static int sh_cb_read(u32 idx, u32 off, u32* out) {
-    if (idx >= 18) return 0;
-    u64 a = g_sh_ch->cbind[g_sh_bind][idx];
-    u32 sz = g_sh_ch->cbind_size[g_sh_bind][idx];
+    if (!g_sh_view || idx >= 18) return 0;
+    u64 a = g_sh_view->cbind[g_sh_bind][idx];
+    u32 sz = g_sh_view->cbind_size[g_sh_bind][idx];
     u32 limit = sz ? sz : 65536;
     if (!a || limit < 4 || off > limit - 4) return 0;
     *out = gmem_r32(a + off);
@@ -507,10 +507,10 @@ static VkSh* sh_make(const u8* code, u32 mlen, u64 h, int stage, const u32 mask[
         s->failed = 1;
     return s;
 }
-VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
+VkSh* vk_shader_get(const RegView* v, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
                     u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, const ShXfb* xfb, const u32* txq) {
     pf_merge();
-    g_sh_ch = ch;
+    g_sh_view = v;
     g_sh_bind = stage <= ST_FS ? stage : 0;
     u32 mask[20] = {(u32)int_mask,
                     (u32)(int_mask >> 32),
@@ -523,8 +523,8 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
                     (u32)(dc_color >> 32),
                     dc_funcs,
                     unfed};
-    if (stage == ST_FS && ch) mask[11] = ch->r3d[0x084] & 1; /* MANDATED_EARLY_Z */
-    if (stage == ST_GS && ch) memcpy(mask + 12, ch->r3d + 0x490, 8 * sizeof(u32));
+    if (stage == ST_FS && v) mask[11] = v->r3d[0x084] & 1; /* MANDATED_EARLY_Z */
+    if (stage == ST_GS && v) memcpy(mask + 12, v->r3d + 0x490, 8 * sizeof(u32));
     /* a capture's layout, in the words only the fragment stage's key uses otherwise */
     if (stage != ST_FS && xfb) {
         u64 xh = vk_hash(xfb, sizeof *xfb);
@@ -641,10 +641,10 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
     return s;
 }
 
-/* whether the constant buffer words s's translation read (BRX jump tables) still hold in ch's bound buffers, as
+/* whether the constant buffer words s's translation read (BRX jump tables) still hold in v's bound buffers, as
    vk_shader_get checks them on each hit */
-int vk_shader_cb_hold(const GpuChannel* ch, const VkSh* s) {
-    g_sh_ch = ch;
+int vk_shader_cb_hold(const RegView* v, const VkSh* s) {
+    g_sh_view = v;
     g_sh_bind = s->stage <= ST_FS ? s->stage : 0;
     return vk_cb_reads_hold(&s->cbr, sh_cb_read);
 }

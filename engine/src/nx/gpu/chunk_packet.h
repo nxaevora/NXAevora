@@ -36,8 +36,13 @@
 /* the words of each event, the tag included */
 #define CHUNK_METHOD_WORDS 2u
 #define CHUNK_BIND_WORDS 4u
-#define CHUNK_DRAW_WORDS 8u
+#define CHUNK_DRAW_WORDS 10u
 #define CHUNK_GPU_OP_WORDS 2u
+/* the channel buffer's inline index bound, maxwell/engines.c:328 (INLINE_MAX): one draw's slice is at most this many
+   words; a larger slice fails the capture */
+#define CHUNK_INLINE_MAX (16u << 20)
+/* the first allocation of the packet's inline index words; it doubles */
+#define CHUNK_INLINE_WORDS_INITIAL 256u
 
 /* why a chunk ended, the host submit that ran (cmd.c submit) */
 enum {
@@ -73,13 +78,15 @@ typedef struct {
 
 typedef struct {
     uint32_t channel;
-    uint32_t indexed; /* 1 for an index buffer draw */
+    uint32_t indexed; /* 0 vertices, 1 an index buffer, 3 inline indices */
     uint32_t topology;
     uint32_t first;
     uint32_t count;
     uint32_t base_vertex;
     uint32_t base_instance;
     uint32_t instances;
+    uint32_t inline_off; /* the first of the packet's inline index words, at indexed == 3 */
+    uint32_t inline_n;   /* how many inline index words (0 when the draw has none) */
 } ChunkDraw;
 
 typedef struct {
@@ -133,6 +140,8 @@ typedef struct {
     uint32_t cbind_size[CHUNK_CB_STAGES][CHUNK_CB_SLOTS];
     uint32_t dirty;
     uint32_t cursor; /* the stream word the view has applied up to */
+    uint32_t inline_off; /* the last draw of this channel's inline words, in the packet's inline array */
+    uint32_t inline_n;   /* how many words that draw has (0 when it has none) */
 } ChunkView;
 
 typedef struct {
@@ -151,6 +160,7 @@ typedef struct {
     uint64_t bytes_sum, bytes_max;
     uint64_t draws_sum, draws_max;
     uint64_t gpu_ops_sum, gpu_ops_max;
+    uint64_t inline_words; /* inline index words copied in the window */
     uint64_t cuts[CHUNK_CUT_N];
     uint64_t mismatches;
     uint64_t view_mismatches;
@@ -178,7 +188,8 @@ void chunk_packet_release(void); /* no shutdown hook calls it: the packet lives 
 int chunk_packet_method(const ChunkChannelRef* ch, uint32_t method, uint32_t value, uint32_t dirty);
 int chunk_packet_bind(const ChunkChannelRef* ch, uint32_t stage, uint32_t slot, uint64_t address, uint32_t size);
 int chunk_packet_draw(const ChunkChannelRef* ch, uint32_t indexed, uint32_t topology, uint32_t first, uint32_t count,
-                      uint32_t base_vertex, uint32_t base_instance, uint32_t instances);
+                      uint32_t base_vertex, uint32_t base_instance, uint32_t instances,
+                      const uint32_t* inline_indices);
 int chunk_packet_gpu_op(const ChunkChannelRef* ch, uint32_t op);
 
 /* the count cut: draws plus GPU ops in the open chunk */
@@ -187,9 +198,13 @@ uint32_t chunk_packet_items(void);
 /* the check (switch 2): the header plus the method stream against the live r3d. 1 match, 0 mismatch */
 int chunk_packet_check(const ChunkChannelRef* ch, ChunkMismatch* out);
 
-/* the view (switch 4 and 5): apply the channel's events from the cursor to the stream end */
+/* the view (switch 4 and 5): apply the channel's events from the cursor to the stream end. 1 when this sync took a
+   new chunk's header (the generation changed), 0 for a channel switch in one chunk or a later sync of it */
 uint32_t chunk_packet_generation(void);
-void chunk_packet_view_sync(ChunkView* v, uint32_t channel);
+int chunk_packet_view_sync(ChunkView* v, uint32_t channel);
+/* the last draw of the view's channel: its first inline index word, or NULL when that draw has none. The pointer is
+   valid only until the next append to the packet */
+const uint32_t* chunk_packet_view_inline(const ChunkView* v);
 /* the view check (switch 5): the view against the live state. 1 match, 0 mismatch; the first mismatch of a chunk logs */
 int chunk_packet_view_check(const ChunkView* v, const ChunkChannelRef* live, ChunkViewMismatch* out);
 
@@ -207,6 +222,7 @@ uint32_t chunk_packet_header_count(void);
 const ChunkChannelState* chunk_packet_header_at(uint32_t index);
 uint32_t chunk_packet_event_count(void);
 uint32_t chunk_packet_word_count(void);
+uint32_t chunk_packet_inline_word_count(void);
 int chunk_packet_event_at(uint32_t index, ChunkEvent* out); /* decode one event; 1 on success */
 
 #endif
