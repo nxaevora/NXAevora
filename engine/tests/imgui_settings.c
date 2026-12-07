@@ -43,6 +43,8 @@ static int g_volumetric_fog, g_volumetric_fog_debug_view;
 static float g_volumetric_fog_density = 1.35f, g_volumetric_fog_height_falloff = 0.0f;
 static float g_volumetric_fog_saturation = 1.0f, g_volumetric_fog_temperature = 0.0f;
 static float g_volumetric_fog_brightness = 1.0f, g_volumetric_light_strength = 1.0f;
+static int g_volumetric_light, g_volumetric_light_debug_view;
+static float g_volumetric_light_anisotropy = 0.6f;
 static char g_fps_text[16] = "game", g_heap_text[32] = "512", g_jit_text[2] = "2";
 static char g_renderdoc_text[80] = "";
 static int g_shadows = 1, g_scaling_filter, g_anti_aliasing;
@@ -106,8 +108,17 @@ static const IniOpt VISUALS[] = {
      1.0, NULL, "Volumetric fog color temperature", NULL, 0, 0, 0, "Volumetric fog"},
     {"volumetric_fog_brightness", "1", "the fog brightness", INI_FLOAT, 0, &g_volumetric_fog_brightness, 0.5, 2.0,
      NULL, "Volumetric fog brightness", NULL, 0, 0, 0, "Volumetric fog"},
-    {"volumetric_light_strength", "1", "the sun light strength", INI_FLOAT, 0, &g_volumetric_light_strength, 0.0, 2.0,
-     NULL, "Volumetric light strength", NULL, 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_strength", "1",
+     "How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as strong. It needs "
+     "Volumetric light on.",
+     INI_FLOAT, 0, &g_volumetric_light_strength, 0.0, 2.0, NULL, "Volumetric light strength", NULL, 0, 0, 0,
+     "Volumetric fog"},
+    {"volumetric_light", "0", "the volumetric light", INI_INT, 0, &g_volumetric_light, 0, 1, NULL, "Volumetric light",
+     "Off|On", 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_anisotropy", "0.6", "the sun light anisotropy", INI_FLOAT, 0, &g_volumetric_light_anisotropy, 0.0,
+     0.95, NULL, "Volumetric light anisotropy", NULL, 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_debug_view", "0", "the light debug view", INI_INT, 0, &g_volumetric_light_debug_view, 0, 1, NULL,
+     "Volumetric light debug view", "Off|Sun only", 0, 0, 0, "Volumetric fog"},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
 static const IniOpt PERFORMANCE[] = {
     {"fps_limit", "game", "the limit", INI_TEXT, 0, g_fps_text, 0, 0, NO_SET, "FPS limit", NULL, 0, 0, sizeof g_fps_text, NULL},
@@ -243,6 +254,20 @@ int main(void) {
     check(row_of("Visuals", "volumetric_light_strength", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 1.0f &&
               r.lo == 0.0 && r.hi == 2.0,
           "the volumetric light strength row");
+    check(row_of("Visuals", "volumetric_light", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 0 &&
+              r.lo == 0 && r.hi == 1,
+          "the volumetric light row");
+    check(row_of("Visuals", "volumetric_light_anisotropy", &r) && r.type == IMGUI_SETTING_FLOAT && r.fvalue == 0.6f &&
+              r.lo == 0.0 && r.hi == 0.95,
+          "the volumetric light anisotropy row");
+    check(row_of("Visuals", "volumetric_light_debug_view", &r) && r.type == IMGUI_SETTING_INT && r.has_words &&
+              r.ivalue == 0 && r.lo == 0 && r.hi == 1,
+          "the volumetric light debug view row");
+    check(row_of("Visuals", "volumetric_light_strength", &r) &&
+              !strcmp(ini_help(VISUALS, ini_find(VISUALS, "volumetric_light_strength")),
+                      "How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as "
+                      "strong. It needs Volumetric light on."),
+          "the new help of the light strength row");
     check(!row_of("Graphics", "ao_strength", &r) && !row_of("Graphics", "foliage_light", &r),
           "the moved rows left the Graphics page");
 

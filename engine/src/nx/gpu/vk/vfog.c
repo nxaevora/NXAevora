@@ -77,8 +77,10 @@ typedef struct {
     float prev_e19[4];  /* xyz the previous reference point, w the previous far */
     float prev_inv_m[16]; /* the inverse of the previous M */
     float history[4];   /* x: the jitter, y: 1 when the history is valid */
+    float sun_dir[4];   /* xyz the stored sun travel direction, w the anisotropy g */
+    float sun_colour[4]; /* rgb the sun colour, a the sun scale (strength * intensity, gated) */
 } VfogInject;
-_Static_assert(sizeof(VfogInject) == 256, "the volumetric fog inject uniform is 256 bytes");
+_Static_assert(sizeof(VfogInject) == 288, "the volumetric fog inject uniform is 288 bytes");
 
 /* One density volume: one host 3D image, its view and whether it has been moved to GENERAL. */
 typedef struct {
@@ -113,6 +115,7 @@ typedef struct {
     float e64[4];
     float e121[4];
     float sun[3];
+    float sun_colour[3];
     float intensity;
     float floor_value;
     uint64_t hash;
@@ -171,7 +174,8 @@ static struct {
     float prev_e19[3];
     float prev_far;
     float prev_dir[3];
-    float light_strength;  /* volumetric_light_strength, stored for stage 2 */
+    int light_on;          /* volumetric_light of this frame */
+    int light_debug;       /* volumetric_light_debug_view of this frame, 0 or 1 */
     int cut_valid;
     uint32_t cut_frame;
     VkDescriptorSetLayout dsl_inject;
@@ -266,6 +270,7 @@ static void vfog_log_fill(VfogLog* out, const VfogLit* lit) {
     memcpy(out->e64, lit->e64, sizeof out->e64);
     memcpy(out->e121, lit->e121, sizeof out->e121);
     memcpy(out->sun, lit->sun_dir, sizeof out->sun);
+    memcpy(out->sun_colour, lit->sun_colour, sizeof out->sun_colour);
     out->intensity = lit->sun_intensity;
     out->floor_value = lit->floor_value;
     out->hash = lit->hash;
@@ -295,14 +300,15 @@ static void vfog_probe(void) {
     g_vfog.log_valid = 1;
     g_vfog.log_frame = g_vk_present;
     LOG("vfog: hash=%016llx frame=%u C=(%g,%g,%g,%g) e64=(%g,%g,%g,%g) e121=(%g,%g,%g,%g) "
-        "sun=(%g,%g,%g)x%g floor=%g\n",
+        "sun=(%g,%g,%g)x%g colour=(%g,%g,%g) floor=%g\n",
         (unsigned long long)g_vfog.printed.hash, g_vfog.printed.frame, (double)g_vfog.printed.c[0],
         (double)g_vfog.printed.c[1], (double)g_vfog.printed.c[2], (double)g_vfog.printed.c[3],
         (double)g_vfog.printed.e64[0], (double)g_vfog.printed.e64[1], (double)g_vfog.printed.e64[2],
         (double)g_vfog.printed.e64[3], (double)g_vfog.printed.e121[0], (double)g_vfog.printed.e121[1],
         (double)g_vfog.printed.e121[2], (double)g_vfog.printed.e121[3], (double)g_vfog.printed.sun[0],
         (double)g_vfog.printed.sun[1], (double)g_vfog.printed.sun[2], (double)g_vfog.printed.intensity,
-        (double)g_vfog.printed.floor_value);
+        (double)g_vfog.printed.sun_colour[0], (double)g_vfog.printed.sun_colour[1],
+        (double)g_vfog.printed.sun_colour[2], (double)g_vfog.printed.floor_value);
 }
 
 /* One line, once in the run, when a later lighting draw of the same frame has another C or e64. */
@@ -821,14 +827,14 @@ static int vfog_inject_record(void) {
         vfog_say(VFOG_SAY_SET);
         return 0;
     }
-    float density, falloff, saturation, temperature, brightness, light;
+    float density, falloff, saturation, temperature, brightness, light, anisotropy;
     __atomic_load((const float*)&g_settings.volumetric_fog_density, &density, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_height_falloff, &falloff, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_saturation, &saturation, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_color_temperature, &temperature, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_brightness, &brightness, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
-    g_vfog.light_strength = light;
+    __atomic_load((const float*)&g_settings.volumetric_light_anisotropy, &anisotropy, __ATOMIC_RELAXED);
 
     const u64 now = plat_ns();
     if (!g_vfog.clock_started) {
@@ -867,9 +873,12 @@ static int vfog_inject_record(void) {
     memset(&uniform, 0, sizeof uniform);
     float tinted[3];
     vfog_tint(g_vfog.lit.c, saturation, temperature, brightness, tinted);
-    uniform.c[0] = tinted[0];
-    uniform.c[1] = tinted[1];
-    uniform.c[2] = tinted[2];
+    /* The sun-only view keeps the sun light and drops the fog colour, so the picture is the light over black. */
+    const int sun_only = g_vfog.light_on && g_vfog.light_debug;
+    const float sun_scale = vfog_sun_scale(g_vfog.light_on, light, g_vfog.lit.sun_intensity, g_vfog.lit.sun_dir);
+    uniform.c[0] = sun_only ? 0.0f : tinted[0];
+    uniform.c[1] = sun_only ? 0.0f : tinted[1];
+    uniform.c[2] = sun_only ? 0.0f : tinted[2];
     uniform.c[3] = g_vfog.lit.c[3];
     memcpy(uniform.e64, g_vfog.lit.e64, sizeof uniform.e64);
     memcpy(uniform.e19, g_vfog.lit.e19, sizeof uniform.e19);
@@ -882,7 +891,13 @@ static int vfog_inject_record(void) {
     for (int i = 0; i < 3; ++i) {
         uniform.offset[i] = offset[i];
         uniform.prev_e19[i] = g_vfog.prev_e19[i];
+        /* a gated sun sends zeros: the game's bank can hold NaN, and NaN times a zero scale stays NaN in the volume */
+        uniform.sun_dir[i] = sun_scale > 0.0f ? g_vfog.lit.sun_dir[i] : 0.0f;
+        uniform.sun_colour[i] =
+            sun_scale > 0.0f && isfinite(g_vfog.lit.sun_colour[i]) ? g_vfog.lit.sun_colour[i] : 0.0f;
     }
+    uniform.sun_dir[3] = anisotropy;
+    uniform.sun_colour[3] = sun_scale;
     uniform.prev_e19[3] = g_vfog.prev_far;
     memcpy(uniform.prev_inv_m, prev_inv, sizeof uniform.prev_inv_m);
     uniform.history[0] = vfog_jitter(frame);
@@ -1147,10 +1162,14 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
         g_vfog.ran_frame = 0;
         g_vfog.last_pass = (AoPassKey){0};
         g_vfog.pass_count = 0;
+        g_vfog.light_on = __atomic_load_n(&g_settings.volumetric_light, __ATOMIC_RELAXED) != 0;
+        g_vfog.light_debug = __atomic_load_n(&g_settings.volumetric_light_debug_view, __ATOMIC_RELAXED) != 0;
     }
     const int pass = vfog_pass(rt, n, zt);
     Surf* scene = (rt && n) ? rt[0] : NULL;
-    const int debug = vfog_debug_mode(__atomic_load_n(&g_settings.volumetric_fog_debug_view, __ATOMIC_RELAXED));
+    int debug = vfog_debug_mode(__atomic_load_n(&g_settings.volumetric_fog_debug_view, __ATOMIC_RELAXED));
+    /* Sun only wins over the fog debug view, and only while the light and the fog run. */
+    if (g_vfog.light_on && g_vfog.light_debug) debug = VFOG_DEBUG_FOG_ONLY;
     if (fs0 && vfog_lit_program(fs0->hash) && scene && zt) {
         if (!g_vfog.tried) {
             g_vfog.tried = 1;

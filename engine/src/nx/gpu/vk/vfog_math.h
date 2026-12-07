@@ -40,6 +40,11 @@
 #define VFOG_LOG_DELTA 1e-3f
 #define VFOG_LOG_FRAMES 60u
 
+/* The light: pi, and the anisotropy clamp and default. */
+#define VFOG_PI 3.14159265358979323846f
+#define VFOG_LIGHT_ANISOTROPY_MAX 0.95f
+#define VFOG_LIGHT_ANISOTROPY_DEFAULT 0.6f
+
 /* The debug view values. */
 #define VFOG_DEBUG_OFF 0
 #define VFOG_DEBUG_REPLICA 1
@@ -283,6 +288,55 @@ static inline void vfog_replica(const float c[3], float k, float out_s[3], float
     out_s[1] = c[1] * k;
     out_s[2] = c[2] * k;
     *out_t = 1.0f - k;
+}
+
+/* The normalised Henyey-Greenstein phase of the cosine cos_theta with anisotropy g: (1 - g * g) /
+   (4 * pi * (1 + g * g - 2 * g * cos_theta)^1.5). g is clamped to [0, VFOG_LIGHT_ANISOTROPY_MAX] and cos_theta to
+   [-1, 1], so the divisor is never zero. The shader copy is hg in vfog_inject.comp. */
+static inline float vfog_hg(float cos_theta, float g) {
+    if (!(g >= 0.0f)) g = 0.0f;
+    if (g > VFOG_LIGHT_ANISOTROPY_MAX) g = VFOG_LIGHT_ANISOTROPY_MAX;
+    float ct = cos_theta;
+    if (!(ct >= -1.0f)) ct = -1.0f;
+    if (ct > 1.0f) ct = 1.0f;
+    const float denom = 1.0f + g * g - 2.0f * g * ct;
+    return (1.0f - g * g) / (4.0f * VFOG_PI * powf(denom, 1.5f));
+}
+
+/* The cosine between the view direction and the direction to the sun. The stored vector points in the travel direction
+   of the light, so the direction to the sun is its negative. 0 for a NULL or a zero-length vector.
+   The shader copy is the cosine in vfog_inject.comp. */
+static inline float vfog_sun_cos(const float view[3], const float stored_dir[3]) {
+    if (!view || !stored_dir) return 0.0f;
+    const float vlen = sqrtf(view[0] * view[0] + view[1] * view[1] + view[2] * view[2]);
+    const float slen =
+        sqrtf(stored_dir[0] * stored_dir[0] + stored_dir[1] * stored_dir[1] + stored_dir[2] * stored_dir[2]);
+    if (!(vlen > 1e-9f) || !(slen > 1e-9f)) return 0.0f;
+    float cos = -(view[0] * stored_dir[0] + view[1] * stored_dir[1] + view[2] * stored_dir[2]) / (vlen * slen);
+    cos = cos < -1.0f ? -1.0f : (cos > 1.0f ? 1.0f : cos);
+    return cos;
+}
+
+/* The sun scale that multiplies the phase: intensity * strength, and 0 when the light is off, the strength is 0 or
+   less or not finite, the intensity is 0 or less or not finite, their product is not finite, the direction is NULL, or
+   the direction is not finite or has zero length. The shader copy is the sun scale in vfog_inject.comp. */
+static inline float vfog_sun_scale(int on, float strength, float intensity, const float stored_dir[3]) {
+    if (!on || !(strength > 0.0f) || !(intensity > 0.0f) || !stored_dir) return 0.0f;
+    if (!isfinite(strength) || !isfinite(intensity)) return 0.0f;
+    if (!isfinite(stored_dir[0]) || !isfinite(stored_dir[1]) || !isfinite(stored_dir[2])) return 0.0f;
+    const float len2 = stored_dir[0] * stored_dir[0] + stored_dir[1] * stored_dir[1] + stored_dir[2] * stored_dir[2];
+    if (!(len2 > 1e-12f)) return 0.0f;
+    const float scale = strength * intensity;
+    if (!isfinite(scale)) return 0.0f;
+    return scale;
+}
+
+/* The voxel colour: the stage-1 colour plus the sun colour times the sun scale times the phase, additive. A NULL
+   pointer changes nothing. The shader copy is the voxel colour in vfog_inject.comp. */
+static inline void vfog_light_voxel(const float c[3], const float sun_colour[3], float sun_scale, float phase,
+                                    float out[3]) {
+    if (!c || !sun_colour || !out) return;
+    for (int i = 0; i < 3; ++i) out[i] = c[i] + sun_colour[i] * sun_scale * phase;
 }
 
 /* The base-2 radical inverse of (frame % VFOG_JITTER_FRAMES) + 1: frames 0, 1, 2, 3 give 0.5, 0.25, 0.75, 0.125. */

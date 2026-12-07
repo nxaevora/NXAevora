@@ -5,6 +5,7 @@
    board formula, not from the code under test. */
 #include "nx/gpu/vk/vfog_math.h"
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -109,6 +110,80 @@ static void test_replica(void) {
     vfog_replica(c, 0.0f, s, NULL);
 }
 
+/* The normalised Henyey-Greenstein phase: 1 / (4 pi) for g 0 and ct 0, and the forward peak grows with ct for g 0.6.
+   At ct 1 the formula is (1 - g^2) / (4 pi (1 - g)^3), which reduces to (1 + g) / (4 pi (1 - g)^2). */
+static void test_hg(void) {
+    assert(fabsf(vfog_hg(0.0f, 0.0f) - 1.0f / (4.0f * VFOG_PI)) <= 1e-6f);
+    const float g = 0.6f;
+    const float forward = vfog_hg(1.0f, g);
+    const float side = vfog_hg(0.0f, g);
+    const float back = vfog_hg(-1.0f, g);
+    assert(forward > side && side > back);
+    assert(fabsf(forward - (1.0f + g) / (4.0f * VFOG_PI * (1.0f - g) * (1.0f - g))) <= 1e-6f);
+    /* g is clamped to [0, VFOG_LIGHT_ANISOTROPY_MAX] */
+    assert(close_to(vfog_hg(0.5f, 2.0f), vfog_hg(0.5f, VFOG_LIGHT_ANISOTROPY_MAX)));
+    assert(close_to(vfog_hg(0.5f, -1.0f), vfog_hg(0.5f, 0.0f)));
+    /* ct is clamped to [-1, 1] and the result stays finite */
+    assert(close_to(vfog_hg(2.0f, g), vfog_hg(1.0f, g)));
+    assert(close_to(vfog_hg(-2.0f, g), vfog_hg(-1.0f, g)));
+    assert(isfinite(vfog_hg(2.0f, g)) && isfinite(vfog_hg(-2.0f, g)));
+    /* a NaN cosine clamps to -1, as the `!(ct >= -1.0f)` branch does */
+    assert(close_to(vfog_hg(NAN, g), vfog_hg(-1.0f, g)));
+}
+
+/* The stored vector (0, -1, 0) points down, so the sun is up: a view of (0, 1, 0) looks straight at it (1) and a view of
+   (0, -1, 0) looks away (-1). A zero vector gives 0. */
+static void test_sun_cos(void) {
+    const float stored[3] = {0.0f, -1.0f, 0.0f};
+    const float at[3] = {0.0f, 1.0f, 0.0f};
+    const float away[3] = {0.0f, -1.0f, 0.0f};
+    const float zero[3] = {0.0f, 0.0f, 0.0f};
+    assert(close_to(vfog_sun_cos(at, stored), 1.0f));
+    assert(close_to(vfog_sun_cos(away, stored), -1.0f));
+    assert(close_to(vfog_sun_cos(zero, stored), 0.0f));
+    assert(close_to(vfog_sun_cos(at, NULL), 0.0f));
+    /* a zero stored vector gives 0; a non-unit stored vector is normalised */
+    assert(close_to(vfog_sun_cos(at, zero), 0.0f));
+    const float stored2[3] = {0.0f, -2.0f, 0.0f};
+    assert(close_to(vfog_sun_cos(at, stored2), 1.0f));
+    assert(close_to(vfog_sun_cos(away, stored2), -1.0f));
+}
+
+/* The sun scale is 0 when the light is off, the strength is 0, the intensity is 0 or less, the direction has zero
+   length or a NaN, strength, intensity or their product is not finite, and strength * intensity otherwise. */
+static void test_sun_scale(void) {
+    const float dir[3] = {-0.56f, -0.79f, -0.24f};
+    const float zero[3] = {0.0f, 0.0f, 0.0f};
+    const float nan_dir[3] = {NAN, 0.0f, 0.0f};
+    assert(vfog_sun_scale(0, 1.0f, 1.0f, dir) == 0.0f);
+    assert(vfog_sun_scale(1, 0.0f, 1.0f, dir) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, 0.0f, dir) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, -2.0f, dir) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, 1.0f, zero) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, 1.0f, nan_dir) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, 1.0f, NULL) == 0.0f);
+    assert(vfog_sun_scale(1, INFINITY, 1.0f, dir) == 0.0f);
+    assert(vfog_sun_scale(1, 1.0f, INFINITY, dir) == 0.0f);
+    assert(vfog_sun_scale(1, FLT_MAX, 2.0f, dir) == 0.0f);
+    assert(close_to(vfog_sun_scale(1, 1.5f, 2.0f, dir), 3.0f));
+}
+
+/* The voxel colour sum: with sun scale 0 the stage-1 colour is unchanged exactly; with scale 2 and phase 0.125 the sun
+   colour (1, 0.5, 0.25) adds (0.25, 0.125, 0.0625). */
+static void test_light_voxel(void) {
+    const float c[3] = {0.2f, 0.4f, 0.6f};
+    const float sun[3] = {1.0f, 0.5f, 0.25f};
+    float out[3];
+    vfog_light_voxel(c, sun, 0.0f, 0.75f, out);
+    for (int i = 0; i < 3; ++i) assert(out[i] == c[i]);
+    vfog_light_voxel(c, sun, 2.0f, 0.125f, out);
+    assert(close_to(out[0], 0.45f));
+    assert(close_to(out[1], 0.525f));
+    assert(close_to(out[2], 0.6625f));
+    vfog_light_voxel(NULL, sun, 1.0f, 0.0f, out);
+    vfog_light_voxel(c, NULL, 1.0f, 0.0f, out);
+    vfog_light_voxel(c, sun, 1.0f, 0.0f, NULL);
+}
 /* The debug view: 0 to 4 stay, and a value out of 0 to 4 gives 0. */
 static void test_debug_mode(void) {
     assert(vfog_debug_mode(0) == 0);
@@ -505,6 +580,10 @@ int main(void) {
     test_mute_alpha();
     test_fog_k();
     test_replica();
+    test_hg();
+    test_sun_cos();
+    test_sun_scale();
+    test_light_voxel();
     test_debug_mode();
     test_slices();
     test_slice_center();

@@ -320,7 +320,30 @@ setting Volumetric light strength
     group Volumetric fog
     float 0.0 2.0
     default 1.0
-    help How strongly the sun lights the fog. It has no effect until the volumetric light is added.
+    help How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as strong. It
+    help needs Volumetric light on.
+setting Volumetric light
+    key volumetric_light
+    group Volumetric fog
+    int 0 1
+    default 0
+    words Off|On
+    help On adds the sun's light to the fog. It needs Volumetric fog on: with the fog off there is no light.
+setting Volumetric light anisotropy
+    key volumetric_light_anisotropy
+    group Volumetric fog
+    float 0.0 0.95
+    default 0.6
+    help How much of the light goes forward toward the camera when the camera looks at the sun: 0 the light is even in
+    help all directions, 0.95 the most forward. The default is 0.6.
+setting Volumetric light debug view
+    key volumetric_light_debug_view
+    group Volumetric fog
+    int 0 1
+    default 0
+    words Off|Sun only
+    help Sun only shows the sun's light over black. It needs Volumetric light on. It wins over the volumetric fog debug
+    help view.
 
 table g_graphics_ini
 setting Render resolution

@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 // The volumetric fog, fourth unit: one invocation per froxel column writes the density volume. Each slice's distance is
-// near * (far / near)^(s / N) at the jittered slice depth s + j; the voxel is vec4(C.rgb, sigma), with sigma from the
-// game's fog factor at the two ends of the slice, a height falloff and a world-space value noise moved by the host's
-// offset. The previous volume, sampled at the reprojected coordinate, is mixed in with the history keep. The rules are
-// vfog_math.h's.
+// near * (far / near)^(s / N) at the jittered slice depth s + j; the voxel is vec4(C.rgb + the sun's in-scattered
+// light, sigma), with sigma from the game's fog factor at the two ends of the slice, a height falloff and a world-space
+// value noise moved by the host's offset. The previous volume, sampled at the reprojected coordinate, is mixed in with
+// the history keep. The rules are vfog_math.h's.
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform VfogInject {
-    vec4 c;         // bank 3 element 63: rgb fog colour, a fog alpha
-    vec4 e64;       // bank 3 element 64: x, y distance ramp; z, w height ramp
-    vec4 e19;       // bank 4 element 19: xyz the reference point
-    mat4 m;         // bank 4 elements 12-15: the four columns of M
-    vec4 viewport;  // scene viewport x, y, width, height
-    vec4 settings;  // x: density, y: height falloff, z: the floor, w: 1 when the values are valid
-    vec4 offset;    // xyz the value noise offset
-    vec4 prev_e19;  // xyz the previous reference point, w the previous far
+    vec4 c;          // bank 3 element 63: rgb fog colour, a fog alpha
+    vec4 e64;        // bank 3 element 64: x, y distance ramp; z, w height ramp
+    vec4 e19;        // bank 4 element 19: xyz the reference point
+    mat4 m;          // bank 4 elements 12-15: the four columns of M
+    vec4 viewport;   // scene viewport x, y, width, height
+    vec4 settings;   // x: density, y: height falloff, z: the floor, w: 1 when the values are valid
+    vec4 offset;     // xyz the value noise offset
+    vec4 prev_e19;   // xyz the previous reference point, w the previous far
     mat4 prev_inv_m; // the inverse of the previous M
-    vec4 history;   // x: the jitter, y: 1 when the history is valid
+    vec4 history;    // x: the jitter, y: 1 when the history is valid
+    vec4 sun_dir;    // xyz the stored sun travel direction, w the anisotropy g
+    vec4 sun_colour; // rgb the sun colour, a the sun scale (strength * intensity, gated)
 } fog;
 layout(set = 0, binding = 1, rgba16f) uniform image3D u_volume;
 layout(set = 0, binding = 2) uniform sampler3D u_history; // the previous density volume, rgb colour and a sigma
@@ -33,6 +35,8 @@ const float K_MAX = 0.999;
 const float NOISE_AMOUNT = 0.3;
 const float NOISE_SCALE = 0.05;
 const float HISTORY_KEEP = 0.9;
+const float PI = 3.14159265358979323846;
+const float LIGHT_ANISOTROPY_MAX = 0.95;
 
 // One 32-bit hash of a lattice point, as vfog_noise_hash.
 uint noise_hash(ivec3 p) {
@@ -84,6 +88,13 @@ float slice_sigma(float k0, float k1, float len, float density, float noise_fact
     return diff > 0.0 ? density * noise_factor * height_factor * diff / len : 0.0;
 }
 
+// The normalised Henyey-Greenstein phase, as vfog_hg in vfog_math.h: (1 - g * g) / (4 * pi * (1 + g * g - 2 * g * ct)^1.5).
+float hg(float cos_theta, float g) {
+    g = clamp(g, 0.0, LIGHT_ANISOTROPY_MAX);
+    float denom = 1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0);
+    return (1.0 - g * g) / (4.0 * PI * pow(denom, 1.5));
+}
+
 // The previous texture coordinate of a world point p, as vfog_reproject in vfog_math.h: ndc = clip.xy / clip.w, the
 // slice from |p - prev_e19|, and uvw = (ndc * 0.5 + 0.5, slice / SLICES). 1 when inside, else 0.
 int reproject(vec3 p, out vec3 uvw) {
@@ -114,6 +125,14 @@ void main() {
         float len = length(v);
         if (len > 1e-9) dir = v / len;
     }
+    // The sun's in-scattered light at pc, as vfog_sun_cos, vfog_hg and vfog_light_voxel in vfog_math.h. The stored
+    // vector points in the light's travel direction, so its negative faces the sun; a zero length gives no light.
+    // The view direction is dir at every slice, so these terms do not change across the slice loop.
+    vec3 sun = fog.sun_dir.xyz;
+    float sun_len = length(sun);
+    vec3 to_sun = sun_len > 1e-9 ? -sun / sun_len : vec3(0.0);
+    float ct = clamp(dot(dir, to_sun), -1.0, 1.0);
+    float phase = hg(ct, fog.sun_dir.w);
     for (int i = 0; i < SLICES; ++i) {
         // as vfog_slice_depth in vfog_math.h
         float d0 = NEAR * pow(far / NEAR, float(i) / float(SLICES));
@@ -133,7 +152,8 @@ void main() {
         float n = 1.0 + NOISE_AMOUNT * (2.0 * value_noise(pc * NOISE_SCALE + fog.offset.xyz) - 1.0);
         // as vfog_slice_sigma in vfog_math.h
         float sigma = slice_sigma(k0, k1, d1 - d0, fog.settings.x, n, hd);
-        vec4 voxel = vec4(fog.c.rgb, sigma);
+        vec3 rgb = fog.c.rgb + fog.sun_colour.rgb * fog.sun_colour.a * phase;
+        vec4 voxel = vec4(rgb, sigma);
         // as vfog_history_weight and vfog_history_blend in vfog_math.h
         vec3 uvw;
         if (fog.history.y > 0.5 && reproject(pc, uvw) != 0) voxel = mix(voxel, texture(u_history, uvw), HISTORY_KEEP);
