@@ -28,12 +28,14 @@ u64 plat_ns(void);
 #define VFOG_SCENE_BINDING 1u
 #define VFOG_VOLUME_BINDING 2u
 #define VFOG_INTEGRATED_BINDING 3u
-/* The inject's descriptor set: the scene uniform, the density volume as a storage image, and the history volume as a
-   sampled image. */
-#define VFOG_INJECT_BINDINGS 3u
+/* The inject's descriptor set: the scene uniform, the density volume as a storage image, the history volume as a
+   sampled image, and the two sun shadow maps as sampled images. */
+#define VFOG_INJECT_BINDINGS 5u
 #define VFOG_INJECT_SCENE_BINDING 0u
 #define VFOG_INJECT_VOLUME_BINDING 1u
 #define VFOG_INJECT_HISTORY_BINDING 2u
+#define VFOG_INJECT_CASCADE0_BINDING 3u
+#define VFOG_INJECT_CASCADE1_BINDING 4u
 /* The integrate's descriptor set: the density volume as a sampled image and the integrated volume as a storage image. */
 #define VFOG_INTEGRATE_BINDINGS 2u
 #define VFOG_INTEGRATE_DENSITY_BINDING 0u
@@ -42,6 +44,8 @@ u64 plat_ns(void);
 #define VFOG_INJECT_GROUP 8u
 /* The volume images' format. */
 #define VFOG_VOLUME_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+/* The injected frames between two sun shadow stats lines, as the foliage stats period. */
+#define VFOG_STAT_FRAMES 300u
 
 typedef struct {
     float c[4];       /* bank 3 element 63: rgb fog colour, a fog alpha */
@@ -79,8 +83,14 @@ typedef struct {
     float history[4];   /* x: the jitter, y: 1 when the history is valid */
     float sun_dir[4];   /* xyz the stored sun travel direction, w the anisotropy g */
     float sun_colour[4]; /* rgb the sun colour, a the sun scale (strength * intensity, gated) */
+    float cascade_m[VFOG_CASCADE_MAX][16]; /* one world-to-clip matrix a cascade, the map's depth rule folded in */
+    float cascade_a[4]; /* x: reach, y: count, z: split0, w: split1 */
+    float cascade_b[4]; /* x: split2, y: sign0, z: sign1, w: flags (bit i: cascade i has a map) */
+    float light_debug[4]; /* x: the light debug view: 0 Off, 1 Sun only, 2 Sun shadow */
+    float haze[4];        /* x: the haze sigma, 0 when the light is off or the setting is 0 */
+    float shaft[4];       /* rgb the tinted sun colour of the shaft medium, a: its sigma, 0 when the light is off */
 } VfogInject;
-_Static_assert(sizeof(VfogInject) == 288, "the volumetric fog inject uniform is 288 bytes");
+_Static_assert(sizeof(VfogInject) == 496, "the volumetric fog inject uniform is 496 bytes");
 
 /* One density volume: one host 3D image, its view and whether it has been moved to GENERAL. */
 typedef struct {
@@ -89,6 +99,22 @@ typedef struct {
     VkImageView view;
     int init;
 } VfogImage;
+
+/* One captured sun shadow map: the depth surface's address from its pass, the pass's viewport and the depth rule the
+   pass drew with. */
+typedef struct {
+    int valid;
+    uint64_t gva;
+    uint32_t w, h;   /* the host image's size, which the shader samples */
+    uint32_t gw, gh; /* the guest surface's size, for the probe */
+    VkFormat fmt;
+    int pass;     /* the draw's pass count when the map was first seen this frame */
+    uint64_t hash; /* the draw's first fragment program */
+    int zero_to_one;
+    float viewport[4]; /* x, y, width, height of the pass's Vulkan viewport (the height can be negative) */
+    float depth_translate; /* frag depth = depth_translate + depth_scale * ndc.z */
+    float depth_scale;
+} VfogMap;
 
 /* The lit draw's inputs, valid for the frame of the capture only. The surfaces' addresses are stored, not their
    Surf pointers, because a later draw can evict and free them. */
@@ -107,6 +133,11 @@ typedef struct {
     float m[16];
     float floor_value;
     float viewport[4];
+    float cascade_m[VFOG_CASCADE_MAX][16]; /* bank 5: one world-to-clip matrix a cascade */
+    float cascade_reach;
+    int cascade_count;
+    float cascade_split[VFOG_CASCADE_SPLITS];
+    int cascade_ok; /* bank 5 was read this frame */
 } VfogLit;
 
 /* The values of one probe line. */
@@ -120,6 +151,17 @@ typedef struct {
     float floor_value;
     uint64_t hash;
     uint32_t frame;
+    float cascade_reach;
+    int cascade_count;
+    float cascade_split[VFOG_CASCADE_SPLITS];
+    VfogMap maps[VFOG_CASCADE_MAX];
+    float cascade_uv[VFOG_CASCADE_MAX][2];
+    float cascade_depth[VFOG_CASCADE_MAX];
+    int cascade_sign[VFOG_CASCADE_MAX];
+    int bank5; /* bank 5 was read at the lit draw */
+    int bad;   /* the sun shadow was off this frame at the fill (a map with two transforms, or a third map) */
+    uint32_t sun_diff;      /* later lit draws in the frame with another sun */
+    uint64_t sun_diff_hash; /* the last such draw's first fragment program */
 } VfogLog;
 
 /* Why a line is written, at most once for each cause in the run. */
@@ -135,6 +177,9 @@ enum {
     VFOG_SAY_VIEW,
     VFOG_SAY_SET,
     VFOG_SAY_INVERSE,
+    VFOG_SAY_BANK5,
+    VFOG_SAY_CASCADE_DUP,
+    VFOG_SAY_CASCADE_THIRD,
     VFOG_SAY_COUNT
 };
 
@@ -156,6 +201,16 @@ static struct {
     uint32_t log_frame;
     int log_pending;
     int diff_said;
+    VfogMap map[VFOG_CASCADE_MAX]; /* the sun shadow maps given to the shader this frame, in first-sight order */
+    VfogMap frame_map[VFOG_CASCADE_MAX]; /* the maps the sun shadow passes drew for this frame */
+    VfogMap last_map[VFOG_CASCADE_MAX];  /* the last complete set a frame drew, for a frame that missed the capture */
+    int cascade_bad;               /* two passes shared a map or a third came: the sun shadow is off this frame */
+    uint32_t sun_diff;             /* later lit draws this frame with another sun */
+    uint64_t sun_diff_hash;        /* the last such draw's first fragment program */
+    uint32_t stat_frames;          /* injected frames in the stats period */
+    uint32_t stat_on;              /* injected frames in the stats period with a map (flags not 0) */
+    uint32_t stat_off;             /* injected frames in the stats period with flags 0 */
+    int stat_view[VFOG_CASCADE_MAX]; /* the last stats line: 1 when the binding is the captured map, 0 the fallback */
     VkSampler sampler;
     VkSampler volume_sampler;
     VkDescriptorSetLayout dsl;
@@ -175,7 +230,8 @@ static struct {
     float prev_far;
     float prev_dir[3];
     int light_on;          /* volumetric_light of this frame */
-    int light_debug;       /* volumetric_light_debug_view of this frame, 0 or 1 */
+    int light_debug;       /* volumetric_light_debug_view of this frame, held to [0, 2]: 0 Off, 1 Sun only, 2 Sun shadow */
+    float haze_sigma;      /* the haze's extinction of this frame, 0 while the light is off */
     int cut_valid;
     uint32_t cut_frame;
     VkDescriptorSetLayout dsl_inject;
@@ -213,6 +269,10 @@ static const char* vfog_say_text(int cause) {
         case VFOG_SAY_VIEW: return "a surface view could not be made";
         case VFOG_SAY_SET: return "the descriptor set or its uniform buffer could not be made";
         case VFOG_SAY_INVERSE: return "the previous M has no inverse; the fog history is dropped";
+        case VFOG_SAY_BANK5: return "fragment bank 5 is missing or shorter than 128 bytes; the sun shadow is off";
+        case VFOG_SAY_CASCADE_DUP:
+            return "one sun shadow depth map came with two viewports or depth rules; the sun shadow is off this frame";
+        case VFOG_SAY_CASCADE_THIRD: return "a third sun shadow depth map came; the sun shadow is off this frame";
         default: return "the cause is not known";
     }
 }
@@ -264,6 +324,131 @@ static int vfog_differs4(const float* now, const float* was) {
     return 0;
 }
 
+/* 1 when one of the three values differs from the captured one by more than VFOG_LOG_DELTA. */
+static int vfog_log_changed3(const float* now, const float* was) {
+    for (int i = 0; i < 3; ++i)
+        if (fabsf(now[i] - was[i]) > VFOG_LOG_DELTA) return 1;
+    return 0;
+}
+
+/* Clears every sun shadow record, the last complete set too; called at a renderer reset. */
+static void vfog_maps_clear(void) {
+    memset(g_vfog.frame_map, 0, sizeof g_vfog.frame_map);
+    memset(g_vfog.map, 0, sizeof g_vfog.map);
+    memset(g_vfog.last_map, 0, sizeof g_vfog.last_map);
+    g_vfog.cascade_bad = 0;
+    g_vfog.sun_diff = 0;
+    g_vfog.sun_diff_hash = 0;
+}
+
+/* Ends a frame's sun shadow maps: each slot that the frame drew becomes that slot's last map, then the frame's
+   records and counts are cleared. A frame with a bad capture keeps the older last set. */
+static void vfog_maps_end_frame(void) {
+    if (!g_vfog.cascade_bad) {
+        for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+            if (g_vfog.frame_map[i].valid) g_vfog.last_map[i] = g_vfog.frame_map[i];
+    }
+    memset(g_vfog.frame_map, 0, sizeof g_vfog.frame_map);
+    memset(g_vfog.map, 0, sizeof g_vfog.map);
+    g_vfog.cascade_bad = 0;
+    g_vfog.sun_diff = 0;
+    g_vfog.sun_diff_hash = 0;
+}
+
+/* The maps given to the shader this frame: the frame's own capture, with a slot that this frame did not draw filled
+   from the last complete set. The game's map stays valid when its pass came after the lit draw or not at all. */
+static void vfog_maps_select(void) {
+    memcpy(g_vfog.map, g_vfog.frame_map, sizeof g_vfog.map);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (g_vfog.map[i].valid || !g_vfog.last_map[i].valid) continue;
+        int dup = 0;
+        for (int j = 0; j < VFOG_CASCADE_MAX; ++j)
+            if (g_vfog.map[j].valid && g_vfog.map[j].gva == g_vfog.last_map[i].gva) {
+                dup = 1;
+                break;
+            }
+        if (!dup) g_vfog.map[i] = g_vfog.last_map[i];
+    }
+}
+
+/* One sun shadow pass's depth map as the pass draws it: the surface, its sizes, the pass viewport and the depth rule. */
+static VfogMap vfog_map_from_pass(const GpuChannel* ch, const Surf* zt, int pass, uint64_t hash) {
+    VfogMap map;
+    memset(&map, 0, sizeof map);
+    map.valid = 1;
+    map.gva = zt->gva;
+    /* the shader samples the host image, so the fold uses the host size (sw, sh); gw and gh keep the guest size */
+    map.w = zt->sw;
+    map.h = zt->sh;
+    map.gw = zt->w;
+    map.gh = zt->h;
+    map.fmt = zt->f.vk;
+    map.pass = pass;
+    map.hash = hash;
+    map.zero_to_one = (int)(ch->r3d[0x35F] & 1);
+    /* as vk_render_viewport gives the pass's Vulkan viewport (render.c): the x and y transform maps the clip to the
+       map texel, and zero to one leaves the translated z alone while minus one to one halves z + 1 first */
+    const VkViewport v = vk_render_viewport(ch->r3d);
+    map.viewport[0] = v.x;
+    map.viewport[1] = v.y;
+    map.viewport[2] = v.width;
+    map.viewport[3] = v.height;
+    if (map.zero_to_one) {
+        map.depth_translate = v.minDepth;
+        map.depth_scale = v.maxDepth - v.minDepth;
+    } else {
+        map.depth_translate = (v.minDepth + v.maxDepth) * 0.5f;
+        map.depth_scale = (v.maxDepth - v.minDepth) * 0.5f;
+    }
+    return map;
+}
+
+/* 1 when two draws put the same transform on one map: the same sizes, viewport and depth rule. */
+static int vfog_map_same_transform(const VfogMap* a, const VfogMap* b) {
+    return a->w == b->w && a->h == b->h && a->zero_to_one == b->zero_to_one &&
+           memcmp(a->viewport, b->viewport, sizeof a->viewport) == 0 && a->depth_translate == b->depth_translate &&
+           a->depth_scale == b->depth_scale;
+}
+
+/* Captures one sun shadow pass's depth map, in the order of first sight this frame. The game draws one map with both
+   shadow programs, and a pass split can cut its draws: a repeated map with the same transform keeps its first record.
+   A repeated map with another transform (the map holds two cascades) or a third distinct map turns the sun shadow off
+   for this frame, with one line. */
+static void vfog_map_capture(GpuChannel* ch, Surf* zt, int pass, uint64_t hash) {
+    if (!ch || !zt) return;
+    const VfogMap map = vfog_map_from_pass(ch, zt, pass, hash);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (!g_vfog.frame_map[i].valid || g_vfog.frame_map[i].gva != zt->gva) continue;
+        if (!vfog_map_same_transform(&g_vfog.frame_map[i], &map)) {
+            g_vfog.cascade_bad = 1;
+            vfog_say(VFOG_SAY_CASCADE_DUP);
+        }
+        return;
+    }
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (g_vfog.frame_map[i].valid) continue;
+        g_vfog.frame_map[i] = map;
+        return;
+    }
+    g_vfog.cascade_bad = 1;
+    vfog_say(VFOG_SAY_CASCADE_THIRD);
+}
+
+/* Cascade i's matrix with its map's depth rule and viewport folded in, and the compare sign from the sun. 1 when the
+   bank 5 matrix and the map are there; 0 and no change otherwise. */
+static int vfog_cascade_matrix(const VfogLit* lit, int i, float out[16], int* sign) {
+    if (!lit || !out || !sign) return 0;
+    *sign = 0;
+    if (i < 0 || i >= VFOG_CASCADE_MAX || !lit->cascade_ok) return 0;
+    const VfogMap* map = &g_vfog.map[i];
+    if (!map->valid) return 0;
+    if (!vfog_cascade_fold(lit->cascade_m[i], map->viewport, map->w, map->h, map->depth_translate,
+                           map->depth_scale, out))
+        return 0;
+    *sign = vfog_cascade_depth_sign(out, lit->e19, lit->sun_dir);
+    return 1;
+}
+
 /* Fills a probe line from a capture, with the frame that started it. */
 static void vfog_log_fill(VfogLog* out, const VfogLit* lit) {
     memcpy(out->c, lit->c, sizeof out->c);
@@ -275,6 +460,27 @@ static void vfog_log_fill(VfogLog* out, const VfogLit* lit) {
     out->floor_value = lit->floor_value;
     out->hash = lit->hash;
     out->frame = g_vk_present;
+    out->cascade_reach = lit->cascade_reach;
+    out->cascade_count = lit->cascade_count;
+    memcpy(out->cascade_split, lit->cascade_split, sizeof out->cascade_split);
+    out->bank5 = lit->cascade_ok;
+    out->bad = g_vfog.cascade_bad;
+    memcpy(out->maps, g_vfog.map, sizeof out->maps);
+    out->sun_diff = g_vfog.sun_diff;
+    out->sun_diff_hash = g_vfog.sun_diff_hash;
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        out->cascade_sign[i] = 0;
+        out->cascade_uv[i][0] = 0.0f;
+        out->cascade_uv[i][1] = 0.0f;
+        out->cascade_depth[i] = 0.0f;
+        float m[16];
+        if (!vfog_cascade_matrix(lit, i, m, &out->cascade_sign[i])) continue;
+        float uv[2], depth;
+        if (!vfog_cascade_project(m, lit->e19, uv, &depth)) continue;
+        out->cascade_uv[i][0] = uv[0];
+        out->cascade_uv[i][1] = uv[1];
+        out->cascade_depth[i] = depth;
+    }
 }
 
 /* The probe line, at the first valid capture and then when C, e64 or the floor moved by more than the delta from the
@@ -309,14 +515,47 @@ static void vfog_probe(void) {
         (double)g_vfog.printed.sun[1], (double)g_vfog.printed.sun[2], (double)g_vfog.printed.intensity,
         (double)g_vfog.printed.sun_colour[0], (double)g_vfog.printed.sun_colour[1],
         (double)g_vfog.printed.sun_colour[2], (double)g_vfog.printed.floor_value);
+    {
+        const VfogLog* p = &g_vfog.printed;
+        const int nmaps = (p->maps[0].valid ? 1 : 0) + (p->maps[1].valid ? 1 : 0);
+        LOG("vfog: cascades count=%d bank5=%d bad=%d reach=%g splits=(%g,%g,%g) maps=%d m0=(%llx %ux%u host %ux%u fmt=%d) "
+            "m1=(%llx %ux%u host %ux%u fmt=%d) v0=(%g,%g,%g,%g) v1=(%g,%g,%g,%g) c0=(uv %g,%g depth %g sign %d) "
+            "c1=(uv %g,%g depth %g sign %d) sun_diff=%u last=%016llx\n",
+            p->cascade_count, p->bank5, p->bad, (double)p->cascade_reach, (double)p->cascade_split[0],
+            (double)p->cascade_split[1], (double)p->cascade_split[2], nmaps,
+            (unsigned long long)p->maps[0].gva, p->maps[0].gw, p->maps[0].gh, p->maps[0].w, p->maps[0].h,
+            (int)p->maps[0].fmt,
+            (unsigned long long)p->maps[1].gva, p->maps[1].gw, p->maps[1].gh, p->maps[1].w, p->maps[1].h,
+            (int)p->maps[1].fmt,
+            (double)p->maps[0].viewport[0], (double)p->maps[0].viewport[1], (double)p->maps[0].viewport[2],
+            (double)p->maps[0].viewport[3], (double)p->maps[1].viewport[0], (double)p->maps[1].viewport[1],
+            (double)p->maps[1].viewport[2], (double)p->maps[1].viewport[3], (double)p->cascade_uv[0][0],
+            (double)p->cascade_uv[0][1], (double)p->cascade_depth[0], p->cascade_sign[0],
+            (double)p->cascade_uv[1][0], (double)p->cascade_uv[1][1], (double)p->cascade_depth[1],
+            p->cascade_sign[1], p->sun_diff, (unsigned long long)p->sun_diff_hash);
+    }
 }
 
-/* One line, once in the run, when a later lighting draw of the same frame has another C or e64. */
-static void vfog_compare_draw(GpuChannel* ch) {
-    if (!ch || g_vfog.diff_said) return;
+/* One line, once in the run, when a later lighting draw of the same frame has another C or e64. It also counts the
+   later lit draws whose sun direction differs from the captured one, for the probe. */
+static void vfog_compare_draw(GpuChannel* ch, uint64_t hash) {
+    if (!ch) return;
     const u64 bank3 = ch->cbind[ST_FS][3];
     const u32 size3 = ch->cbind_size[ST_FS][3];
     if (!bank3 || !vfog_bank3_mute_ok(size3)) return;
+    if (vfog_bank3_capture_ok(size3)) {
+        float sun[3];
+        for (int i = 0; i < 3; ++i) sun[i] = vfog_f32(bank3 + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
+        if (vfog_log_changed3(sun, g_vfog.lit.sun_dir)) {
+            g_vfog.sun_diff++;
+            g_vfog.sun_diff_hash = hash;
+            if (g_vfog.log_pending && g_vfog.pending.frame == g_vk_present) {
+                g_vfog.pending.sun_diff++;
+                g_vfog.pending.sun_diff_hash = hash;
+            }
+        }
+    }
+    if (g_vfog.diff_said) return;
     float c[4], e64[4];
     for (int i = 0; i < 4; ++i) {
         c[i] = vfog_f32(bank3 + VFOG_C_OFFSET + 4u * (u64)i);
@@ -371,6 +610,25 @@ static void vfog_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n
     for (int col = 0; col < 4; ++col)
         for (int row = 0; row < 4; ++row)
             lit.m[4 * col + row] = vfog_f32(bank4 + VFOG_M_OFFSET + 16u * (u64)col + 4u * (u64)row);
+    lit.cascade_reach = vfog_f32(bank3 + VFOG_CASCADE_REACH_OFFSET);
+    const float count_f = vfog_f32(bank3 + VFOG_CASCADE_COUNT_OFFSET);
+    lit.cascade_count = isfinite(count_f) && count_f >= 0.0f && count_f < 1e6f ? (int)count_f : 0;
+    lit.cascade_split[0] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT0_OFFSET);
+    lit.cascade_split[1] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT1_OFFSET);
+    lit.cascade_split[2] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT2_OFFSET);
+    const u64 bank5 = ch->cbind[ST_FS][5];
+    const u32 size5 = ch->cbind_size[ST_FS][5];
+    if (!bank5 || !vfog_bank5_capture_ok(size5)) {
+        vfog_say(VFOG_SAY_BANK5);
+        lit.cascade_ok = 0;
+    } else {
+        for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+            for (int col = 0; col < 4; ++col)
+                for (int row = 0; row < 4; ++row)
+                    lit.cascade_m[i][4 * col + row] =
+                        vfog_f32(bank5 + (u64)VFOG_CASCADE_M_STRIDE * (u64)i + 16u * (u64)col + 4u * (u64)row);
+        lit.cascade_ok = 1;
+    }
     lit.floor_value = vfog_f32(bank1 + VFOG_FLOOR_OFFSET);
     const VkViewport v = vk_render_viewport(ch->r3d);
     lit.viewport[0] = v.x;
@@ -384,6 +642,7 @@ static void vfog_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n
     g_vfog.lit = lit;
     g_vfog.captured = 1;
     g_vfog.have_lit = 1;
+    vfog_maps_select();
     vfog_probe();
 }
 
@@ -483,13 +742,17 @@ static int vfog_image_ensure(void) {
     return 1;
 }
 
-/* The inject's set layout: the scene uniform, the density volume as a storage image and the history as a sampled
-   image. */
+/* The inject's set layout: the scene uniform, the density volume as a storage image, the history as a sampled image,
+   and the two sun shadow maps as sampled images. */
 static VkDescriptorSetLayout vfog_inject_dsl_make(void) {
     const VkDescriptorSetLayoutBinding b[VFOG_INJECT_BINDINGS] = {
         {VFOG_INJECT_SCENE_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {VFOG_INJECT_VOLUME_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {VFOG_INJECT_HISTORY_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+         NULL},
+        {VFOG_INJECT_CASCADE0_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+         NULL},
+        {VFOG_INJECT_CASCADE1_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
          NULL}};
     VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                           .bindingCount = VFOG_INJECT_BINDINGS,
@@ -803,6 +1066,23 @@ static void vfog_log_cut(float dist, float angle) {
     LOG("vfog: fog history cut: distance=%g angle=%g\n", (double)dist, (double)angle);
 }
 
+/* Counts one injected frame's sun shadow, and writes one line each VFOG_STAT_FRAMES frames: the maps, the flags given
+   to the shader, the view of each binding, and how many frames of the period had the shadow on and off. */
+static void vfog_shadow_stats(int flags, const int captured[VFOG_CASCADE_MAX]) {
+    g_vfog.stat_frames++;
+    g_vfog.stat_on += flags != 0;
+    g_vfog.stat_off += flags == 0;
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) g_vfog.stat_view[i] = captured[i];
+    if (g_vfog.stat_frames < VFOG_STAT_FRAMES) return;
+    const int maps = (g_vfog.map[0].valid ? 1 : 0) + (g_vfog.map[1].valid ? 1 : 0);
+    LOG("vfog: shadow stats frames=%u on=%u off=%u maps=%d flags=0x%x view0=%s view1=%s\n", g_vfog.stat_frames,
+        g_vfog.stat_on, g_vfog.stat_off, maps, (unsigned)flags, g_vfog.stat_view[0] ? "map" : "fallback",
+        g_vfog.stat_view[1] ? "map" : "fallback");
+    g_vfog.stat_frames = 0;
+    g_vfog.stat_on = 0;
+    g_vfog.stat_off = 0;
+}
+
 /* The inject's dispatch: one invocation per froxel column writes all 64 slices of image frame & 1, mixes the previous
    image at the reprojected coordinate, then a barrier makes the writes a compute and fragment sampled read. The caller
    ended the game's pass. */
@@ -827,7 +1107,8 @@ static int vfog_inject_record(void) {
         vfog_say(VFOG_SAY_SET);
         return 0;
     }
-    float density, falloff, saturation, temperature, brightness, light, anisotropy;
+    float density, falloff, saturation, temperature, brightness, light, anisotropy, haze;
+    float shaft_density, shaft_saturation;
     __atomic_load((const float*)&g_settings.volumetric_fog_density, &density, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_height_falloff, &falloff, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_fog_saturation, &saturation, __ATOMIC_RELAXED);
@@ -835,6 +1116,9 @@ static int vfog_inject_record(void) {
     __atomic_load((const float*)&g_settings.volumetric_fog_brightness, &brightness, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
     __atomic_load((const float*)&g_settings.volumetric_light_anisotropy, &anisotropy, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_haze, &haze, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_density, &shaft_density, __ATOMIC_RELAXED);
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_saturation, &shaft_saturation, __ATOMIC_RELAXED);
 
     const u64 now = plat_ns();
     if (!g_vfog.clock_started) {
@@ -869,13 +1153,60 @@ static int vfog_inject_record(void) {
         }
     }
 
+    /* The sun shadow maps of this frame: a map is used only when its surface still exists at its captured shape and a
+       view can be made; a missing map binds a depth fallback and its flag stays 0. */
+    int shadow_setting, shadows_setting;
+    __atomic_load((const int*)&g_settings.volumetric_light_shadow, &shadow_setting, __ATOMIC_RELAXED);
+    __atomic_load((const int*)&g_settings.shadows, &shadows_setting, __ATOMIC_RELAXED);
+    const int shadow_on = g_vfog.light_on && shadow_setting && shadows_setting && g_vfog.captured &&
+                          g_vfog.lit.cascade_ok && !g_vfog.cascade_bad;
+    const VkComponentMapping identity = {0};
+    VkImageView cascade_view[VFOG_CASCADE_MAX] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    Surf* cascade_surf[VFOG_CASCADE_MAX] = {NULL, NULL};
+    int cascade_ok[VFOG_CASCADE_MAX] = {0, 0};
+    int cascade_flags = 0;
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (!shadow_on || !g_vfog.map[i].valid) continue;
+        Surf* map_surf = vk_rt_find(g_vfog.map[i].gva);
+        if (!map_surf || map_surf->sw != g_vfog.map[i].w || map_surf->sh != g_vfog.map[i].h ||
+            map_surf->f.vk != g_vfog.map[i].fmt)
+            continue;
+        VkImageView view = vk_tex_view(map_surf, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
+        if (!view) continue;
+        cascade_view[i] = view;
+        cascade_surf[i] = map_surf;
+        cascade_ok[i] = 1;
+        cascade_flags |= i == 0 ? VFOG_CASCADE_FLAG_MAP0 : VFOG_CASCADE_FLAG_MAP1;
+    }
+    VkImageView cascade_fallback = vk_null_view(VK_IMAGE_VIEW_TYPE_2D, 3);
+    if (!cascade_fallback) cascade_fallback = vk_null_view(VK_IMAGE_VIEW_TYPE_2D, 0);
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+        if (!cascade_view[i]) cascade_view[i] = cascade_fallback;
+        if (!cascade_view[i]) {
+            vfog_say(VFOG_SAY_VIEW);
+            return 0;
+        }
+    }
+    vfog_shadow_stats(cascade_flags, cascade_ok);
+
     VfogInject uniform;
     memset(&uniform, 0, sizeof uniform);
-    float tinted[3];
+    float tinted[3], shaft_tinted[3];
     vfog_tint(g_vfog.lit.c, saturation, temperature, brightness, tinted);
-    /* The sun-only view keeps the sun light and drops the fog colour, so the picture is the light over black. */
-    const int sun_only = g_vfog.light_on && g_vfog.light_debug;
+    vfog_tint(g_vfog.lit.sun_colour, shaft_saturation, 0.0f, 1.0f, shaft_tinted);
+    /* The sun-only view drops the fog colour; the game fog keeps its sigma, so its sun in-scatter and extinction
+       stay, with the haze and the shaft medium. */
+    const int sun_only = g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY;
     const float sun_scale = vfog_sun_scale(g_vfog.light_on, light, g_vfog.lit.sun_intensity, g_vfog.lit.sun_dir);
+    /* The haze scatters only the sun light and is off with the light; it is constant over the whole volume. */
+    const float haze_sigma = vfog_haze_sigma(g_vfog.light_on ? haze : 0.0f);
+    g_vfog.haze_sigma = haze_sigma;
+    /* The shaft medium scatters only the sun light with its own tinted colour and density, off with the light. */
+    const float shaft_sigma = vfog_shaft_sigma(g_vfog.light_on ? shaft_density : 0.0f);
+    /* The Sun shadow view makes the shader write the cascade visibility and the phase in the volume. */
+    uniform.light_debug[0] = (float)(g_vfog.light_on ? g_vfog.light_debug : 0);
+    uniform.haze[0] = haze_sigma;
+    uniform.shaft[3] = shaft_sigma;
     uniform.c[0] = sun_only ? 0.0f : tinted[0];
     uniform.c[1] = sun_only ? 0.0f : tinted[1];
     uniform.c[2] = sun_only ? 0.0f : tinted[2];
@@ -895,6 +1226,7 @@ static int vfog_inject_record(void) {
         uniform.sun_dir[i] = sun_scale > 0.0f ? g_vfog.lit.sun_dir[i] : 0.0f;
         uniform.sun_colour[i] =
             sun_scale > 0.0f && isfinite(g_vfog.lit.sun_colour[i]) ? g_vfog.lit.sun_colour[i] : 0.0f;
+        uniform.shaft[i] = sun_scale > 0.0f && isfinite(shaft_tinted[i]) ? shaft_tinted[i] : 0.0f;
     }
     uniform.sun_dir[3] = anisotropy;
     uniform.sun_colour[3] = sun_scale;
@@ -902,11 +1234,30 @@ static int vfog_inject_record(void) {
     memcpy(uniform.prev_inv_m, prev_inv, sizeof uniform.prev_inv_m);
     uniform.history[0] = vfog_jitter(frame);
     uniform.history[1] = have ? 1.0f : 0.0f;
+    if (shadow_on && cascade_flags) {
+        for (int i = 0; i < VFOG_CASCADE_MAX; ++i) {
+            int sign = 0;
+            float m[16];
+            if (!cascade_ok[i] || !vfog_cascade_matrix(&g_vfog.lit, i, m, &sign)) continue;
+            memcpy(uniform.cascade_m[i], m, sizeof m);
+            uniform.cascade_b[1 + i] = (float)sign;
+        }
+        uniform.cascade_a[0] = g_vfog.lit.cascade_reach;
+        uniform.cascade_a[1] = (float)g_vfog.lit.cascade_count;
+        uniform.cascade_a[2] = g_vfog.lit.cascade_split[0];
+        uniform.cascade_a[3] = g_vfog.lit.cascade_split[1];
+        uniform.cascade_b[0] = g_vfog.lit.cascade_split[2];
+        uniform.cascade_b[3] = (float)cascade_flags;
+    }
     memcpy(scene_bytes, &uniform, sizeof uniform);
     vfog_set_write_ubo(set, VFOG_INJECT_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
     vfog_set_write_storage(set, VFOG_INJECT_VOLUME_BINDING, current->view);
     vfog_set_write_sampled(set, VFOG_INJECT_HISTORY_BINDING, g_vfog.volume_sampler, history->view,
                            VK_IMAGE_LAYOUT_GENERAL);
+    vfog_set_write_sampled(set, VFOG_INJECT_CASCADE0_BINDING, g_vfog.sampler, cascade_view[0],
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vfog_set_write_sampled(set, VFOG_INJECT_CASCADE1_BINDING, g_vfog.sampler, cascade_view[1],
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkCommandBuffer cb = vk_cmd();
     if (!current->init) {
         vfog_density_storage(cb, current);
@@ -916,6 +1267,11 @@ static int vfog_inject_record(void) {
         vfog_density_storage(cb, history);
         history->init = 1;
     }
+    /* the sun shadow maps' last writes are visible to this frame's sampled read */
+    for (int i = 0; i < VFOG_CASCADE_MAX; ++i)
+        if (cascade_ok[i] && cascade_surf[i])
+            vk_surf_use(cb, cascade_surf[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     /* image cur was read before as the history and the integrate input (compute) and by the Density view (fragment):
        those reads end before this write */
     vk_barrier(cb, current->img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1021,6 +1377,8 @@ static int vfog_record(Surf* scene, Surf* depth, int debug) {
     memcpy(uniform.viewport, g_vfog.lit.viewport, sizeof uniform.viewport);
     uniform.floorv[0] = g_vfog.lit.floor_value;
     uniform.floorv[1] = 1.0f;
+    /* the Density view removes the haze to show the game fog only */
+    uniform.floorv[2] = g_vfog.haze_sigma;
     memcpy(scene_bytes, &uniform, sizeof uniform);
     vfog_set_write_sampled(set, VFOG_SAMPLER_BINDING, g_vfog.sampler, depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     vfog_set_write_ubo(set, VFOG_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
@@ -1099,6 +1457,7 @@ void vk_vfog_free(void) {
     g_vfog.ran_frame = 0;
     g_vfog.last_pass = (AoPassKey){0};
     g_vfog.pass_count = 0;
+    vfog_maps_clear();
 }
 
 void vk_vfog_present(void) {
@@ -1111,6 +1470,7 @@ void vk_vfog_present(void) {
     g_vfog.ran_frame = 0;
     g_vfog.last_pass = (AoPassKey){0};
     g_vfog.pass_count = 0;
+    vfog_maps_end_frame();
 }
 
 /* The host copy of fragment bank 3 with C.a set to 0. Refused, with one line for each cause, when the bank is missing
@@ -1151,6 +1511,7 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
         g_vfog.captured = 0;
         g_vfog.have_lit = 0;
         g_vfog.ran_frame = 0;
+        vfog_maps_end_frame();
         return;
     }
     if (!g_vfog.frame_valid || g_vfog.frame != g_vk_present) {
@@ -1162,20 +1523,28 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
         g_vfog.ran_frame = 0;
         g_vfog.last_pass = (AoPassKey){0};
         g_vfog.pass_count = 0;
+        vfog_maps_end_frame();
         g_vfog.light_on = __atomic_load_n(&g_settings.volumetric_light, __ATOMIC_RELAXED) != 0;
-        g_vfog.light_debug = __atomic_load_n(&g_settings.volumetric_light_debug_view, __ATOMIC_RELAXED) != 0;
+        const int light_debug =
+            vfog_light_debug(__atomic_load_n(&g_settings.volumetric_light_debug_view, __ATOMIC_RELAXED));
+        /* A change of the light debug view drops the history so its values are not blended into the volume. The fog
+           debug view changes only the apply, not the density volume, so it does not drop the history. */
+        if (light_debug != g_vfog.light_debug) g_vfog.have_history = 0;
+        g_vfog.light_debug = light_debug;
     }
     const int pass = vfog_pass(rt, n, zt);
     Surf* scene = (rt && n) ? rt[0] : NULL;
     int debug = vfog_debug_mode(__atomic_load_n(&g_settings.volumetric_fog_debug_view, __ATOMIC_RELAXED));
-    /* Sun only wins over the fog debug view, and only while the light and the fog run. */
-    if (g_vfog.light_on && g_vfog.light_debug) debug = VFOG_DEBUG_FOG_ONLY;
+    /* Sun only and Sun shadow win over the fog debug view, and only while the light and the fog run. */
+    if (g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY) debug = VFOG_DEBUG_FOG_ONLY;
+    else if (g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_SHADOW) debug = VFOG_DEBUG_SUN_SHADOW;
+    if (fs0 && vfog_shadow_program(fs0->hash) && zt) vfog_map_capture(ch, zt, pass, fs0->hash);
     if (fs0 && vfog_lit_program(fs0->hash) && scene && zt) {
         if (!g_vfog.tried) {
             g_vfog.tried = 1;
             vfog_capture(ch, fs0, rt, n, zt, pass);
         } else if (g_vfog.captured) {
-            vfog_compare_draw(ch);
+            vfog_compare_draw(ch, fs0->hash);
         }
     }
     if (g_vfog.have_lit && !g_vfog.ran_frame) {

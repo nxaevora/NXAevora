@@ -16,6 +16,13 @@
 #define VFOG_LIT_HASH_C UINT64_C(0xe02c1a109a77fac4)
 #define VFOG_LIT_HASH_D UINT64_C(0xf4d83b716644640f)
 
+/* The first fragment programs of the game's sun shadow passes, from the board: D32 maps before the lit draws. */
+#define VFOG_SHADOW_HASH_A UINT64_C(0xB75440CCA42D33F5)
+#define VFOG_SHADOW_HASH_B UINT64_C(0x815803708190E019)
+
+/* The most sun shadow cascades this pass reads. */
+#define VFOG_CASCADE_MAX 2
+
 /* The fragment bank sizes the capture needs: bank 3 keeps C, e64, e121 and the sun at +2396, bank 4 the world matrix
    and e19 at +304, and bank 1 the floor at +32. */
 #define VFOG_BANK3_CAPTURE_MIN 2400u
@@ -36,6 +43,24 @@
 #define VFOG_M_OFFSET 192u         /* bank 4 elements 12-15: the four columns of M */
 #define VFOG_FLOOR_OFFSET 32u      /* bank 1 element 2.x: the small floor of both normalisers */
 
+/* The sun shadow cascades, from the board: bank 3 reach, count and the three split ratios, and fragment bank 5 one
+   64-byte world-to-clip matrix a cascade. */
+#define VFOG_CASCADE_REACH_OFFSET 0x650u
+#define VFOG_CASCADE_COUNT_OFFSET 0x65Cu
+#define VFOG_CASCADE_SPLIT0_OFFSET 0x660u
+#define VFOG_CASCADE_SPLIT1_OFFSET 0x664u
+#define VFOG_CASCADE_SPLIT2_OFFSET 0x668u
+#define VFOG_CASCADE_SPLITS 3
+#define VFOG_CASCADE_M_STRIDE 64u /* bytes from one cascade's matrix to the next in bank 5 */
+#define VFOG_CASCADE_BANK5_MIN (VFOG_CASCADE_MAX * VFOG_CASCADE_M_STRIDE)
+
+/* The cascade compare: the start depth bias (a named start value), the step toward the sun that gives the depth sign,
+   and the map flags of the uniform. */
+#define VFOG_CASCADE_BIAS 0.002f
+#define VFOG_CASCADE_SIGN_STEP 1.0f
+#define VFOG_CASCADE_FLAG_MAP0 0x1u
+#define VFOG_CASCADE_FLAG_MAP1 0x2u
+
 /* The probe line: a value change above this absolute delta, and the least frames between two lines. */
 #define VFOG_LOG_DELTA 1e-3f
 #define VFOG_LOG_FRAMES 60u
@@ -45,12 +70,35 @@
 #define VFOG_LIGHT_ANISOTROPY_MAX 0.95f
 #define VFOG_LIGHT_ANISOTROPY_DEFAULT 0.6f
 
+/* The haze: the distance over which the setting removes its fraction, and the largest accepted setting. */
+#define VFOG_HAZE_REFERENCE 100.0f
+#define VFOG_HAZE_MAX 0.5f
+
+/* The two-lobe sun phase: the forward lobe's weight and the wide lobe's anisotropy. */
+#define VFOG_LIGHT_PHASE_WEIGHT 0.75f
+#define VFOG_LIGHT_PHASE_G2 0.1f
+/* The shaft medium: the largest density per metre, and the fraction of the lit value a shadowed froxel keeps. */
+#define VFOG_SHAFT_DENSITY_MAX 0.03f
+#define VFOG_SHAFT_SHADOW_FLOOR 0.1f
+/* The optical depth sigma * len below which the integrate step uses the series of its emission weight. */
+#define VFOG_INTEGRATE_SMALL_OPTICAL 1e-4f
+/* The largest value an rgba16f texture holds, used to clamp the integrated S before the store. */
+#define VFOG_HALF_FLOAT_MAX 65504.0f
+
 /* The debug view values. */
 #define VFOG_DEBUG_OFF 0
 #define VFOG_DEBUG_REPLICA 1
 #define VFOG_DEBUG_FLAT 2
 #define VFOG_DEBUG_DENSITY 3
 #define VFOG_DEBUG_FOG_ONLY 4
+/* The light debug view's Sun shadow: the cascade visibility in red and the HG phase in green, a value of the light
+   debug setting, not of the fog debug setting. */
+#define VFOG_DEBUG_SUN_SHADOW 5
+/* The light debug setting: 0 Off, 1 Sun only, 2 Sun shadow, and its largest value. */
+#define VFOG_LIGHT_DEBUG_OFF 0
+#define VFOG_LIGHT_DEBUG_SUN_ONLY 1
+#define VFOG_LIGHT_DEBUG_SUN_SHADOW 2
+#define VFOG_LIGHT_DEBUG_MAX VFOG_LIGHT_DEBUG_SUN_SHADOW
 
 /* The noise drift in noise units per second, the time wrap of the offset and the jitter cycle. */
 #define VFOG_NOISE_WRAP_SECONDS 3600.0
@@ -83,6 +131,14 @@ static inline int vfog_lit_program(uint64_t hash) {
     return hash == VFOG_LIT_HASH_A || hash == VFOG_LIT_HASH_B || hash == VFOG_LIT_HASH_C ||
            hash == VFOG_LIT_HASH_D;
 }
+
+/* 1 when the hash is a first fragment program of the game's sun shadow passes. */
+static inline int vfog_shadow_program(uint64_t hash) {
+    return hash == VFOG_SHADOW_HASH_A || hash == VFOG_SHADOW_HASH_B;
+}
+
+/* 1 when bank 5 holds one matrix a cascade. */
+static inline int vfog_bank5_capture_ok(uint32_t size) { return size >= VFOG_CASCADE_BANK5_MIN; }
 
 /* 1 when bank 3 holds C, e64, e121 and the sun. */
 static inline int vfog_bank3_capture_ok(uint32_t size) { return size >= VFOG_BANK3_CAPTURE_MIN; }
@@ -143,6 +199,11 @@ static inline float vfog_slice_sigma(float k0, float k1, float len, float densit
 
 /* The debug view: the value 0 to 4, else 0. */
 static inline int vfog_debug_mode(int value) { return value >= 0 && value <= VFOG_DEBUG_FOG_ONLY ? value : 0; }
+
+/* The light debug view of the setting, held to [0, VFOG_LIGHT_DEBUG_MAX]: 0 Off, 1 Sun only, 2 Sun shadow. */
+static inline int vfog_light_debug(int value) {
+    return value < 0 ? VFOG_LIGHT_DEBUG_OFF : (value > VFOG_LIGHT_DEBUG_MAX ? VFOG_LIGHT_DEBUG_MAX : value);
+}
 
 /* The game's fog end clamped to the froxel far range. The shader copy is the far clamp in vfog_apply.frag and
    vfog_inject.comp. */
@@ -221,18 +282,28 @@ static inline float vfog_extinction(float sigma, float len) {
     return expf(-sigma * len);
 }
 
-/* One front-to-back step: S += colour * (1 - ext) * T with T before the update, then T *= ext. A NULL pointer changes
-   nothing. The shader copy is integrate_step in vfog_integrate.comp. */
-static inline void vfog_integrate_step(const float colour[3], float sigma, float len, float s[3], float* t) {
-    if (colour == NULL || s == NULL || t == NULL) return;
-    const float ext = vfog_extinction(sigma, len);
-    const float weight = (1.0f - ext) * *t;
-    for (int i = 0; i < 3; ++i) s[i] += colour[i] * weight;
-    *t *= ext;
+/* The emission weight of one step over len at extinction sigma: (1 - exp(-sigma * len)) / sigma. sigma * len below
+   VFOG_INTEGRATE_SMALL_OPTICAL uses the series len * (1 - sigma * len / 2), so sigma 0 gives len. A zero or negative
+   len gives 0. The shader copy is integrate_f in vfog_integrate.comp. */
+static inline float vfog_integrate_f(float sigma, float len) {
+    if (!(len > 0.0f)) return 0.0f;
+    if (!(sigma > 0.0f)) return len;
+    const float optical = sigma * len;
+    if (optical < VFOG_INTEGRATE_SMALL_OPTICAL) return len * (1.0f - 0.5f * optical);
+    return (1.0f - expf(-optical)) / sigma;
+}
+
+/* One front-to-back step: S += emission * f(sigma, len) * T with T before the update, then T *= ext. A NULL pointer
+   changes nothing. The shader copy is integrate_step in vfog_integrate.comp. */
+static inline void vfog_integrate_step(const float emission[3], float sigma, float len, float s[3], float* t) {
+    if (emission == NULL || s == NULL || t == NULL) return;
+    const float weight = vfog_integrate_f(sigma, len) * *t;
+    for (int i = 0; i < 3; ++i) s[i] += emission[i] * weight;
+    *t *= vfog_extinction(sigma, len);
 }
 
 /* One column of VFOG_SLICES voxels front to back: step to d(i + 0.5), store vec4(S, T) at texel i, then step to
-   d(i + 1). voxels[i] is rgb = colour and a = sigma. A NULL pointer changes nothing.
+   d(i + 1). voxels[i] is rgb = emission and a = sigma. A NULL pointer changes nothing.
    The shader copy is main in vfog_integrate.comp. */
 static inline void vfog_integrate_column(const float voxels[][4], float near_dist, float far_dist, float out[][4]) {
     if (voxels == NULL || out == NULL) return;
@@ -243,9 +314,9 @@ static inline void vfog_integrate_column(const float voxels[][4], float near_dis
         const float dc = vfog_slice_depth((float)i + 0.5f, near_dist, far_dist, (float)VFOG_SLICES);
         const float d1 = vfog_slice_depth((float)i + 1.0f, near_dist, far_dist, (float)VFOG_SLICES);
         vfog_integrate_step(voxels[i], voxels[i][3], dc - d0, s, &t);
-        out[i][0] = s[0];
-        out[i][1] = s[1];
-        out[i][2] = s[2];
+        out[i][0] = s[0] < VFOG_HALF_FLOAT_MAX ? s[0] : VFOG_HALF_FLOAT_MAX;
+        out[i][1] = s[1] < VFOG_HALF_FLOAT_MAX ? s[1] : VFOG_HALF_FLOAT_MAX;
+        out[i][2] = s[2] < VFOG_HALF_FLOAT_MAX ? s[2] : VFOG_HALF_FLOAT_MAX;
         out[i][3] = t;
         vfog_integrate_step(voxels[i], voxels[i][3], d1 - dc, s, &t);
     }
@@ -303,6 +374,13 @@ static inline float vfog_hg(float cos_theta, float g) {
     return (1.0f - g * g) / (4.0f * VFOG_PI * powf(denom, 1.5f));
 }
 
+/* The two-lobe sun phase: VFOG_LIGHT_PHASE_WEIGHT * HG(cos_theta, g1) + (1 - VFOG_LIGHT_PHASE_WEIGHT) *
+   HG(cos_theta, VFOG_LIGHT_PHASE_G2). g1 is clamped by vfog_hg. The shader copy is phase2 in vfog_inject.comp. */
+static inline float vfog_phase2(float cos_theta, float g1) {
+    return VFOG_LIGHT_PHASE_WEIGHT * vfog_hg(cos_theta, g1) +
+           (1.0f - VFOG_LIGHT_PHASE_WEIGHT) * vfog_hg(cos_theta, VFOG_LIGHT_PHASE_G2);
+}
+
 /* The cosine between the view direction and the direction to the sun. The stored vector points in the travel direction
    of the light, so the direction to the sun is its negative. 0 for a NULL or a zero-length vector.
    The shader copy is the cosine in vfog_inject.comp. */
@@ -331,12 +409,162 @@ static inline float vfog_sun_scale(int on, float strength, float intensity, cons
     return scale;
 }
 
+/* The haze's extinction from its setting, the fraction the haze removes over VFOG_HAZE_REFERENCE metres:
+   -ln(1 - haze) / VFOG_HAZE_REFERENCE. The setting is clamped to [0, VFOG_HAZE_MAX], so 0 or less gives 0; the caller
+   gives 0 while the light is off. The inject reads the result from its uniform haze sigma. */
+static inline float vfog_haze_sigma(float haze) {
+    if (!(haze > 0.0f)) return 0.0f;
+    const float h = haze < VFOG_HAZE_MAX ? haze : VFOG_HAZE_MAX;
+    return -logf(1.0f - h) / VFOG_HAZE_REFERENCE;
+}
+
+/* The shaft medium's density from its setting, clamped to [0, VFOG_SHAFT_DENSITY_MAX]: 0 or less gives 0; the caller
+   gives 0 while the light is off. The inject reads the result from its uniform shaft sigma. */
+static inline float vfog_shaft_sigma(float density) {
+    if (!(density > 0.0f)) return 0.0f;
+    return density < VFOG_SHAFT_DENSITY_MAX ? density : VFOG_SHAFT_DENSITY_MAX;
+}
+
+/* The shaft medium's emission: s_shaft * sigma_s * (VFOG_SHAFT_SHADOW_FLOOR + (1 - VFOG_SHAFT_SHADOW_FLOOR) * vis),
+   with vis clamped to [0, 1]. A NULL pointer changes nothing. The shader copy is shaft_emission in vfog_inject.comp. */
+static inline void vfog_shaft_emission(const float s_shaft[3], float sigma_s, float vis, float out[3]) {
+    if (!s_shaft || !out) return;
+    if (!(vis >= 0.0f)) vis = 0.0f;
+    if (vis > 1.0f) vis = 1.0f;
+    const float shadow = VFOG_SHAFT_SHADOW_FLOOR + (1.0f - VFOG_SHAFT_SHADOW_FLOOR) * vis;
+    for (int i = 0; i < 3; ++i) out[i] = s_shaft[i] * sigma_s * shadow;
+}
+
+/* The cascade of a point's ratio to the reach, as the game's receive-shadow pass picks it: the number of the three
+   splits that the ratio is strictly greater than, held to count - 1. -1 for a NULL splits, a count below 1 or a ratio
+   that is not finite. The shader copy is cascade_index in vfog_inject.comp. */
+static inline int vfog_cascade_index(float ratio, int count, const float splits[3]) {
+    if (!splits || count < 1 || !isfinite(ratio)) return -1;
+    int index = 0;
+    for (int i = 0; i < VFOG_CASCADE_SPLITS; ++i)
+        if (ratio > splits[i]) index++;
+    const int last = count - 1;
+    return index < last ? index : last;
+}
+
+/* A cascade matrix with its map's depth rule and the pass's viewport transform folded in. viewport is (x, y, width,
+   height) as vk_render_viewport gives it (the height can be negative); the fold turns the clip into the map texel:
+   texel x = ndc.x * width / 2 + (x + width / 2) and texel y = ndc.y * height / 2 + (y + height / 2), then uv = texel /
+   (map_w, map_h). The z row gets frag depth = depth_translate + depth_scale * ndc.z. So clip.xy / clip.w is the uv
+   after the fold. 1 when written; 0 and no change for a NULL pointer or a map size of 0. */
+static inline int vfog_cascade_fold(const float m[16], const float viewport[4], uint32_t map_w, uint32_t map_h,
+                                    float depth_translate, float depth_scale, float out[16]) {
+    if (!m || !viewport || !out || map_w == 0 || map_h == 0) return 0;
+    float src[16];
+    memcpy(src, m, sizeof src);
+    const float sx = viewport[2] / (2.0f * (float)map_w);
+    const float tx = (viewport[0] + viewport[2] * 0.5f) / (float)map_w;
+    const float sy = viewport[3] / (2.0f * (float)map_h);
+    const float ty = (viewport[1] + viewport[3] * 0.5f) / (float)map_h;
+    for (int col = 0; col < 4; ++col) {
+        const int x = 4 * col, y = 4 * col + 1, z = 4 * col + 2, w = 4 * col + 3;
+        out[x] = sx * src[x] + tx * src[w];
+        out[y] = sy * src[y] + ty * src[w];
+        out[z] = depth_scale * src[z] + depth_translate * src[w];
+        out[w] = src[w];
+    }
+    return 1;
+}
+
+/* A world point in a cascade: 1 with the map uv and the raw ndc z, or 0 for a NULL pointer, w <= 0, a value that is
+   not finite, or a uv outside [0, 1]. The host folds the map's depth rule and viewport into the matrix before the
+   call, so the uv is clip.xy / clip.w directly. The shader copy is the projection in cascade_vis of vfog_inject.comp. */
+static inline int vfog_cascade_project(const float m[16], const float p[3], float out_uv[2], float* out_depth) {
+    if (!m || !p || !out_uv || !out_depth) return 0;
+    float clip[4];
+    for (int row = 0; row < 4; ++row)
+        clip[row] = m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
+    for (int i = 0; i < 4; ++i)
+        if (!isfinite(clip[i])) return 0;
+    if (!(clip[3] > 0.0f)) return 0;
+    const float ndc[3] = {clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]};
+    if (!isfinite(ndc[0]) || !isfinite(ndc[1]) || !isfinite(ndc[2])) return 0;
+    const float u = ndc[0];
+    const float v = ndc[1];
+    if (!(u >= 0.0f && u <= 1.0f) || !(v >= 0.0f && v <= 1.0f)) return 0;
+    out_uv[0] = u;
+    out_uv[1] = v;
+    *out_depth = ndc[2];
+    return 1;
+}
+
+/* The raw ndc z of a world point in a cascade, as clip.z / clip.w: 1 with the depth, 0 for a NULL pointer, a value
+   that is not finite, or clip.w <= 0. It does not check the uv bounds, so a point outside the map box still
+   gives the depth. */
+static inline int vfog_cascade_depth_clip(const float m[16], const float p[3], float* out_depth) {
+    if (!m || !p || !out_depth) return 0;
+    float clip[4];
+    for (int row = 0; row < 4; ++row)
+        clip[row] = m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
+    for (int i = 0; i < 4; ++i)
+        if (!isfinite(clip[i])) return 0;
+    if (!(clip[3] > 0.0f)) return 0;
+    const float z = clip[2] / clip[3];
+    if (!isfinite(z)) return 0;
+    *out_depth = z;
+    return 1;
+}
+
+/* The compare direction of a cascade: +1 when a smaller stored depth is nearer the sun, -1 when larger is, and 0 when
+   it cannot tell (equal depths or a failed clip). It takes the depth of p and of p moved toward the sun by
+   VFOG_CASCADE_SIGN_STEP as clip.z / clip.w directly, so a camera outside the map box still gets the sign;
+   stored_dir is the light's travel direction, so the move is its negative. The shader copy uses the host's sign in
+   the uniform. */
+static inline int vfog_cascade_depth_sign(const float m[16], const float p[3], const float stored_dir[3]) {
+    if (!m || !p || !stored_dir) return 0;
+    const float len = sqrtf(stored_dir[0] * stored_dir[0] + stored_dir[1] * stored_dir[1] +
+                            stored_dir[2] * stored_dir[2]);
+    if (!(len > 1e-9f) || !isfinite(len)) return 0;
+    float moved[3];
+    for (int i = 0; i < 3; ++i) moved[i] = p[i] - stored_dir[i] / len * VFOG_CASCADE_SIGN_STEP;
+    float depth_p, depth_moved;
+    if (!vfog_cascade_depth_clip(m, p, &depth_p)) return 0;
+    if (!vfog_cascade_depth_clip(m, moved, &depth_moved)) return 0;
+    const float diff = depth_moved - depth_p;
+    if (!isfinite(diff) || diff == 0.0f) return 0;
+    return diff < 0.0f ? 1 : -1;
+}
+
+/* The shadow visibility of one depth compare: sign * (frag - stored) <= bias is lit (1), else shadowed (0). sign 0 or a
+   value that is not finite gives 1. The shader copy is the compare in cascade_vis of vfog_inject.comp. */
+static inline float vfog_shadow_vis(float stored, float frag, float bias, int sign) {
+    if (sign == 0) return 1.0f;
+    if (!isfinite(stored) || !isfinite(frag) || !isfinite(bias)) return 1.0f;
+    const float s = sign > 0 ? 1.0f : -1.0f;
+    return s * (frag - stored) <= bias ? 1.0f : 0.0f;
+}
+
 /* The voxel colour: the stage-1 colour plus the sun colour times the sun scale times the phase, additive. A NULL
    pointer changes nothing. The shader copy is the voxel colour in vfog_inject.comp. */
 static inline void vfog_light_voxel(const float c[3], const float sun_colour[3], float sun_scale, float phase,
                                     float out[3]) {
     if (!c || !sun_colour || !out) return;
     for (int i = 0; i < 3; ++i) out[i] = c[i] + sun_colour[i] * sun_scale * phase;
+}
+
+/* The stored froxel value vec4(emission, sigma) of the game fog and the haze: the fog emits sigma_f * (C + S) and the
+   haze emits sigma_h * S, and the extinction is sigma_f + sigma_h. vfog_integrate_step scales the emission by the
+   step's f = (1 - exp(-sigma * len)) / sigma. A NULL pointer changes nothing.
+   The shader uses shaft_voxel in vfog_inject.comp, which adds the shaft emission to this value. */
+static inline void vfog_haze_voxel(const float c[3], const float s[3], float sigma_f, float sigma_h, float out[4]) {
+    if (!c || !s || !out) return;
+    for (int i = 0; i < 3; ++i) out[i] = sigma_f * (c[i] + s[i]) + sigma_h * s[i];
+    out[3] = sigma_f + sigma_h;
+}
+
+/* The stored froxel value vec4(emission, sigma) with the shaft medium: the fog and haze emission adds the shaft
+   emission, and the extinction is sigma_f + sigma_h. A NULL shaft pointer adds nothing; a NULL c, s or out changes
+   nothing. The shader copy is shaft_voxel in vfog_inject.comp. */
+static inline void vfog_shaft_voxel(const float c[3], const float s[3], const float shaft[3], float sigma_f,
+                                    float sigma_h, float out[4]) {
+    if (!c || !s || !out) return;
+    for (int i = 0; i < 3; ++i) out[i] = sigma_f * (c[i] + s[i]) + sigma_h * s[i] + (shaft ? shaft[i] : 0.0f);
+    out[3] = sigma_f + sigma_h;
 }
 
 /* The base-2 radical inverse of (frame % VFOG_JITTER_FRAMES) + 1: frames 0, 1, 2, 3 give 0.5, 0.25, 0.75, 0.125. */

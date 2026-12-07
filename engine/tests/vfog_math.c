@@ -46,6 +46,118 @@ static void test_banks(void) {
     assert(vfog_bank4_capture_ok(320u) == 1);
     assert(vfog_bank1_capture_ok(35u) == 0);
     assert(vfog_bank1_capture_ok(36u) == 1);
+    assert(vfog_bank5_capture_ok(127u) == 0);
+    assert(vfog_bank5_capture_ok(128u) == 1);
+}
+
+/* The two shadow programs pass; the lit and sky hashes do not. */
+static void test_shadow_program(void) {
+    assert(vfog_shadow_program(UINT64_C(0xB75440CCA42D33F5)) == 1);
+    assert(vfog_shadow_program(UINT64_C(0x815803708190E019)) == 1);
+    assert(vfog_shadow_program(UINT64_C(0x89619027ba43e5d3)) == 0);
+    assert(vfog_shadow_program(UINT64_C(0xddb254413349486e)) == 0);
+}
+
+/* The cascade of the ratios from the brief, count 2 and splits 0.33, 0.40, 0.50: 0.2 and 0.33 give 0, 0.34 and 0.6 give
+   1 (0.6 capped by count - 1), count 1 gives 0, count 0 and a NaN ratio give -1. */
+static void test_cascade_index(void) {
+    const float splits[3] = {0.33f, 0.40f, 0.50f};
+    assert(vfog_cascade_index(0.2f, 2, splits) == 0);
+    assert(vfog_cascade_index(0.33f, 2, splits) == 0);
+    assert(vfog_cascade_index(0.34f, 2, splits) == 1);
+    assert(vfog_cascade_index(0.6f, 2, splits) == 1);
+    assert(vfog_cascade_index(0.6f, 1, splits) == 0);
+    assert(vfog_cascade_index(0.6f, 0, splits) == -1);
+    assert(vfog_cascade_index(NAN, 2, splits) == -1);
+    assert(vfog_cascade_index(INFINITY, 2, splits) == -1);
+    assert(vfog_cascade_index(0.6f, 2, NULL) == -1);
+}
+
+/* The fold from the caller's numbers: host size 2048 x 2048, viewport (0, 2048, 2048, -2048), identity matrix and
+   translate 0 scale 1; ndc (0, 0, 0.5) gives uv (0.5, 0.5), ndc (0.5, 0.5, 0.5) gives uv (0.75, 0.25). A map size of
+   0 and a NULL pointer are refused. */
+static void test_cascade_fold(void) {
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float view[4] = {0.0f, 2048.0f, 2048.0f, -2048.0f};
+    float folded[16];
+    float uv[2] = {9.0f, 9.0f};
+    float depth = 9.0f;
+    const float mid[3] = {0.0f, 0.0f, 0.5f};
+    assert(vfog_cascade_fold(identity, view, 2048u, 2048u, 0.0f, 1.0f, folded) == 1);
+    assert(vfog_cascade_project(folded, mid, uv, &depth) == 1);
+    assert(close_to(uv[0], 0.5f) && close_to(uv[1], 0.5f));
+    assert(close_to(depth, 0.5f));
+    const float corner[3] = {0.5f, 0.5f, 0.5f};
+    assert(vfog_cascade_project(folded, corner, uv, &depth) == 1);
+    assert(close_to(uv[0], 0.75f) && close_to(uv[1], 0.25f));
+    assert(vfog_cascade_fold(identity, view, 0u, 2048u, 0.0f, 1.0f, folded) == 0);
+    assert(vfog_cascade_fold(identity, view, 2048u, 0u, 0.0f, 1.0f, folded) == 0);
+    assert(vfog_cascade_fold(NULL, view, 2048u, 2048u, 0.0f, 1.0f, folded) == 0);
+    assert(vfog_cascade_fold(identity, NULL, 2048u, 2048u, 0.0f, 1.0f, folded) == 0);
+    assert(vfog_cascade_fold(identity, view, 2048u, 2048u, 0.0f, 1.0f, NULL) == 0);
+    /* the projection refuses a uv outside [0, 1], w = 0 and NULL pointers */
+    const float wide[3] = {2.0f, 0.0f, 0.0f};
+    assert(vfog_cascade_project(identity, wide, uv, &depth) == 0);
+    const float zero[16] = {0};
+    assert(vfog_cascade_project(zero, mid, uv, &depth) == 0);
+    assert(vfog_cascade_project(NULL, mid, uv, &depth) == 0);
+    assert(vfog_cascade_project(identity, mid, NULL, &depth) == 0);
+    assert(vfog_cascade_project(identity, mid, uv, NULL) == 0);
+}
+
+/* The fold's depth rule: translate 0.5 and scale 0.5 give ndc z 0 -> depth 0.5 and ndc z -1 -> depth 0; translate 1
+   and scale -1 give ndc z 0 -> depth 1. */
+static void test_cascade_fold_depth(void) {
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float view[4] = {0.0f, 0.0f, 2048.0f, 2048.0f};
+    float folded[16];
+    float uv[2];
+    float depth;
+    const float z0[3] = {0.0f, 0.0f, 0.0f};
+    const float zm1[3] = {0.0f, 0.0f, -1.0f};
+    assert(vfog_cascade_fold(identity, view, 2048u, 2048u, 0.5f, 0.5f, folded) == 1);
+    assert(vfog_cascade_project(folded, z0, uv, &depth) == 1);
+    assert(close_to(depth, 0.5f));
+    assert(vfog_cascade_project(folded, zm1, uv, &depth) == 1);
+    assert(close_to(depth, 0.0f));
+    assert(vfog_cascade_fold(identity, view, 2048u, 2048u, 1.0f, -1.0f, folded) == 1);
+    assert(vfog_cascade_project(folded, z0, uv, &depth) == 1);
+    assert(close_to(depth, 1.0f));
+}
+
+/* Depth grows along +y with the sun up (a stored (0, -1, 0)): toward the sun the depth grows, so sign -1. Depth
+   grows along -y gives +1. A matrix with no depth change gives 0. A camera outside the map box still gets the sign:
+   p (0, 0.5, 0) moves to (0, 1.5, 0), whose uv.y is 1.5 and which vfog_cascade_project rejects, yet the sign is -1,
+   the same as for a camera inside the box. */
+static void test_cascade_depth_sign(void) {
+    const float p[3] = {0.0f, 0.0f, 0.0f};
+    const float sun_up[3] = {0.0f, -1.0f, 0.0f};
+    const float grows_y[16] = {1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    assert(vfog_cascade_depth_sign(grows_y, p, sun_up) == -1);
+    const float p_out[3] = {0.0f, 0.5f, 0.0f};
+    const float moved_out[3] = {0.0f, 1.5f, 0.0f};
+    float uv[2];
+    float depth;
+    assert(vfog_cascade_depth_sign(grows_y, p_out, sun_up) == -1);
+    assert(vfog_cascade_project(grows_y, moved_out, uv, &depth) == 0);
+    const float grows_down[16] = {1, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    assert(vfog_cascade_depth_sign(grows_down, p, sun_up) == 1);
+    const float flat[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f, 1};
+    assert(vfog_cascade_depth_sign(flat, p, sun_up) == 0);
+    assert(vfog_cascade_depth_sign(NULL, p, sun_up) == 0);
+    assert(vfog_cascade_depth_sign(grows_y, p, NULL) == 0);
+}
+
+/* Sign +1, stored 0.5: frag 0.4 is lit, 0.6 shadowed, 0.5 + bias / 2 lit. Sign -1 mirrors it. Sign 0 gives 1. */
+static void test_shadow_vis(void) {
+    const float bias = VFOG_CASCADE_BIAS;
+    assert(vfog_shadow_vis(0.5f, 0.4f, bias, 1) == 1.0f);
+    assert(vfog_shadow_vis(0.5f, 0.6f, bias, 1) == 0.0f);
+    assert(vfog_shadow_vis(0.5f, 0.5f + bias * 0.5f, bias, 1) == 1.0f);
+    assert(vfog_shadow_vis(0.5f, 0.6f, bias, -1) == 1.0f);
+    assert(vfog_shadow_vis(0.5f, 0.4f, bias, -1) == 0.0f);
+    assert(vfog_shadow_vis(0.5f, 0.4f, bias, 0) == 1.0f);
+    assert(vfog_shadow_vis(NAN, 0.4f, bias, 1) == 1.0f);
 }
 
 /* The mute changes the four bytes 1020..1023 of a 2400-byte buffer only: C.r at 1008 and e64 at 1024 stay. A short
@@ -184,6 +296,113 @@ static void test_light_voxel(void) {
     vfog_light_voxel(c, NULL, 1.0f, 0.0f, out);
     vfog_light_voxel(c, sun, 1.0f, 0.0f, NULL);
 }
+/* The haze's extinction from the setting: -ln(1 - haze) / 100, held to [0, 0.5]. 0.1 gives -ln(0.9) / 100 =
+   0.00105361, 0.5 gives 0.00693147, a value above 0.5 gives the value of 0.5, and 0 or less gives 0. */
+static void test_haze_sigma(void) {
+    assert(vfog_haze_sigma(0.0f) == 0.0f);
+    assert(vfog_haze_sigma(-0.2f) == 0.0f);
+    assert(fabsf(vfog_haze_sigma(0.1f) - 0.00105361f) <= 1e-7f);
+    assert(fabsf(vfog_haze_sigma(0.5f) - 0.00693147f) <= 1e-7f);
+    assert(fabsf(vfog_haze_sigma(0.9f) - 0.00693147f) <= 1e-7f);
+}
+/* The stored medium is E and sigma: with sigma_h = 0 it is sigma_f * (C + S) at sigma_f; with sigma_f = 0 it is
+   sigma_h * S at sigma_h. With sigma_f = 0.02 and sigma_h = 0.01, E = 0.02 * (C + S) + 0.01 * S =
+   (0.034, 0.023, 0.0195) and sigma = 0.03; C = (0.2, 0.4, 0.6) and S = (1, 0.5, 0.25). */
+static void test_haze_voxel(void) {
+    const float c[3] = {0.2f, 0.4f, 0.6f};
+    const float s[3] = {1.0f, 0.5f, 0.25f};
+    float out[4];
+    vfog_haze_voxel(c, s, 0.02f, 0.0f, out);
+    assert(close_to(out[0], 0.024f));
+    assert(close_to(out[1], 0.018f));
+    assert(close_to(out[2], 0.017f));
+    assert(close_to(out[3], 0.02f));
+    vfog_haze_voxel(c, s, 0.0f, 0.01f, out);
+    assert(close_to(out[0], 0.01f));
+    assert(close_to(out[1], 0.005f));
+    assert(close_to(out[2], 0.0025f));
+    assert(close_to(out[3], 0.01f));
+    vfog_haze_voxel(c, s, 0.02f, 0.01f, out);
+    assert(close_to(out[0], 0.034f));
+    assert(close_to(out[1], 0.023f));
+    assert(close_to(out[2], 0.0195f));
+    assert(close_to(out[3], 0.03f));
+    vfog_haze_voxel(NULL, s, 0.02f, 0.01f, out);
+    vfog_haze_voxel(c, NULL, 0.02f, 0.01f, out);
+    vfog_haze_voxel(c, s, 0.02f, 0.01f, NULL);
+}
+/* The two-lobe sun phase: 0.75 * HG(ct, g1) + 0.25 * HG(ct, 0.1). With g1 0.6, HG(0.6) is 0.7958 at ct = 1 and
+   0.03211 at ct = 0, HG(0.1) is 0.10807 and 0.07762, so the mix is 0.6239 and 0.04348. g1 above the max clamps as
+   vfog_hg does. */
+static void test_phase2(void) {
+    assert(fabsf(vfog_phase2(1.0f, 0.6f) - 0.6239f) <= 1e-4f);
+    assert(fabsf(vfog_phase2(0.0f, 0.6f) - 0.04348f) <= 1e-4f);
+    assert(close_to(vfog_phase2(0.5f, 2.0f), vfog_phase2(0.5f, VFOG_LIGHT_ANISOTROPY_MAX)));
+    assert(close_to(vfog_phase2(0.5f, -1.0f), vfog_phase2(0.5f, 0.0f)));
+}
+/* The shaft density from its setting: 0 or less gives 0, 0.012 gives 0.012, and the max 0.03 clamps a larger value. */
+static void test_shaft_sigma(void) {
+    assert(vfog_shaft_sigma(0.0f) == 0.0f);
+    assert(vfog_shaft_sigma(-0.2f) == 0.0f);
+    assert(fabsf(vfog_shaft_sigma(0.012f) - 0.012f) <= 1e-7f);
+    assert(vfog_shaft_sigma(0.03f) == 0.03f);
+    assert(vfog_shaft_sigma(0.2f) == 0.03f);
+}
+/* The shaft emission: sigma_s 1 and light 1 give 1 lit, 0.1 shadowed and 0.55 at half shadow; vis above 1 clamps to
+   the lit value, and a negative or NaN vis clamps to the shadowed value. */
+static void test_shaft_emission(void) {
+    const float s[3] = {1.0f, 1.0f, 1.0f};
+    float out[3];
+    vfog_shaft_emission(s, 1.0f, 1.0f, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 1.0f));
+    vfog_shaft_emission(s, 1.0f, 0.0f, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 0.1f));
+    vfog_shaft_emission(s, 1.0f, 0.5f, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 0.55f));
+    vfog_shaft_emission(s, 1.0f, -1.0f, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 0.1f));
+    vfog_shaft_emission(s, 1.0f, NAN, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 0.1f));
+    vfog_shaft_emission(s, 0.03f, 2.0f, out);
+    for (int i = 0; i < 3; ++i) assert(close_to(out[i], 0.03f));
+    vfog_shaft_emission(NULL, 1.0f, 1.0f, out);
+    vfog_shaft_emission(s, 1.0f, 1.0f, NULL);
+}
+/* With the shaft medium 0 the value is vfog_haze_voxel's exactly. With sigma_f = 0.02 and sigma_h = 0.01 the shaft
+   adds to E. The largest E for density 0.03, strength 2, g1 0.95 and phase at 0 degrees is 0.03 * 2 * 1 (the red sun)
+   * phase, where phase = 0.75 * HG(0.95) + 0.25 * HG(0.1) = 46.5798, so E.red = 2.79479 and finite, below 65504. */
+static void test_shaft_voxel(void) {
+    const float c[3] = {0.2f, 0.4f, 0.6f};
+    const float s[3] = {1.0f, 0.5f, 0.25f};
+    const float zero[3] = {0.0f, 0.0f, 0.0f};
+    float want[4], got[4];
+    vfog_haze_voxel(c, s, 0.02f, 0.0f, want);
+    vfog_shaft_voxel(c, s, zero, 0.02f, 0.0f, got);
+    for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
+    vfog_haze_voxel(c, s, 0.02f, 0.01f, want);
+    vfog_shaft_voxel(c, s, zero, 0.02f, 0.01f, got);
+    for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
+    vfog_shaft_voxel(c, s, NULL, 0.02f, 0.01f, got);
+    for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
+    const float shaft[3] = {0.5f, 0.25f, 0.125f};
+    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, got);
+    assert(close_to(got[0], 0.034f + shaft[0]));
+    assert(close_to(got[1], 0.023f + shaft[1]));
+    assert(close_to(got[2], 0.0195f + shaft[2]));
+    assert(close_to(got[3], 0.03f));
+    const float g1 = 0.95f, g2 = 0.1f;
+    const float hg1 = (1.0f + g1) / (4.0f * VFOG_PI * (1.0f - g1) * (1.0f - g1));
+    const float hg2 = (1.0f + g2) / (4.0f * VFOG_PI * (1.0f - g2) * (1.0f - g2));
+    const float phase_at_0 = 0.75f * hg1 + 0.25f * hg2;
+    const float largest[3] = {0.03f * 2.0f * 1.0f * phase_at_0, 0.0f, 0.0f};
+    vfog_shaft_voxel(zero, zero, largest, 0.0f, 0.0f, got);
+    assert(close_to(got[0], largest[0]));
+    assert(got[3] == 0.0f);
+    assert(isfinite(got[0]) && got[0] < 65504.0f);
+    vfog_shaft_voxel(NULL, s, shaft, 0.02f, 0.01f, got);
+    vfog_shaft_voxel(c, NULL, shaft, 0.02f, 0.01f, got);
+    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, NULL);
+}
 /* The debug view: 0 to 4 stay, and a value out of 0 to 4 gives 0. */
 static void test_debug_mode(void) {
     assert(vfog_debug_mode(0) == 0);
@@ -193,6 +412,15 @@ static void test_debug_mode(void) {
     assert(vfog_debug_mode(4) == 4);
     assert(vfog_debug_mode(-1) == 0);
     assert(vfog_debug_mode(5) == 0);
+}
+
+/* The light debug view of the setting, held to [0, 2]: -1 and 3 clamp, and 0, 1 and 2 stay. */
+static void test_light_debug(void) {
+    assert(vfog_light_debug(-1) == 0);
+    assert(vfog_light_debug(0) == 0);
+    assert(vfog_light_debug(1) == 1);
+    assert(vfog_light_debug(2) == 2);
+    assert(vfog_light_debug(3) == VFOG_LIGHT_DEBUG_MAX);
 }
 
 /* The slices: d(0) = near, d(64) = far, d strictly grows; the round trip s(d(s)) = s for 0, 17, 63.5 and 64; s(d)
@@ -270,7 +498,7 @@ static void test_slice_sigma(void) {
 static void test_game_match(void) {
     const float e64x = 5.0f, e64y = 800.0f, e64z = 30.0f, e64w = 200.0f;
     const float floor_value = 1e-4f, alpha = 0.706f, near_dist = 0.5f, far_dist = 800.0f;
-    const float colour[3] = {1.0f, 1.0f, 1.0f};
+    const float emission[3] = {1.0f, 1.0f, 1.0f};
     float s[3] = {0.0f, 0.0f, 0.0f};
     float t = 1.0f;
     for (int i = 0; i < 64; ++i) {
@@ -279,7 +507,7 @@ static void test_game_match(void) {
         const float k0 = board_k(d0, 0.0f, e64x, e64y, e64z, e64w, floor_value, alpha);
         const float k1 = board_k(d1, 0.0f, e64x, e64y, e64z, e64w, floor_value, alpha);
         const float sigma = vfog_slice_sigma(k0, k1, d1 - d0, 1.0f, 1.0f, 1.0f);
-        vfog_integrate_step(colour, sigma, d1 - d0, s, &t);
+        vfog_integrate_step(emission, sigma, d1 - d0, s, &t);
         if (i == 0 || i == 31 || i == 63) {
             const float want = 1.0f - board_k(d1, 0.0f, e64x, e64y, e64z, e64w, floor_value, alpha);
             assert(fabsf(t - want) <= 1e-4f);
@@ -293,7 +521,7 @@ static void test_game_match(void) {
         const float k0 = board_k(d0, 0.2f * d0, e64x, e64y, e64z, e64w, floor_value, alpha);
         const float k1 = board_k(d1, 0.2f * d1, e64x, e64y, e64z, e64w, floor_value, alpha);
         const float sigma = vfog_slice_sigma(k0, k1, d1 - d0, 1.0f, 1.0f, 1.0f);
-        vfog_integrate_step(colour, sigma, d1 - d0, s2, &t2);
+        vfog_integrate_step(emission, sigma, d1 - d0, s2, &t2);
     }
     const float top = near_dist * (far_dist / near_dist);
     const float want = 1.0f - board_k(top, 0.2f * top, e64x, e64y, e64z, e64w, floor_value, alpha);
@@ -356,41 +584,48 @@ static void test_extinction(void) {
     assert(close_to(vfog_extinction(0.5f, 0.0f), 1.0f));
 }
 
-/* One step uses T before the update: ext 0.5, T 0.5 and colour (1, 0.5, 0.25) give S = (0.25, 0.125, 0.0625) and
-   T = 0.25. */
+/* One step uses T before the update: the emission E = colour * sigma (2, 1, 0.5) at sigma 2 and len ln 2 gives
+   ext 0.25 and f = (1 - 0.25) / 2 = 0.375, so S = (0.75, 0.375, 0.1875) and T = 0.25. A sigma 0 step adds E * len
+   and keeps T = 1. */
 static void test_integrate_step(void) {
-    const float colour[3] = {1.0f, 0.5f, 0.25f};
+    const float emission[3] = {2.0f, 1.0f, 0.5f};
     float s[3] = {0.0f, 0.0f, 0.0f};
-    float t = 0.5f;
-    vfog_integrate_step(colour, 1.0f, logf(2.0f), s, &t);
-    assert(fabsf(s[0] - 0.25f) <= 1e-6f);
-    assert(fabsf(s[1] - 0.125f) <= 1e-6f);
-    assert(fabsf(s[2] - 0.0625f) <= 1e-6f);
+    float t = 1.0f;
+    vfog_integrate_step(emission, 2.0f, logf(2.0f), s, &t);
+    assert(fabsf(s[0] - 0.75f) <= 1e-6f);
+    assert(fabsf(s[1] - 0.375f) <= 1e-6f);
+    assert(fabsf(s[2] - 0.1875f) <= 1e-6f);
     assert(fabsf(t - 0.25f) <= 1e-6f);
+    const float shaft[3] = {0.3f, 0.4f, 0.5f};
+    float s2[3] = {0.0f, 0.0f, 0.0f};
+    float t2 = 1.0f;
+    vfog_integrate_step(shaft, 0.0f, 2.0f, s2, &t2);
+    for (int i = 0; i < 3; ++i) assert(fabsf(s2[i] - shaft[i] * 2.0f) <= 1e-6f);
+    assert(close_to(t2, 1.0f));
 }
 
-/* With colour (1,1,1), S.r + T stays 1 over 64 steps of different sigma and len, including sigma 0. */
+/* With emission E = sigma, S.r + T stays 1 over 64 steps of different sigma and len, including sigma 0. */
 static void test_integrate_conservation(void) {
-    const float colour[3] = {1.0f, 1.0f, 1.0f};
     float s[3] = {0.0f, 0.0f, 0.0f};
     float t = 1.0f;
     for (int i = 0; i < 64; ++i) {
         const float sigma = (i % 7 == 0) ? 0.0f : 0.001f * (float)(i % 5 + 1);
+        const float emission[3] = {sigma, sigma, sigma};
         const float len = 0.5f + 0.01f * (float)i;
-        vfog_integrate_step(colour, sigma, len, s, &t);
+        vfog_integrate_step(emission, sigma, len, s, &t);
         assert(fabsf(s[0] + t - 1.0f) <= 1e-5f);
     }
 }
 
-/* The column: constant sigma 0.002, near 0.5 and far 800 give texel i T = exp(-0.002 * (d(i + 0.5) - near)) for
-   i = 0, 31 and 63, and T falls from texel to texel. */
+/* The column: constant sigma 0.002 and emission 0.002, near 0.5 and far 800 give texel i S = 1 - exp(-0.002 * L) and
+   T = exp(-0.002 * L) for L = d(i + 0.5) - near, i = 0, 31 and 63, and T falls from texel to texel. */
 static void test_integrate_column(void) {
     float voxels[64][4];
     float out[64][4];
     for (int i = 0; i < 64; ++i) {
-        voxels[i][0] = 1.0f;
-        voxels[i][1] = 1.0f;
-        voxels[i][2] = 1.0f;
+        voxels[i][0] = 0.002f;
+        voxels[i][1] = 0.002f;
+        voxels[i][2] = 0.002f;
         voxels[i][3] = 0.002f;
     }
     vfog_integrate_column(voxels, 0.5f, 800.0f, out);
@@ -398,20 +633,22 @@ static void test_integrate_column(void) {
     for (int c = 0; c < 3; ++c) {
         const int i = check[c];
         const float centre = 0.5f * powf(800.0f / 0.5f, ((float)i + 0.5f) / 64.0f);
-        const float want = expf(-0.002f * (centre - 0.5f));
-        assert(fabsf(out[i][3] - want) <= 1e-4f);
+        const float want_t = expf(-0.002f * (centre - 0.5f));
+        const float want_s = 1.0f - want_t;
+        assert(fabsf(out[i][3] - want_t) <= 1e-4f);
+        assert(fabsf(out[i][0] - want_s) <= 1e-4f);
     }
     for (int i = 1; i < 64; ++i) assert(out[i][3] < out[i - 1][3]);
 }
 
-/* A column of sigma 0: every texel is S = 0 and T = 1. */
+/* A column of sigma 0 and emission 0: every texel is S = 0 and T = 1. */
 static void test_integrate_column_clear(void) {
     float voxels[64][4];
     float out[64][4];
     for (int i = 0; i < 64; ++i) {
-        voxels[i][0] = 0.3f;
-        voxels[i][1] = 0.4f;
-        voxels[i][2] = 0.5f;
+        voxels[i][0] = 0.0f;
+        voxels[i][1] = 0.0f;
+        voxels[i][2] = 0.0f;
         voxels[i][3] = 0.0f;
     }
     vfog_integrate_column(voxels, 0.5f, 800.0f, out);
@@ -419,6 +656,23 @@ static void test_integrate_column_clear(void) {
         assert(close_to(out[i][0], 0.0f) && close_to(out[i][1], 0.0f) && close_to(out[i][2], 0.0f));
         assert(close_to(out[i][3], 1.0f));
     }
+}
+
+/* A huge emission with sigma 0 stores S at the half-float max and keeps T = 1. */
+static void test_integrate_column_half_max(void) {
+    float voxels[64][4];
+    float out[64][4];
+    for (int i = 0; i < 64; ++i) {
+        voxels[i][0] = 1e9f;
+        voxels[i][1] = 1e9f;
+        voxels[i][2] = 1e9f;
+        voxels[i][3] = 0.0f;
+    }
+    vfog_integrate_column(voxels, 0.5f, 800.0f, out);
+    assert(out[0][0] == VFOG_HALF_FLOAT_MAX);
+    assert(out[0][1] == VFOG_HALF_FLOAT_MAX);
+    assert(out[0][2] == VFOG_HALF_FLOAT_MAX);
+    assert(close_to(out[0][3], 1.0f));
 }
 
 /* The jitter: frames 0, 1, 2, 3 give 0.5, 0.25, 0.75, 0.125, frame 8 repeats frame 0, and frames 0 to 15 are in
@@ -577,14 +831,27 @@ static void test_tint(void) {
 int main(void) {
     test_lit_program();
     test_banks();
+    test_shadow_program();
+    test_cascade_index();
+    test_cascade_fold();
+    test_cascade_fold_depth();
+    test_cascade_depth_sign();
+    test_shadow_vis();
     test_mute_alpha();
     test_fog_k();
     test_replica();
     test_hg();
+    test_phase2();
     test_sun_cos();
     test_sun_scale();
     test_light_voxel();
+    test_haze_sigma();
+    test_shaft_sigma();
+    test_shaft_emission();
+    test_haze_voxel();
+    test_shaft_voxel();
     test_debug_mode();
+    test_light_debug();
     test_slices();
     test_slice_center();
     test_far();
@@ -608,6 +875,7 @@ int main(void) {
     test_integrate_conservation();
     test_integrate_column();
     test_integrate_column_clear();
+    test_integrate_column_half_max();
     puts("vfog_math: ok");
     return 0;
 }

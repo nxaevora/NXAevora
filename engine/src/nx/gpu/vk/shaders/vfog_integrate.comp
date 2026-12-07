@@ -2,10 +2,11 @@
 // Copyright 2026 the NXAevora contributors
 // The volumetric fog, third unit: one invocation per froxel column integrates the density volume front to back.
 // Texel i holds the fog from near to the slice centre d(i + 0.5), then the step to d(i + 1) is applied for the next
-// slice. The rules are vfog_math.h's; the density is rgb = colour and a = sigma.
+// slice. The rules are vfog_math.h's; the density is rgb = the emission and a = sigma; one step adds
+// emission * (1 - exp(-sigma * len)) / sigma * T.
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(set = 0, binding = 0) uniform sampler3D u_density; // the injected density volume, rgb colour and a sigma
+layout(set = 0, binding = 0) uniform sampler3D u_density; // the injected density volume, rgb the emission and a sigma
 layout(set = 0, binding = 1, rgba16f) uniform image3D u_integrated; // the integrated volume, rgb S and a T
 layout(push_constant) uniform VfogRange {
     vec4 range; // x: near, y: far
@@ -14,6 +15,9 @@ layout(push_constant) uniform VfogRange {
 const int GRID_X = 160;
 const int GRID_Y = 90;
 const int SLICES = 64;
+const float SMALL_OPTICAL = 1e-4; // as VFOG_INTEGRATE_SMALL_OPTICAL in vfog_math.h
+// The rgba16f max, as VFOG_HALF_FLOAT_MAX in vfog_math.h; S is clamped so the store cannot overflow.
+const float HALF_MAX = 65504.0;
 
 // The slice distance near * (far / near)^(s / SLICES), as vfog_slice_depth in vfog_math.h.
 float slice_depth(float s) {
@@ -31,11 +35,20 @@ float extinction(float sigma, float len) {
     return exp(-sigma * len);
 }
 
-// One front-to-back step, as vfog_integrate_step in vfog_math.h: S uses T before the update, then T *= ext.
-void integrate_step(vec3 colour, float sigma, float len, inout vec3 s, inout float t) {
-    float ext = extinction(sigma, len);
-    s += colour * (1.0 - ext) * t;
-    t *= ext;
+// The emission weight, as vfog_integrate_f in vfog_math.h: (1 - exp(-sigma * len)) / sigma, and the series
+// len * (1 - sigma * len / 2) when sigma * len is below SMALL_OPTICAL; sigma 0 gives len.
+float integrate_f(float sigma, float len) {
+    if (!(len > 0.0)) return 0.0;
+    if (!(sigma > 0.0)) return len;
+    float optical = sigma * len;
+    if (optical < SMALL_OPTICAL) return len * (1.0 - 0.5 * optical);
+    return (1.0 - exp(-optical)) / sigma;
+}
+
+// One front-to-back step, as vfog_integrate_step in vfog_math.h: S += emission * f * T, then T *= ext.
+void integrate_step(vec3 emission, float sigma, float len, inout vec3 s, inout float t) {
+    s += emission * integrate_f(sigma, len) * t;
+    t *= extinction(sigma, len);
 }
 
 // The column loop, as vfog_integrate_column in vfog_math.h.
@@ -50,7 +63,7 @@ void main() {
         float dc = slice_depth(float(i) + 0.5);
         float d1 = slice_depth(float(i) + 1.0);
         integrate_step(voxel.rgb, voxel.a, dc - d0, s, t);
-        imageStore(u_integrated, ivec3(col, i), vec4(s, t));
+        imageStore(u_integrated, ivec3(col, i), vec4(min(s, vec3(HALF_MAX)), t));
         integrate_step(voxel.rgb, voxel.a, d1 - dc, s, t);
     }
 }

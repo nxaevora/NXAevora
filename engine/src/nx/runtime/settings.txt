@@ -322,6 +322,26 @@ setting Volumetric light strength
     default 1.0
     help How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as strong. It
     help needs Volumetric light on.
+setting Volumetric light haze
+    key volumetric_light_haze
+    group Volumetric fog
+    float 0.0 0.5
+    default 0.1
+    help The haze lets the sun shafts show near the camera. It also hazes the scene a little. 0 turns it off. It
+    help needs Volumetric light on.
+setting Volumetric light shaft density
+    key volumetric_light_shaft_density
+    group Volumetric fog
+    float 0.0 0.03
+    default 0.012
+    help The shaft medium scatters the sun light and shows the shafts. 0 turns it off. It needs Volumetric light on.
+setting Volumetric light shaft saturation
+    key volumetric_light_shaft_saturation
+    group Volumetric fog
+    float 0.0 2.0
+    default 1.0
+    help How saturated the shaft light is: 0 grey, 1 the sun's own colour, 2 twice as saturated. It needs Volumetric
+    help light on.
 setting Volumetric light
     key volumetric_light
     group Volumetric fog
@@ -339,11 +359,19 @@ setting Volumetric light anisotropy
 setting Volumetric light debug view
     key volumetric_light_debug_view
     group Volumetric fog
-    int 0 1
+    int 0 2
     default 0
-    words Off|Sun only
-    help Sun only shows the sun's light over black. It needs Volumetric light on. It wins over the volumetric fog debug
-    help view.
+    words Off|Sun only|Sun shadow
+    help Sun only shows the sun's light over black. Sun shadow shows each froxel's sun shadow in red and its HG phase
+    help in green. They need Volumetric light on. Sun only and Sun shadow win over the volumetric fog debug view.
+setting Volumetric light shadow
+    key volumetric_light_shadow
+    group Volumetric fog
+    int 0 1
+    default 1
+    words Off|On
+    help The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows
+    help setting on.
 
 table g_graphics_ini
 setting Render resolution
