@@ -706,6 +706,13 @@ snx_test_target(snx-test-vfog-math 11)
 target_link_libraries(snx-test-vfog-math PRIVATE m)
 add_test(NAME vfog_math COMMAND snx-test-vfog-math)
 
+# The rules of the screen-space radial sun shafts (src/nx/gpu/vk/vfog_shaft_math.h): the direction to the sun, its
+# screen position, the two fades, the source mask, the weight sum and the composite.
+add_executable(snx-test-vfog-shaft-math vfog_shaft_math.c)
+snx_test_target(snx-test-vfog-shaft-math 11)
+target_link_libraries(snx-test-vfog-shaft-math PRIVATE m)
+add_test(NAME vfog_shaft_math COMMAND snx-test-vfog-shaft-math)
+
 # The rules of the colour grade (src/nx/gpu/vk/grade_math.h): the four settings' neutral values, U and u, saturation,
 # contrast, brightness and temperature, and the change of the look bank.
 add_executable(snx-test-grade-math grade_math.c)

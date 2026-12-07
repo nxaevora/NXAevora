@@ -48,6 +48,8 @@ static float g_volumetric_light_anisotropy = 0.6f;
 static float g_volumetric_light_haze = 0.1f;
 static float g_volumetric_light_shaft_density = 0.012f;
 static float g_volumetric_light_shaft_saturation = 1.0f;
+static int g_volumetric_light_shafts = 1;
+static float g_volumetric_light_shaft_strength = 1.0f;
 static char g_fps_text[16] = "game", g_heap_text[32] = "512", g_jit_text[2] = "2";
 static char g_renderdoc_text[80] = "";
 static int g_shadows = 1, g_scaling_filter, g_anti_aliasing;
@@ -130,6 +132,11 @@ static const IniOpt VISUALS[] = {
      "light on.",
      INI_FLOAT, 0, &g_volumetric_light_shaft_saturation, 0.0, 2.0, NULL, "Volumetric light shaft saturation", NULL, 0,
      0, 0, "Volumetric fog"},
+    {"volumetric_light_shafts", "1", "The screen-space sun shafts over the lit scene.", INI_INT, 0,
+     &g_volumetric_light_shafts, 0, 1, NULL, "Volumetric light shafts", "Off|On", 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_shaft_strength", "1", "The brightness of the screen-space sun shafts.", INI_FLOAT, 0,
+     &g_volumetric_light_shaft_strength, 0.0, 4.0, NULL, "Volumetric light shaft strength", NULL, 0, 0, 0,
+     "Volumetric fog"},
     {"volumetric_light", "0", "the volumetric light", INI_INT, 0, &g_volumetric_light, 0, 1, NULL, "Volumetric light",
      "Off|On", 0, 0, 0, "Volumetric fog"},
     {"volumetric_light_anisotropy", "0.6", "the sun light anisotropy", INI_FLOAT, 0, &g_volumetric_light_anisotropy, 0.0,
@@ -296,6 +303,21 @@ int main(void) {
                       "How saturated the shaft light is: 0 grey, 1 the sun's own colour, 2 twice as saturated. It "
                       "needs Volumetric light on."),
           "the help of the shaft saturation row");
+    check(row_of("Visuals", "volumetric_light_shafts", &r) && r.type == IMGUI_SETTING_INT && r.has_words &&
+              r.ivalue == 1 && r.lo == 0 && r.hi == 1 && r.group != NULL && !strcmp(r.group, "Volumetric fog"),
+          "the volumetric light shafts row");
+    check(row_of("Visuals", "volumetric_light_shaft_strength", &r) && r.type == IMGUI_SETTING_FLOAT &&
+              r.fvalue == 1.0f && r.lo == 0.0 && r.hi == 4.0 && r.group != NULL &&
+              !strcmp(r.group, "Volumetric fog"),
+          "the volumetric light shaft strength row");
+    check(row_of("Visuals", "volumetric_light_shafts", &r) &&
+              !strcmp(ini_help(VISUALS, ini_find(VISUALS, "volumetric_light_shafts")),
+                      "The screen-space sun shafts over the lit scene."),
+          "the help of the shaft row");
+    check(row_of("Visuals", "volumetric_light_shaft_strength", &r) &&
+              !strcmp(ini_help(VISUALS, ini_find(VISUALS, "volumetric_light_shaft_strength")),
+                      "The brightness of the screen-space sun shafts."),
+          "the help of the shaft strength row");
     check(row_of("Visuals", "volumetric_light", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 0 &&
               r.lo == 0 && r.hi == 1,
           "the volumetric light row");

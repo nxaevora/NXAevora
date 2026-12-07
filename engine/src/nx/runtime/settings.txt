@@ -342,6 +342,19 @@ setting Volumetric light shaft saturation
     default 1.0
     help How saturated the shaft light is: 0 grey, 1 the sun's own colour, 2 twice as saturated. It needs Volumetric
     help light on.
+setting Volumetric light shafts
+    key volumetric_light_shafts
+    group Volumetric fog
+    int 0 1
+    default 1
+    words Off|On
+    help The screen-space sun shafts over the lit scene.
+setting Volumetric light shaft strength
+    key volumetric_light_shaft_strength
+    group Volumetric fog
+    float 0.0 4.0
+    default 1.0
+    help The brightness of the screen-space sun shafts.
 setting Volumetric light
     key volumetric_light
     group Volumetric fog
