@@ -320,6 +320,19 @@ bool ProgressCases() {
     return true;
 }
 
+// The toast's fade (the p75-r3a-2 brief): linear in over 150 ms, linear out
+// over the last 150 ms, and 1 for all of it with reduce motion on.
+bool ToastCases() {
+    if (!Near("toast start", md3::ToastAlpha(0, 3000, false), 0.0)) return false;
+    if (!Near("toast 75 in", md3::ToastAlpha(75, 2925, false), 0.5)) return false;
+    if (!Near("toast middle", md3::ToastAlpha(1500, 1500, false), 1.0)) return false;
+    if (!Near("toast 75 left", md3::ToastAlpha(2925, 75, false), 0.5)) return false;
+    if (!Near("toast end", md3::ToastAlpha(3000, 0, false), 0.0)) return false;
+    if (!Near("toast reduce motion start", md3::ToastAlpha(0, 3000, true), 1.0)) return false;
+    if (!Near("toast reduce motion end", md3::ToastAlpha(3000, 0, true), 1.0)) return false;
+    return true;
+}
+
 // The bar follow (the p75-r3a-1-follow-up bar fix): one step moves
 // 1 - exp(-dt / tau) of the gap, so a target that changes each frame still
 // moves.
@@ -351,6 +364,7 @@ int main() {
     if (!FieldEditCases()) return 1;
     if (!FieldLeaveCases()) return 1;
     if (!ProgressCases()) return 1;
+    if (!ToastCases()) return 1;
     if (!FollowCases()) return 1;
 
     std::printf("md3_layout_test: all cases passed\n");

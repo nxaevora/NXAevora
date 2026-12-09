@@ -127,6 +127,13 @@ ProgressSpan IndeterminateSpan(float seconds);
 inline constexpr int kPrepareFadeMs = 300;
 float PrepareFadeAlpha(int elapsed_ms, bool reduce_motion);
 
+// The toast's fade: linear in over the first kToastFadeInMs, linear out over
+// the last kToastFadeOutMs, the smaller of the two. With reduce motion on, 1
+// for the whole time. A time below 0 counts as 0.
+inline constexpr int kToastFadeInMs = 150;
+inline constexpr int kToastFadeOutMs = 150;
+float ToastAlpha(int since_start_ms, int left_ms, bool reduce_motion);
+
 // One first-order follow step: moves value toward target by 1 - exp(-dt / tau)
 // of the gap. dt and tau are in seconds. A dt of 0 keeps value, a tau of 0 or
 // less gives target, and a value or target that is not finite gives target.

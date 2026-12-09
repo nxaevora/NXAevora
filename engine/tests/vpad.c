@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The on-screen controls (runtime/platform/vpad.c): what fingers on them press, edit mode, the .ini keys, the draw */
+/* The on-screen controls (runtime/platform/vpad.c): what fingers on them press, edit mode, the .ini keys, the copy */
 #include "nx/runtime/platform/vpad.h"
-#include "nx/runtime/platform/controls_atlas.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <math.h>
@@ -56,38 +55,54 @@ static u64 buttons(i32 sticks[4]) {
     vpad_state(&b, sticks ? sticks : s);
     return b;
 }
-static SnxUiQuad quads[512];
-static int draw(SnxUiList* l) {
-    l->q = quads;
-    l->n = 0;
-    l->max = 512;
-    vpad_draw(l, safe);
-    return l->n;
-}
-/* the quad drawn with that sprite's texels, or NULL */
-static const SnxUiQuad* drawn(const SnxUiList* l, int sprite) {
-    int i;
-    for (i = 0; i < l->n; ++i)
-        if (l->q[i].u == snx_controls_sprites[sprite][0] && l->q[i].v == snx_controls_sprites[sprite][1])
-            return &l->q[i];
-    return NULL;
-}
+static SnxVpadCopy copy;
+static void snapshot(void) { vpad_copy(&copy, safe); }
 
 int main(void) {
     SnxVpadConfig d;
-    SnxUiList l;
     i32 st[4];
     vpad_set_store(store);
     vpad_defaults(&d);
     assert(g_settings.controls_scale == 50 && g_settings.controls_opacity == 100 && g_settings.relative_stick_center &&
            g_settings.d_pad_slide && g_settings.haptics && !g_settings.snap_to_grid);
-    /* off, nothing is taken nor drawn */
+    /* off, nothing is taken nor shown */
     assert(vpad_ini("controls", "0") && !g_settings.show_controls && !vpad_shown());
-    assert(!vpad_down(1, mx(SNX_VPAD_A), my(SNX_VPAD_A), safe) && !draw(&l));
+    assert(!vpad_down(1, mx(SNX_VPAD_A), my(SNX_VPAD_A), safe));
+    snapshot();
+    assert(!copy.shown);
     assert(vpad_ini("controls", "1") && g_settings.show_controls);
+
+    /* the copy's box is the touch area: a tap in its middle hits that control */
+    snapshot();
+    assert(copy.shown);
+    {
+        const SnxVpadControlCopy* a = &copy.control[SNX_VPAD_A];
+        const float ax = a->box[0] + a->box[2] * 0.5f, ay = a->box[1] + a->box[3] * 0.5f;
+        assert(vpad_down(20, ax, ay, safe) && vpad_up(20));
+        buttons(NULL); /* the tap, read once */
+    }
+
+    /* The copy box of A is the area where vpad_down hits A. A has free space on its left in the default layout,
+       so a tap 0.5 pixel left of the box misses it. inside() has the left and top edges in and the right and
+       bottom edges out, so the tap 0.5 pixel right of the left edge hits. A copy box moved by 1 pixel fails here. */
+    {
+        const SnxVpadControlCopy* a = &copy.control[SNX_VPAD_A];
+        float ax = a->box[0], ay = a->box[1] + a->box[3] * 0.5f;
+        assert(vpad_down(30, ax + 0.5f, ay, safe));
+        snapshot();
+        assert(copy.control[SNX_VPAD_A].pressed);
+        assert(vpad_up(30));
+        buttons(NULL); /* the tap, read once */
+        snapshot();
+        assert(!copy.control[SNX_VPAD_A].pressed);
+        assert(!vpad_down(30, ax - 0.5f, ay, safe));
+        assert(!vpad_up(30));
+    }
 
     /* a button held by a finger, then by two; the second lift lets it go. Off the controls, a finger is the game's */
     assert(vpad_down(1, mx(SNX_VPAD_A), my(SNX_VPAD_A), safe) && buttons(NULL) == 1);
+    snapshot();
+    assert(copy.control[SNX_VPAD_A].pressed);
     assert(vpad_actions() == SNX_VPAD_DO_BUZZ);
     assert(vpad_down(2, mx(SNX_VPAD_A) + 5, my(SNX_VPAD_A), safe) &&
            vpad_down(3, mx(SNX_VPAD_B), my(SNX_VPAD_B), safe));
@@ -137,10 +152,10 @@ int main(void) {
         vpad_ini("controls_dpad_slide", "1");
         vpad_move(8, x, y + half * 0.6f, safe);
         assert(buttons(NULL) == 1u << 15);
-        /* drawn as the up sprite turned half round */
-        draw(&l);
-        assert(drawn(&l, SNX_SPRITE_DPAD_UP) && drawn(&l, SNX_SPRITE_DPAD_UP)->turn == 2 &&
-               !drawn(&l, SNX_SPRITE_DPAD));
+        /* the copy gives the D-pad's pressed direction */
+        snapshot();
+        assert(copy.control[SNX_VPAD_DPAD].shown && copy.control[SNX_VPAD_DPAD].kind == SNX_VPAD_KIND_DPAD);
+        assert(copy.control[SNX_VPAD_DPAD].dpad == SNX_VPAD_DPAD_DOWN);
         assert(vpad_up(8) && !buttons(NULL));
     }
 
@@ -173,25 +188,36 @@ int main(void) {
     /* a hidden control is not there; release lets every finger go */
     vpad_ini("controls_x", "0.870 0.340 100 0");
     assert(!g_settings.control_shown[SNX_VPAD_X] && !vpad_down(10, mx(SNX_VPAD_X), my(SNX_VPAD_X), safe));
-    draw(&l);
-    assert(!drawn(&l, SNX_SPRITE_X) && drawn(&l, SNX_SPRITE_Y));
+    snapshot();
+    assert(!copy.control[SNX_VPAD_X].shown && copy.control[SNX_VPAD_Y].shown);
     vpad_ini("controls_x", "0.870 0.340 100 1");
     assert(vpad_down(10, mx(SNX_VPAD_X), my(SNX_VPAD_X), safe) && buttons(NULL) == 4);
-    draw(&l);
-    assert(drawn(&l, SNX_SPRITE_X_PRESSED) && !drawn(&l, SNX_SPRITE_X));
+    snapshot();
+    assert(copy.control[SNX_VPAD_X].shown && copy.control[SNX_VPAD_X].pressed);
     vpad_release();
     assert(!buttons(NULL) && !vpad_up(10));
 
-    /* opacity and scale: the alpha of every sprite, the size of every control */
+    /* opacity and scale: the copy's alpha and the size of every control; the clamp, and edit mode's minimum */
     vpad_ini("controls_opacity", "50");
-    draw(&l);
-    assert(drawn(&l, SNX_SPRITE_A)->rgba >> 24 == 127);
-    assert(drawn(&l, SNX_SPRITE_A)->w > 109 && drawn(&l, SNX_SPRITE_A)->w < 111); /* 11% of 1000 at 100% */
+    snapshot();
+    assert(copy.alpha > 0.499f && copy.alpha < 0.501f);
+    assert(copy.control[SNX_VPAD_A].box[2] > 109 && copy.control[SNX_VPAD_A].box[2] < 111); /* 11% of 1000 at 100% */
     vpad_ini("controls_scale", "100");
-    draw(&l);
-    assert(drawn(&l, SNX_SPRITE_A)->w > 164 && drawn(&l, SNX_SPRITE_A)->w < 166);
+    snapshot();
+    assert(copy.control[SNX_VPAD_A].box[2] > 164 && copy.control[SNX_VPAD_A].box[2] < 166);
     vpad_ini("controls_scale", "50");
-    vpad_ini("controls_opacity", "100");
+    g_settings.controls_opacity = -10;
+    snapshot();
+    assert(copy.alpha == 0.0f);
+    g_settings.controls_opacity = 150;
+    snapshot();
+    assert(copy.alpha == 1.0f);
+    g_settings.controls_opacity = -10;
+    vpad_edit(1);
+    snapshot();
+    assert(copy.alpha == 0.5f); /* edit mode shows at least 50 */
+    vpad_edit(0);
+    g_settings.controls_opacity = 100;
 
     /* the .ini: a place read back clamped, a broken one ignored, others not taken */
     assert(vpad_ini("controls_b", "1.5 -2 900 1") && vpad_config()->at[SNX_VPAD_B].x == 1 &&
@@ -248,8 +274,11 @@ int main(void) {
             assert(gx > 53.5f && gx < 54.5f && gy > 12.5f && gy < 13.5f); /* the nearest line, not the one before */
         }
         vpad_up(12);
-        draw(&l); /* the grid's lines and the bar's text come first, then the controls */
-        assert(l.n > SNX_VPAD_COUNT + 60);
+        snapshot();
+        assert(copy.editing && copy.selected == SNX_VPAD_A);
+        assert(copy.snap && copy.grid > 31.24f && copy.grid < 31.26f);
+        assert(copy.bar[SNX_VPAD_BAR_LESS].label[0] && copy.bar[SNX_VPAD_BAR_DONE].label[0]);
+        assert(copy.bar[SNX_VPAD_BAR_DONE].box[2] > 0.0f && copy.bar[SNX_VPAD_BAR_DONE].box[3] > 0.0f);
         vpad_ini("controls_snap", "0");
         /* a drag that edit mode's end cuts short (Esc, the menu) is kept too */
         stores = 0;
@@ -261,25 +290,61 @@ int main(void) {
     }
     /* the bar: + on the selected control sizes it, Done ends edit mode */
     {
-        SnxUiList bar;
-        float plus_x = 0, done_x = 0, y;
-        int i, s = 1000 / 360;
+        float plus_x, done_x, y;
         assert(vpad_down(13, mx(SNX_VPAD_A), my(SNX_VPAD_A), safe) && vpad_up(13));
-        draw(&bar);
-        /* "[ + ]" and "[ Done ]": their glyphs are the font's, at the bar's row */
-        y = (float)(8 * s);
-        for (i = 0; i < bar.n; ++i)
-            if (bar.q[i].y == y && bar.q[i].u == SNX_CONTROLS_FONT_X + '+' % 16 * 8 &&
-                bar.q[i].v == SNX_CONTROLS_FONT_Y + '+' / 16 * 16)
-                plus_x = bar.q[i].x;
-            else if (bar.q[i].y == y && bar.q[i].u == SNX_CONTROLS_FONT_X + 'D' % 16 * 8 &&
-                     bar.q[i].v == SNX_CONTROLS_FONT_Y + 'D' / 16 * 16)
-                done_x = bar.q[i].x;
-        assert(plus_x > 0 && done_x > plus_x);
+        snapshot();
+        /* the bar's labels and the items' boxes from bar() */
+        assert(copy.selected == SNX_VPAD_A);
+        assert(!strcmp(copy.bar[SNX_VPAD_BAR_LESS].label, "[ - ]"));
+        assert(!strcmp(copy.bar[SNX_VPAD_BAR_SIZE].label, "A 100%"));
+        assert(!strcmp(copy.bar[SNX_VPAD_BAR_MORE].label, "[ + ]"));
+        assert(!strcmp(copy.bar[SNX_VPAD_BAR_DONE].label, "[ Done ]"));
+        plus_x = copy.bar[SNX_VPAD_BAR_MORE].box[0];
+        done_x = copy.bar[SNX_VPAD_BAR_DONE].box[0];
+        y = copy.bar[SNX_VPAD_BAR_DONE].box[1];
+        assert(done_x > plus_x);
         stores = 0;
         assert(vpad_down(14, plus_x + 2, y + 2, safe) && vpad_up(14));
         assert(vpad_config()->at[SNX_VPAD_A].size == 110 && stores == 1);
+        snapshot();
+        assert(!strcmp(copy.bar[SNX_VPAD_BAR_SIZE].label, "A 110%"));
         assert(vpad_down(15, done_x + 2, y + 2, safe) && !vpad_editing());
+    }
+    /* the copy's stick ring where the finger landed, pressed, as the old draw put it */
+    {
+        float x = mx(SNX_VPAD_STICK_L) + 40, y = my(SNX_VPAD_STICK_L) - 30;
+        assert(vpad_down(21, x, y, safe));
+        snapshot();
+        {
+            const SnxVpadControlCopy* s = &copy.control[SNX_VPAD_STICK_L];
+            assert(s->pressed);
+            assert(fabsf(s->box[0] + s->box[2] / 2 - x) < 0.01f);
+            assert(fabsf(s->box[1] + s->box[3] / 2 - y) < 0.01f);
+        }
+        /* held, a move right of and below the landing point: the knob is the axis held, right and down positive */
+        vpad_move(21, x + 40, y + 30, safe);
+        snapshot();
+        {
+            const SnxVpadControlCopy* s = &copy.control[SNX_VPAD_STICK_L];
+            assert(s->knob_x > 0.0f && s->knob_y > 0.0f);
+        }
+        vpad_up(21);
+    }
+    /* the same stick in edit mode: its box is box()'s, its knob centred and it is not pressed */
+    {
+        float area[4];
+        snapshot();
+        memcpy(area, copy.control[SNX_VPAD_STICK_L].box, sizeof area);
+        vpad_edit(1);
+        assert(vpad_down(22, mx(SNX_VPAD_STICK_L) + 40, my(SNX_VPAD_STICK_L) - 30, safe));
+        snapshot();
+        {
+            const SnxVpadControlCopy* s = &copy.control[SNX_VPAD_STICK_L];
+            assert(!s->pressed && s->knob_x == 0.0f && s->knob_y == 0.0f);
+            assert(!memcmp(area, s->box, sizeof area));
+        }
+        vpad_up(22);
+        vpad_edit(0);
     }
     /* the input display's copy of the showcase: the buttons and each stick, right and down positive */
     {
@@ -298,6 +363,6 @@ int main(void) {
         vpad_showcase_state(&in);
         assert(fabsf(in.lx * in.lx + in.ly * in.ly - 1.0f) < 0.001f && in.lx > 0.0f && in.ly < 0.0f);
     }
-    puts("vpad: buttons, D-pad, sticks, actions, edit mode, .ini keys, drawing and the showcase passed");
+    puts("vpad: buttons, D-pad, sticks, actions, edit mode, .ini keys, the copy and the showcase passed");
     return 0;
 }

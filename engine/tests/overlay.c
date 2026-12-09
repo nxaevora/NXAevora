@@ -50,34 +50,11 @@ void logf_(int lvl, const char* fmt, ...) {
 }
 static SnxUiQuad quads[2048];
 static SnxUiList list;
-static void draw(void) {
-    overlay_place(SW, SH, &px, &py, &s);
-    C = overlay_cols(SW, s);
+static void reset_list(void) {
     list.q = quads;
     list.n = 0;
     list.max = 2048;
-    overlay_draw(&list, SW, SH, 0);
 }
-/* whether text shows anywhere on the picture, its letters a cell apart on one row (spaces draw nothing), each in rgba
-   unless any */
-static int shows_as(const char* text, int any, u32 rgba) {
-    int i, k;
-    for (i = 0; i < list.n; ++i) {
-        float x = list.q[i].x, y = list.q[i].y, step = 8.0f * (float)s;
-        for (k = 0; text[k]; ++k) {
-            unsigned char c = (unsigned char)text[k];
-            int j, found = c == ' ';
-            for (j = 0; j < list.n && !found; ++j)
-                found = list.q[j].x == x + (float)k * step && list.q[j].y == y &&
-                        list.q[j].u == SNX_CONTROLS_FONT_X + c % 16 * 8 &&
-                        list.q[j].v == SNX_CONTROLS_FONT_Y + c / 16 * 16 && (any || list.q[j].rgba == rgba);
-            if (!found) break;
-        }
-        if (!text[k]) return 1;
-    }
-    return 0;
-}
-static int shows(const char* text) { return shows_as(text, 1, 0); }
 /* the quad of a glyph at a cell, or -1 */
 static int glyph_at(int col, int row, u8 c) {
     int i;
@@ -234,14 +211,26 @@ int main(void) {
     overlay_place(3840, 2160, &x, &y, &sc);
     assert(sc == 4);
 
-    /* a notification over the game, until its time is up; off, nothing draws */
-    overlay_toast("Saved to slot 2", 1000);
-    assert(overlay_toasting(1000) && !overlay_toasting(1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u));
-    draw();
-    assert(shows("Saved to slot 2"));
-    overlay_toast("", 0);
-    draw();
-    assert(!list.n);
+    /* the toast's copy, which the engine ImGui snackbar draws (toast_view.cpp): its line and the time since it started
+       and left, until its 3000 ms are up; not shown for an empty line */
+    {
+        SnxOverlayToastCopy t;
+        overlay_toast("Saved to slot 2", 1000);
+        assert(overlay_toasting(1000));
+        overlay_toast_copy(&t, 1000);
+        assert(t.shown && !strcmp(t.text, "Saved to slot 2"));
+        assert(t.since_ms == 0 && t.left_ms == SNX_OVERLAY_TOAST_MS);
+        overlay_toast_copy(&t, 1000 + 1000ull * 1000000u);
+        assert(t.shown && t.since_ms == 1000 && t.left_ms == SNX_OVERLAY_TOAST_MS - 1000);
+        assert(!overlay_toasting(1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u));
+        overlay_toast_copy(&t, 1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u);
+        assert(!t.shown);
+        overlay_toast_copy(&t, 1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u + 1000000u);
+        assert(!t.shown);
+        overlay_toast("", 0);
+        overlay_toast_copy(&t, 0);
+        assert(!t.shown && !t.text[0]);
+    }
 
     /* ui.c: the atlas with the font's glyphs, white where a glyph's bit is, and sprites' alpha premultiplied */
     {
@@ -288,7 +277,7 @@ int main(void) {
         unsigned plain, focused;
         SnxOverlayError panel = panel_of("ENDER MAGNOLIA", "vulkan: the GPU device was lost (driver reset or crash)",
                                          "Share Log sends the game's log, which has what ran last.", NULL, NULL);
-        list.n = 0;
+        reset_list();
         overlay_error_draw(&list, SW, SH, &panel);
         overlay_place(SW, SH, &px, &py, &s);
         row_h = 16.0f * (float)s;

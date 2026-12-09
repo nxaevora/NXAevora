@@ -523,9 +523,17 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     fps_limit_text(g_opt_fps, limit, sizeof limit);
     frame = (ImguiFrame){0};
     keyboard_view(&frame.kb);
-    ui_lock();
-    prepare_screen_copy(&frame.prepare);
-    ui_unlock();
+    {
+        /* the clear part of the swapchain: vpad_copy's boxes count from it, and the ImGui display is the swapchain's
+           pixels (frame.w and frame.h below) */
+        int safe[4];
+        vk_ui_clear_part(safe);
+        ui_lock();
+        prepare_screen_copy(&frame.prepare);
+        overlay_toast_copy(&frame.toast, now);
+        vpad_copy(&frame.vpad, safe);
+        ui_unlock();
+    }
     frame.w = (float)g_vk.sc_extent.width;
     frame.h = (float)g_vk.sc_extent.height;
     frame.dt = dt;

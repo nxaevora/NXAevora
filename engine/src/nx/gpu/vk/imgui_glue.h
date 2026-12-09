@@ -14,6 +14,8 @@ extern "C" {
 #endif
 
 #include "nx/runtime/platform/prepare_screen.h"
+#include "nx/runtime/platform/overlay.h"
+#include "nx/runtime/platform/vpad.h"
 
 typedef struct {
     VkInstance instance;
@@ -80,15 +82,17 @@ typedef struct {
     int upscaler_out_w, upscaler_out_h; /* the size the upscaler made, 0 when unknown */
     ImguiKeyboard kb;
     SnxPrepareCopy prepare; /* the shader prepare screen's state, under ui_lock (imgui.c) */
+    SnxOverlayToastCopy toast; /* the toast's state, under ui_lock (imgui.c), for toast_view.cpp */
+    SnxVpadCopy vpad;          /* the on-screen controls' state, under ui_lock (imgui.c), for vpad_view.cpp */
 } ImguiFrame;
 int imgui_glue_frame(ImguiFrame* f); /* the keyboard's answer goes in f->kb */
 /* what the renderer's upscaler did for the next frame: vk_imgui_draw copies it to ImguiFrame */
 void imgui_frame_upscaler(int upscaler, int quality, int in_w, int in_h, int out_w, int out_h);
 void imgui_glue_unwanted(void); /* the windows are off: they want no input */
-/* The frame's draw data into cb, inside a rendering scope on the picture, in two parts: the overlay windows first,
-   then every other window. Only the first recorded part updates the textures. A new texture is uploaded first, on the
-   queue, which the caller keeps idle for it (vk_rec_sync) */
-int imgui_glue_overlay_count(void); /* the overlay lists of this frame */
+/* The frame's draw data into cb, inside a rendering scope on the picture, in two parts: the direct swapchain part
+   first (the background draw list, then the overlay windows), then every other window. Only the first recorded part
+   updates the textures. A new texture is uploaded first, on the queue, which the caller keeps idle for it (vk_rec_sync) */
+int imgui_glue_overlay_count(void); /* the direct part's lists of this frame (the background and the overlays) */
 void imgui_glue_record_overlays(VkCommandBuffer cb);
 void imgui_glue_record_rest(VkCommandBuffer cb);
 
