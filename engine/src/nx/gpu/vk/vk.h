@@ -1092,9 +1092,10 @@ u64 vk_cs_skipped(char* why, size_t size);
 
 /* render.c */
 void vk_render_end(void); /* ends the dynamic rendering pass, if one is open */
-/* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in;
-   safe is the picture's part clear of the system's bars (gpu/vk/ui.c) */
-void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]);
+/* the clear part of the swapchain, x, y, w and h in its pixels */
+void vk_ui_clear_part(int safe[4]);
+/* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in */
+void vk_ui_draw(VkCommandBuffer cb, VkImage sc);
 /* gpu/vk/postfx.c: the frame through the anti-aliasing pass (VK_AA_*). The image to read from, the size of src's
    image, or VK_NULL_HANDLE where the frame is shown as it is. It is in TRANSFER_SRC_OPTIMAL, or with for_sampling in
    SHADER_READ_ONLY_OPTIMAL, and *view is the view to sample it by */

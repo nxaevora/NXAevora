@@ -287,20 +287,19 @@ int overlay_keyboard_take(u32* ticket, char* out, size_t size) {
     snprintf(out, size, "%s", g_overlay.kb.text);
     return 0;
 }
-/* the notification: a band of one row in the picture's top left corner */
-static void toast_draw(SnxUiList* l, int sw, int sh) {
-    int px, py, s;
-    float cw, ch, w;
-    overlay_place(sw, sh, &px, &py, &s);
-    cw = 8.0f * (float)s;
-    ch = 16.0f * (float)s;
-    w = cw * (float)(strlen(toast) + 2);
-    ui_fill(l, cw, ch, w, ch, INK);
-    ui_text(l, 2 * cw, ch, s, toast, LIGHT);
-}
-void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
-    if (!l || !overlay_toasting(now_ns)) return;
-    toast_draw(l, sw, sh);
+/* the toast's state for the engine ImGui snackbar (gpu/vk/toast_view.cpp): not shown once its time is up or with no
+   text, and otherwise the time since it started and the time left */
+void overlay_toast_copy(SnxOverlayToastCopy* out, u64 now_ns) {
+    int left;
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    snprintf(out->text, sizeof out->text, "%s", toast);
+    if (!toast[0] || now_ns >= toast_until) return;
+    left = (int)((toast_until - now_ns) / 1000000u);
+    if (left > SNX_OVERLAY_TOAST_MS) left = SNX_OVERLAY_TOAST_MS;
+    out->shown = 1;
+    out->left_ms = left;
+    out->since_ms = SNX_OVERLAY_TOAST_MS - left;
 }
 int overlay_error_hit(const SnxOverlayRect* r, float x, float y) {
     return r && r->w > 0 && r->h > 0 && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;

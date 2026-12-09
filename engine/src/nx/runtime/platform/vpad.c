@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { KIND_BUTTON, KIND_DPAD, KIND_STICK };
+enum { KIND_BUTTON = SNX_VPAD_KIND_BUTTON, KIND_DPAD = SNX_VPAD_KIND_DPAD, KIND_STICK = SNX_VPAD_KIND_STICK };
 typedef struct {
     const char* name;
     int sprite, kind;
@@ -45,12 +45,11 @@ enum { VPAD_CONTROLS(ORDER_INDEX) ORDER_COUNT };
 VPAD_CONTROLS(ORDER_CHECK)
 typedef char vpad_order_count[ORDER_COUNT == SNX_VPAD_COUNT ? 1 : -1];
 /* the D-pad's directions (HidNpadButton bits 12 to 15) */
-#define DPAD_LEFT  (1u << 12)
-#define DPAD_UP    (1u << 13)
-#define DPAD_RIGHT (1u << 14)
-#define DPAD_DOWN  (1u << 15)
+#define DPAD_LEFT  SNX_VPAD_DPAD_LEFT
+#define DPAD_UP    SNX_VPAD_DPAD_UP
+#define DPAD_RIGHT SNX_VPAD_DPAD_RIGHT
+#define DPAD_DOWN  SNX_VPAD_DPAD_DOWN
 #define FINGERS    10
-#define STICK_KNOB 1.66f /* the ring is this many knobs wide (rEden) */
 #define DEADZONE   0.5f  /* of the D-pad's half: rEden's */
 
 #define DEF_SIZE    100 /* a control's, in percent */
@@ -235,18 +234,17 @@ static void stick_at(int c, float x, float y, const int safe[4]) {
 }
 
 /* edit mode's bar on top: less, the selected control's size, more, done; in cells of 8x16 at a whole scale */
-enum { BAR_LESS, BAR_SIZE, BAR_MORE, BAR_DONE, BAR_COUNT };
-static const int BAR_COLS[BAR_COUNT] = {5, 18, 5, 8};
+static const int BAR_COLS[SNX_VPAD_BAR_COUNT] = {5, 18, 5, 8};
 static int bar_scale(const int safe[4]) {
     int s = (safe[2] < safe[3] ? safe[2] : safe[3]) / 360;
     return s < 1 ? 1 : s;
 }
-static void bar(const int safe[4], float r[BAR_COUNT][4]) {
+static void bar(const int safe[4], float r[SNX_VPAD_BAR_COUNT][4]) {
     int i, s = bar_scale(safe), total = 0;
     float x;
-    for (i = 0; i < BAR_COUNT; ++i) total += BAR_COLS[i] + (i ? 2 : 0);
+    for (i = 0; i < SNX_VPAD_BAR_COUNT; ++i) total += BAR_COLS[i] + (i ? 2 : 0);
     x = (float)safe[0] + ((float)safe[2] - (float)(total * 8 * s)) / 2;
-    for (i = 0; i < BAR_COUNT; ++i) {
+    for (i = 0; i < SNX_VPAD_BAR_COUNT; ++i) {
         r[i][0] = x;
         r[i][1] = (float)(safe[1] + 8 * s);
         r[i][2] = (float)(BAR_COLS[i] * 8 * s);
@@ -261,15 +259,15 @@ static void resize(int step) {
     vpad_store_control(g_selected);
 }
 static int edit_down(Finger* f, float x, float y, const int safe[4]) {
-    float b[BAR_COUNT][4], r[4];
+    float b[SNX_VPAD_BAR_COUNT][4], r[4];
     bar(safe, b);
     f->control = -1;
-    if (inside(b[BAR_DONE], x, y)) {
+    if (inside(b[SNX_VPAD_BAR_DONE], x, y)) {
         vpad_edit(0);
         return 1;
     }
-    if (inside(b[BAR_LESS], x, y) || inside(b[BAR_MORE], x, y)) {
-        resize(inside(b[BAR_LESS], x, y) ? -10 : 10);
+    if (inside(b[SNX_VPAD_BAR_LESS], x, y) || inside(b[SNX_VPAD_BAR_MORE], x, y)) {
+        resize(inside(b[SNX_VPAD_BAR_LESS], x, y) ? -10 : 10);
         return 1;
     }
     f->control = hit(x, y, safe);
@@ -386,92 +384,74 @@ void vpad_edit(int on) {
 int vpad_editing(void) { return g_edit; }
 int vpad_shown(void) { return g_settings.show_controls || g_edit; }
 
-/* the pressed D-pad (dpad, DPAD_ bits): one direction is the up sprite turned, two the up-left one */
-static void dpad_draw(SnxUiList* l, const float r[4], u32 alpha, u32 dpad) {
-    static const u32 one[4] = {DPAD_UP, DPAD_RIGHT, DPAD_DOWN, DPAD_LEFT};
-    static const u32 two[4] = {DPAD_UP | DPAD_LEFT, DPAD_UP | DPAD_RIGHT, DPAD_DOWN | DPAD_RIGHT,
-                               DPAD_DOWN | DPAD_LEFT};
-    int t;
-    for (t = 0; t < 4; ++t) {
-        if (dpad == one[t]) {
-            ui_sprite(l, SNX_SPRITE_DPAD_UP, r[0], r[1], r[2], r[3], alpha, t);
-            return;
-        }
-        if (dpad == two[t]) {
-            ui_sprite(l, SNX_SPRITE_DPAD_UP_LEFT, r[0], r[1], r[2], r[3], alpha, t);
-            return;
-        }
-    }
-    ui_sprite(l, SNX_SPRITE_DPAD, r[0], r[1], r[2], r[3], alpha, 0);
+/* whether a control is a round button: the face buttons and the stick clicks */
+static int round_button(int c) {
+    return c == SNX_VPAD_A || c == SNX_VPAD_B || c == SNX_VPAD_X || c == SNX_VPAD_Y || c == SNX_VPAD_L3 ||
+           c == SNX_VPAD_R3;
 }
-/* a stick's ring on r, its knob ax, ay (-1 to 1 right and down) from the middle, the pressed one when pressed */
-static void knob_draw(SnxUiList* l, const float r[4], float ax, float ay, int pressed, u32 alpha) {
-    float kw = r[2] / STICK_KNOB, kh = r[3] / STICK_KNOB;
-    float mx = r[0] + r[2] / 2 + ax * r[2] / 2, my = r[1] + r[3] / 2 + ay * r[3] / 2;
-    ui_sprite(l, SNX_SPRITE_STICK_RANGE, r[0], r[1], r[2], r[3], alpha, 0);
-    ui_sprite(l, pressed ? SNX_SPRITE_STICK_PRESSED : SNX_SPRITE_STICK, mx - kw / 2, my - kh / 2, kw, kh, alpha, 0);
-}
-static void stick_draw(SnxUiList* l, int c, float r[4], const int safe[4], u32 alpha) {
-    int s = stick_of(c), held = g_held >> c & 1;
-    if (held && !g_edit) { /* the ring where the finger landed, the knob where it is */
-        r[0] = (float)safe[0] + g_middle[s][0] * (float)safe[2] - r[2] / 2;
-        r[1] = (float)safe[1] + g_middle[s][1] * (float)safe[3] - r[3] / 2;
-        knob_draw(l, r, g_axis[s][0], g_axis[s][1], 1, alpha);
-    } else
-        knob_draw(l, r, 0, 0, 0, alpha);
-}
-static void outline(SnxUiList* l, const float r[4], float t, u32 rgba) {
-    ui_fill(l, r[0] - t, r[1] - t, r[2] + 2 * t, t, rgba);
-    ui_fill(l, r[0] - t, r[1] + r[3], r[2] + 2 * t, t, rgba);
-    ui_fill(l, r[0] - t, r[1], t, r[3], rgba);
-    ui_fill(l, r[0] + r[2], r[1], t, r[3], rgba);
-}
-static void edit_draw(SnxUiList* l, const int safe[4]) {
-    const u32 ink = 0xF03A4145u, page = 0xFFBED6DAu, line = 0x40FFFFFFu;
-    float b[BAR_COUNT][4], r[4], g = grid(safe), v;
-    int s = bar_scale(safe);
-    char label[32];
-    if (g_settings.snap_to_grid && g > 0) {
-        for (v = (float)safe[0]; v <= (float)(safe[0] + safe[2]); v += g)
-            ui_fill(l, v, (float)safe[1], 1, (float)safe[3], line);
-        for (v = (float)safe[1]; v <= (float)(safe[1] + safe[3]); v += g)
-            ui_fill(l, (float)safe[0], v, (float)safe[2], 1, line);
-    }
-    if (g_selected >= 0) {
-        box(g_selected, safe, r);
-        outline(l, r, (float)(2 * s), 0xFF00C8FFu);
-    }
-    bar(safe, b);
-    ui_fill(l, b[0][0] - (float)(8 * s), b[0][1] - (float)(4 * s),
-            b[BAR_DONE][0] + b[BAR_DONE][2] - b[0][0] + (float)(16 * s), (float)(24 * s), ink);
-    ui_text(l, b[BAR_LESS][0], b[BAR_LESS][1], s, "[ - ]", page);
-    if (g_selected >= 0)
-        snprintf(label, sizeof label, "%s %d%%", INFO[g_selected].name, g_vpad.at[g_selected].size);
-    else
-        snprintf(label, sizeof label, "Tap a control");
-    ui_text(l, b[BAR_SIZE][0] + (b[BAR_SIZE][2] - (float)(strlen(label) * 8 * (size_t)s)) / 2, b[BAR_SIZE][1], s, label,
-            page);
-    ui_text(l, b[BAR_MORE][0], b[BAR_MORE][1], s, "[ + ]", page);
-    ui_text(l, b[BAR_DONE][0], b[BAR_DONE][1], s, "[ Done ]", page);
-}
-void vpad_draw(SnxUiList* l, const int safe[4]) {
-    int c;
-    float r[4];
-    u32 alpha;
+void vpad_copy(SnxVpadCopy* out, const int safe[4]) {
+    int c, op;
+    float r[4], b[SNX_VPAD_BAR_COUNT][4];
+    char label[SNX_VPAD_LABEL];
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->selected = -1;
+    if (!safe) return;
+    for (c = 0; c < 4; ++c) out->safe[c] = (float)safe[c];
     placed();
-    if (!g_settings.show_controls && !g_edit) return;
+    out->shown = g_settings.show_controls || g_edit;
+    out->editing = g_edit;
+    out->selected = g_selected;
     /* in edit mode even a clear pad shows where its controls are */
-    alpha = (u32)(clampi(g_edit && g_settings.controls_opacity < 50 ? 50 : g_settings.controls_opacity, 0, 100) * 255 / 100);
-    if (g_edit) edit_draw(l, safe);
+    op = g_edit && g_settings.controls_opacity < 50 ? 50 : g_settings.controls_opacity;
+    op = clampi(op, 0, 100);
+    out->alpha = (float)op / 100.0f;
     for (c = 0; c < SNX_VPAD_COUNT; ++c) {
-        if (!g_settings.control_shown[c]) continue;
+        SnxVpadControlCopy* d = &out->control[c];
+        int held = (int)(g_held >> c & 1);
+        d->shown = out->shown && g_settings.control_shown[c];
+        d->kind = INFO[c].kind;
+        d->round = round_button(c);
+        snprintf(d->label, sizeof d->label, "%s", INFO[c].name);
         box(c, safe, r);
-        if (INFO[c].kind == KIND_DPAD)
-            dpad_draw(l, r, alpha, g_dpad);
-        else if (INFO[c].kind == KIND_STICK)
-            stick_draw(l, c, r, safe, alpha);
+        d->box[0] = r[0];
+        d->box[1] = r[1];
+        d->box[2] = r[2];
+        d->box[3] = r[3];
+        if (INFO[c].kind == KIND_DPAD) {
+            d->dpad = g_dpad;
+        } else if (INFO[c].kind == KIND_STICK) {
+            int s = stick_of(c);
+            if (held && !g_edit) { /* the ring where the finger landed, the knob where it is */
+                d->box[0] = (float)safe[0] + g_middle[s][0] * (float)safe[2] - r[2] / 2;
+                d->box[1] = (float)safe[1] + g_middle[s][1] * (float)safe[3] - r[3] / 2;
+                d->pressed = 1;
+                d->knob_x = g_axis[s][0];
+                d->knob_y = g_axis[s][1];
+            }
+        } else {
+            d->pressed = held;
+        }
+    }
+    if (g_edit) {
+        float g = grid(safe);
+        out->snap = g_settings.snap_to_grid && g > 0.0f;
+        out->grid = g;
+        bar(safe, b);
+        for (c = 0; c < SNX_VPAD_BAR_COUNT; ++c) {
+            out->bar[c].box[0] = b[c][0];
+            out->bar[c].box[1] = b[c][1];
+            out->bar[c].box[2] = b[c][2];
+            out->bar[c].box[3] = b[c][3];
+        }
+        snprintf(out->bar[SNX_VPAD_BAR_LESS].label, sizeof out->bar[SNX_VPAD_BAR_LESS].label, "%s", "[ - ]");
+        snprintf(out->bar[SNX_VPAD_BAR_MORE].label, sizeof out->bar[SNX_VPAD_BAR_MORE].label, "%s", "[ + ]");
+        snprintf(out->bar[SNX_VPAD_BAR_DONE].label, sizeof out->bar[SNX_VPAD_BAR_DONE].label, "%s", "[ Done ]");
+        if (g_selected >= 0)
+            snprintf(label, sizeof label, "%s %d%%", INFO[g_selected].name, g_vpad.at[g_selected].size);
         else
-            ui_sprite(l, INFO[c].sprite + (int)(g_held >> c & 1), r[0], r[1], r[2], r[3], alpha, 0);
+            snprintf(label, sizeof label, "%s", "Tap a control");
+        snprintf(out->bar[SNX_VPAD_BAR_SIZE].label, sizeof out->bar[SNX_VPAD_BAR_SIZE].label, "%s", label);
     }
 }
 

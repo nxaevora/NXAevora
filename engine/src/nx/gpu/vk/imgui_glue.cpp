@@ -22,6 +22,12 @@ bool g_vk_failed; /* the backend got an error result: set on the frame's thread,
 ImGuiContext* g_ctx;
 debug_overlay::OverlayDrawLists g_overlays{};
 
+/* The background draw list carries the on-screen controls and the toast. It is not an overlay list, and it draws under
+   every window: it goes first in the direct part and stays out of the rest part, which the menu image renders. */
+ImDrawList* background_list() { return ImGui::GetBackgroundDrawList(); }
+bool has_background_list() { return background_list()->VtxBuffer.Size > 0; }
+int direct_part_list_count() { return g_overlays.count + (has_background_list() ? 1 : 0); }
+
 void check_vk_result(VkResult r) {
     if (r < 0) g_vk_failed = true;
 }
@@ -32,7 +38,7 @@ bool IsOverlayList(const ImDrawList* list) {
     return false;
 }
 
-/* The draw data of one part: the overlay lists, or every other list. */
+/* The draw data of one part: the direct swapchain part (the background and the overlay lists), or every other list. */
 void BuildPart(ImDrawData* out, bool overlays) {
     const ImDrawData* all = ImGui::GetDrawData();
     out->DisplayPos = all->DisplayPos;
@@ -41,11 +47,12 @@ void BuildPart(ImDrawData* out, bool overlays) {
     out->OwnerViewport = all->OwnerViewport;
     out->Valid = true;
     if (overlays) {
+        if (has_background_list()) out->AddDrawList(background_list());
         for (int i = 0; i < g_overlays.count; ++i) out->AddDrawList(g_overlays.lists[i]);
         return;
     }
     for (ImDrawList* list : all->CmdLists)
-        if (!IsOverlayList(list)) out->AddDrawList(list);
+        if (list != background_list() && !IsOverlayList(list)) out->AddDrawList(list);
 }
 
 bool add_fonts(const ImguiGlueInit* in) {
@@ -164,10 +171,10 @@ extern "C" void imgui_glue_unwanted(void) {
     imgui_input_publish(&none);
 }
 
-extern "C" int imgui_glue_overlay_count(void) { return g_overlays.count; }
+extern "C" int imgui_glue_overlay_count(void) { return direct_part_list_count(); }
 
 extern "C" void imgui_glue_record_overlays(VkCommandBuffer cb) {
-    if (!g_ready || g_overlays.count <= 0) return;
+    if (!g_ready || direct_part_list_count() <= 0) return;
     ImDrawData part;
     BuildPart(&part, true);
     /* This part always carries the texture updates, so it draws at 0 vertices too: a 0-vertex
@@ -180,8 +187,8 @@ extern "C" void imgui_glue_record_rest(VkCommandBuffer cb) {
     if (!g_ready) return;
     ImDrawData part;
     BuildPart(&part, false);
-    /* The overlays went first, so they carry the texture updates: a second list would repeat them. */
-    part.Textures = g_overlays.count > 0 ? nullptr : ImGui::GetDrawData()->Textures;
+    /* The direct part went first, so it carries the texture updates: a second list would repeat them. */
+    part.Textures = direct_part_list_count() > 0 ? nullptr : ImGui::GetDrawData()->Textures;
     /* Only a part without Textures may skip at 0 vertices; the part that carries them always draws. */
     if (part.Textures != nullptr || part.TotalVtxCount > 0) ImGui_ImplVulkan_RenderDrawData(&part, cb);
 }

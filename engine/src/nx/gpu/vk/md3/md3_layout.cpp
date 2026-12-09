@@ -140,6 +140,20 @@ float PrepareFadeAlpha(int elapsed_ms, bool reduce_motion) {
     return 1.0f - static_cast<float>(elapsed_ms) / static_cast<float>(kPrepareFadeMs);
 }
 
+float ToastAlpha(int since_start_ms, int left_ms, bool reduce_motion) {
+    if (reduce_motion) return 1.0f;
+    float fade_in = 1.0f;
+    float fade_out = 1.0f;
+    if (since_start_ms < 0) since_start_ms = 0;
+    if (left_ms < 0) left_ms = 0;
+    if (since_start_ms < kToastFadeInMs) fade_in = static_cast<float>(since_start_ms) / static_cast<float>(kToastFadeInMs);
+    if (left_ms < kToastFadeOutMs) fade_out = static_cast<float>(left_ms) / static_cast<float>(kToastFadeOutMs);
+    const float alpha = fade_in < fade_out ? fade_in : fade_out;
+    if (alpha < 0.0f) return 0.0f;
+    if (alpha > 1.0f) return 1.0f;
+    return alpha;
+}
+
 float FollowStep(float value, float target, float dt, float tau) {
     if (!std::isfinite(value) || !std::isfinite(target)) return target;
     if (!std::isfinite(tau) || tau <= 0.0f) return target;

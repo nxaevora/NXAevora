@@ -1,11 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The runtime's dialogs over the game, drawn by the renderer as quads (ui.h) in the theme's look (src/gui, the YoRHa
-   theme): the toast, the stopped game's panel, and the state of the software keyboard's box. The in-game menu is the
-   engine menu (gpu/vk/engine_menu.h) */
+/* The runtime's dialogs over the game in the theme's look (src/gui, the YoRHa theme): the stopped game's panel, drawn
+   by the renderer as quads (ui.h), the state of the software keyboard's box, and the toast's state, which the engine
+   ImGui snackbar draws (gpu/vk/toast_view.cpp). The in-game menu is the engine menu (gpu/vk/engine_menu.h) */
 #ifndef SNX_OVERLAY_H
 #define SNX_OVERLAY_H
+#include <stddef.h>
+#include <stdint.h>
+/* The C++ units that include this header (gpu/vk/imgui_glue.h) take only the toast's copy: ui.h is the C dialect's */
+#ifdef __cplusplus
+typedef uint64_t u64;
+typedef uint32_t u32;
+#else
 #include "nx/runtime/platform/ui.h"
+#endif
 
 #define OVERLAY_COLS     40 /* a dialog, in cells of the 8x16 font: the narrowest */
 #define OVERLAY_COLS_MAX 72 /* and the widest, as far as three quarters of the picture let it */
@@ -26,13 +34,20 @@ void overlay_set_display_scale(float scale);
 int overlay_display_percent(void); /* that scale, in percent */
 /* where a dialog goes on a picture of sw x sh pixels: its corner and the whole number it is scaled by */
 void overlay_place(int sw, int sh, int* x, int* y, int* scale);
-/* over the game a notification until its time is up, at now_ns (plat_ns) */
-void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns);
-/* a notification of one line in the picture's corner for SNX_OVERLAY_TOAST_MS from now_ns: a save state saved or
-   loaded, a screenshot taken. Under ui_lock */
+/* a notification of one line for SNX_OVERLAY_TOAST_MS from now_ns: a save state saved or loaded, a screenshot taken.
+   Under ui_lock */
 #define SNX_OVERLAY_TOAST_MS 3000
+#define SNX_OVERLAY_TOAST_TEXT (OVERLAY_COLS_MAX + 1) /* its bytes, a 0 after them */
 void overlay_toast(const char* text, u64 now_ns);
 int overlay_toasting(u64 now_ns); /* one shows */
+/* the toast's state at one moment, for the engine ImGui snackbar (gpu/vk/toast_view.cpp): its line, whether it shows,
+   and the time since it started and until it ends, both in ms (0 when it does not show) */
+typedef struct {
+    char text[SNX_OVERLAY_TOAST_TEXT];
+    int shown;
+    int since_ms, left_ms;
+} SnxOverlayToastCopy;
+void overlay_toast_copy(SnxOverlayToastCopy* out, u64 now_ns); /* under ui_lock */
 /* the columns a dialog takes at scale on a picture sw wide: as many as three quarters of it holds, within OVERLAY_COLS
    and OVERLAY_COLS_MAX */
 int overlay_cols(int sw, int scale);
@@ -50,7 +65,9 @@ typedef struct {
     /* drawn: where the log's link and each item are, empty when not shown */
     SnxOverlayRect link, items[SNX_OVERLAY_ERROR_ITEMS];
 } SnxOverlayError;
+#ifndef __cplusplus /* a SnxUiList is the C units' (ui.h) */
 void overlay_error_draw(SnxUiList* l, int sw, int sh, SnxOverlayError* e);
+#endif
 /* 1 when x, y falls in r, an empty one taking nothing */
 int overlay_error_hit(const SnxOverlayRect* r, float x, float y);
 

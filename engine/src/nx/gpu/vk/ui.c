@@ -266,7 +266,7 @@ static void vertex(Vertex* v, float x, float y, float u, float t, u32 rgba) {
     v->rgba = rgba;
     snx_le32_array(v, sizeof *v / 4); /* the device reads the words little-endian: the colour's low byte is R */
 }
-void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]) {
+void vk_ui_draw(VkCommandBuffer cb, VkImage sc) {
     SnxUiList list = {g_quads, 0, MAX_QUADS};
     int sw = (int)g_vk.sc_extent.width, sh = (int)g_vk.sc_extent.height, n, i, run;
     VkImageView view;
@@ -282,8 +282,6 @@ void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]) {
     atlas_upload(cb);
     /* the first quad covers the picture: it makes its alpha 1 (g_pipe_alpha), whatever the game's frame left in it */
     ui_fill(&list, 0, 0, (float)sw, (float)sh, 0xFFFFFFFFu);
-    vpad_draw(&list, safe);
-    overlay_draw(&list, sw, sh, plat_ns());
     ui_unlock();
     n = list.n;
     if (!n || !g_atlas || !pipeline_make(g_vk.sc_format) || !(view = sc_view(sc))) return;
