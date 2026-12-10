@@ -8,70 +8,30 @@
 #include "common/cpu/recompiler/llvm/link.h"
 #include "nx/loader/module_abi.h"
 #include "nx/loader/unit_cache.h"
+#include "nx/loader/module_pool.h"
 #include "common/cpu/recompiler/llvm/rtlib_object.h"
 #include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
 
-typedef struct {
-    size_t first, last; /* functions */
-    unsigned char* object;
-    size_t size;
-    int reused; /* the object came from the unit cache */
-} Unit;
+typedef SnxModuleUnit Unit; /* first, last: functions */
 
 typedef struct {
     SnxCodegen* codegen;
     const SnxLlvmBuild* build;
     SnxUnitCache* cache; /* NULL: every unit compiled */
     Unit* units;
-    size_t count, next, done;
-    int failed;
-    char error[1024];
-#ifdef _WIN32
-    CRITICAL_SECTION lock;
-#else
-    pthread_mutex_t lock;
-#endif
+    size_t count;
 } Queue;
-
-static void lock(Queue* q) {
-#ifdef _WIN32
-    EnterCriticalSection(&q->lock);
-#else
-    pthread_mutex_lock(&q->lock);
-#endif
-}
-static void unlock(Queue* q) {
-#ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
-#else
-    pthread_mutex_unlock(&q->lock);
-#endif
-}
-
-static int save_ir(SnxIr* ir, const char* dir, const char* name) {
-    char *text = snx_ir_text(ir), *file = snx_format("%s.ll", name), *path = snx_path_join(dir, file);
-    int rc = snx_write_file(path, text, strlen(text));
-    LLVMDisposeMessage(text);
-    free(file);
-    free(path);
-    return rc;
-}
 
 static SnxIr* new_ir(const SnxLlvmBuild* build, const char* name, char* error, size_t error_size) {
     return snx_ir_new(name, build->opt, error, error_size);
 }
 
 /* one chunk of functions, as module.c's code_NNN.c */
-static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) {
+static int compile_unit(void* context, size_t index, char* error, size_t error_size) {
+    Queue* q = (Queue*)context;
     Unit* u = &q->units[index];
     char name[32];
     size_t i;
@@ -83,7 +43,7 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     snx_ir_tune(ir, q->build->tuning);
     snx_ir_stale_checks(ir);
     for (i = u->first; i < u->last; ++i) snx_ir_emit(ir, q->codegen, &q->codegen->functions[i]);
-    rc = q->build->keep_ir && save_ir(ir, q->build->keep_ir, name);
+    rc = q->build->keep_ir && snx_module_save_ir(ir, q->build->keep_ir, name);
     if (rc) snprintf(error, error_size, "cannot save the IR of %s", name);
     if (!rc && q->cache)
         rc = snx_unit_cache_object(q->cache, ir, &u->object, &u->size, &u->reused, NULL, error, error_size);
@@ -93,93 +53,9 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     return rc;
 }
 
-static void worker(Queue* q) {
-    char error[1024], name[32], *label;
-    double start, seconds;
-    for (;;) {
-        size_t i;
-        int rc;
-        lock(q);
-        if (snx_abort_requested() && !q->failed) {
-            q->failed = 1;
-            snprintf(q->error, sizeof(q->error), "aborted by the player, %zu of %zu code units compiled", q->done,
-                     q->count);
-        }
-        if (q->failed || q->next == q->count) {
-            unlock(q);
-            return;
-        }
-        i = q->next++;
-        unlock(q);
-        error[0] = 0;
-        start = snx_seconds();
-        rc = compile_unit(q, i, error, sizeof(error));
-        seconds = snx_seconds() - start;
-        label = rc || q->build->quiet ? NULL : snx_chunk_label(q->codegen, q->units[i].first, q->units[i].last);
-        lock(q);
-        ++q->done;
-        if (rc && !q->failed) {
-            q->failed = 1;
-            snprintf(q->error, sizeof(q->error), "%s", error);
-        }
-        if (label) {
-            /* every unit: a line every few seconds or minutes, whichever the machine manages */
-            sprintf(name, "code_%03lu", (unsigned long)i);
-            snx_report_unit(q->done, q->count + 1, name, label, q->units[i].reused, seconds); /* + the descriptor */
-        }
-        unlock(q);
-        free(label);
-    }
-}
-#ifdef _WIN32
-static DWORD WINAPI thread_main(LPVOID p) {
-    worker((Queue*)p);
-    return 0;
-}
-#else
-static void* thread_main(void* p) {
-    worker((Queue*)p);
-    return NULL;
-}
-#endif
-
-static void run(Queue* q, unsigned jobs) {
-    unsigned i, created = 0;
-#ifdef _WIN32
-    HANDLE* threads;
-    InitializeCriticalSection(&q->lock);
-#else
-    pthread_t* threads;
-    pthread_mutex_init(&q->lock, NULL);
-#endif
-    if (jobs > q->count) jobs = (unsigned)q->count;
-    if (jobs < 1) jobs = 1;
-    threads = snx_alloc(jobs * sizeof(*threads));
-    for (i = 1; i < jobs; ++i) {
-#ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, thread_main, q, 0, NULL);
-        if (!h) break;
-        threads[created++] = h;
-#else
-        if (pthread_create(&threads[created], NULL, thread_main, q)) break;
-        ++created;
-#endif
-    }
-    worker(q);
-    for (i = 0; i < created; ++i) {
-#ifdef _WIN32
-        WaitForSingleObject(threads[i], INFINITE);
-        CloseHandle(threads[i]);
-#else
-        pthread_join(threads[i], NULL);
-#endif
-    }
-#ifdef _WIN32
-    DeleteCriticalSection(&q->lock);
-#else
-    pthread_mutex_destroy(&q->lock);
-#endif
-    free(threads);
+static char* unit_label(void* context, size_t index) {
+    const Queue* q = (const Queue*)context;
+    return q->build->quiet ? NULL : snx_chunk_label(q->codegen, q->units[index].first, q->units[index].last);
 }
 
 /* ---- the module descriptor: module.c's emit_module, as IR ---- */
@@ -515,10 +391,12 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     }
     if (!options->quiet)
         printf("LLVM: %lu code unit%s and the module descriptor\n", (unsigned long)q.count, q.count == 1 ? "" : "s");
-    if (q.count) run(&q, build->jobs);
-    if (q.failed) {
-        snx_error("LLVM backend: %s", q.error);
-        goto done;
+    if (q.count) {
+        SnxUnitPool pool = {q.units, q.count, build->jobs, 1, &q, compile_unit, unit_label};
+        if (snx_unit_pool_run(&pool, error, sizeof(error))) {
+            snx_error("LLVM backend: %s", error);
+            goto done;
+        }
     }
     /* the module descriptor */
     start = snx_seconds();
@@ -541,7 +419,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     if (options->jit_cache && !options->quiet)
         printf("AOT pack: %lu cached function%s%s\n", (unsigned long)variant_count, variant_count == 1 ? "" : "s",
                variant_count ? "" : " (the cache did not match the game)");
-    if ((build->keep_ir && save_ir(ir, build->keep_ir, "module")) ||
+    if ((build->keep_ir && snx_module_save_ir(ir, build->keep_ir, "module")) ||
         snx_ir_object(ir, build->opt, &module_object, &module_size, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;

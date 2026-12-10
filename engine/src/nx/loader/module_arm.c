@@ -10,18 +10,13 @@
 #include "nx/loader/module_ir.h"
 #include "nx/loader/module_abi.h"
 #include "nx/loader/unit_cache.h"
+#include "nx/loader/module_pool.h"
 #include "common/cpu/arm/llvm.h"
 #include "common/cpu/recompiler/llvm/link.h"
 #include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
 
 /* the most code one block may run through: the block compiler's limit, in instructions (A32) or halfwords (Thumb) */
 #define BLOCK_LIMIT 65536
@@ -345,12 +340,7 @@ static int compare_block(const void* a, const void* b) {
 
 /* ---- the units: blocks [first, last), compiled in parallel as module_llvm.c compiles its chunks ---- */
 
-typedef struct {
-    size_t first, last;
-    unsigned char* object;
-    size_t size;
-    int reused; /* the object came from the unit cache */
-} Unit;
+typedef SnxModuleUnit Unit; /* first, last: blocks */
 
 typedef struct {
     const SnxProgram* program;
@@ -359,39 +349,8 @@ typedef struct {
     const SnxLlvmBuild* build;
     SnxUnitCache* cache; /* the units' objects kept between recompiles (NULL: none), an interrupted one's too */
     Unit* units;
-    size_t count, next, done;
-    int failed;
-    char error[1024];
-#ifdef _WIN32
-    CRITICAL_SECTION lock;
-#else
-    pthread_mutex_t lock;
-#endif
+    size_t count;
 } Queue;
-
-static void lock(Queue* q) {
-#ifdef _WIN32
-    EnterCriticalSection(&q->lock);
-#else
-    pthread_mutex_lock(&q->lock);
-#endif
-}
-static void unlock(Queue* q) {
-#ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
-#else
-    pthread_mutex_unlock(&q->lock);
-#endif
-}
-
-static int save_ir(SnxIr* ir, const char* dir, const char* name) {
-    char *text = snx_ir_text(ir), *file = snx_format("%s.ll", name), *path = snx_path_join(dir, file);
-    int rc = snx_write_file(path, text, strlen(text));
-    LLVMDisposeMessage(text);
-    free(file);
-    free(path);
-    return rc;
-}
 
 /* Block chaining: a block that ends where a block of the module starts goes on to it by a tail call, instead of
    returning to the runtime's loop (arm_thread_run), which looks the next block up after every one. Each of the
@@ -476,7 +435,8 @@ static void chain_block(SnxIr* ir, LLVMValueRef fn, SnxU32 key, const SnxU32* ne
     free(rets);
 }
 
-static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) {
+static int compile_unit(void* context, size_t index, char* error, size_t error_size) {
+    Queue* q = (Queue*)context;
     Unit* u = &q->units[index];
     char name[32], block[16];
     size_t i, units;
@@ -518,7 +478,7 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
         snx_ir_free(ir);
         return -1;
     }
-    rc = q->build->keep_ir && save_ir(ir, q->build->keep_ir, name);
+    rc = q->build->keep_ir && snx_module_save_ir(ir, q->build->keep_ir, name);
     if (rc) snprintf(error, error_size, "cannot save the IR of %s", name);
     if (!rc && q->cache)
         rc = snx_unit_cache_object(q->cache, ir, &u->object, &u->size, &u->reused, NULL, error, error_size);
@@ -528,91 +488,13 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     return rc;
 }
 
-static void worker(Queue* q) {
-    char error[1024], name[32], *label;
-    double start, seconds;
-    for (;;) {
-        size_t i;
-        int rc;
-        lock(q);
-        if (q->failed || q->next == q->count) {
-            unlock(q);
-            return;
-        }
-        i = q->next++;
-        unlock(q);
-        error[0] = 0;
-        start = snx_seconds();
-        rc = compile_unit(q, i, error, sizeof(error));
-        seconds = snx_seconds() - start;
-        label = rc || q->build->quiet
-                    ? NULL
-                    : snx_format("%08lx-%08lx, %lu blocks", (unsigned long)(q->blocks[q->units[i].first].key & ~1u),
-                                 (unsigned long)(q->blocks[q->units[i].last - 1].key & ~1u),
-                                 (unsigned long)(q->units[i].last - q->units[i].first));
-        lock(q);
-        ++q->done;
-        if (rc && !q->failed) {
-            q->failed = 1;
-            snprintf(q->error, sizeof(q->error), "%s", error);
-        }
-        if (label) {
-            sprintf(name, "code_%03lu", (unsigned long)i);
-            snx_report_unit(q->done, q->count + 1, name, label, q->units[i].reused, seconds); /* + the descriptor */
-        }
-        unlock(q);
-        free(label);
-    }
-}
-#ifdef _WIN32
-static DWORD WINAPI thread_main(LPVOID p) {
-    worker((Queue*)p);
-    return 0;
-}
-#else
-static void* thread_main(void* p) {
-    worker((Queue*)p);
-    return NULL;
-}
-#endif
-
-static void run(Queue* q, unsigned jobs) {
-    unsigned i, created = 0;
-#ifdef _WIN32
-    HANDLE* threads;
-    InitializeCriticalSection(&q->lock);
-#else
-    pthread_t* threads;
-    pthread_mutex_init(&q->lock, NULL);
-#endif
-    if (jobs > q->count) jobs = (unsigned)q->count;
-    if (jobs < 1) jobs = 1;
-    threads = snx_alloc(jobs * sizeof(*threads));
-    for (i = 1; i < jobs; ++i) {
-#ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, thread_main, q, 0, NULL);
-        if (!h) break;
-        threads[created++] = h;
-#else
-        if (pthread_create(&threads[created], NULL, thread_main, q)) break;
-        ++created;
-#endif
-    }
-    worker(q);
-    for (i = 0; i < created; ++i) {
-#ifdef _WIN32
-        WaitForSingleObject(threads[i], INFINITE);
-        CloseHandle(threads[i]);
-#else
-        pthread_join(threads[i], NULL);
-#endif
-    }
-#ifdef _WIN32
-    DeleteCriticalSection(&q->lock);
-#else
-    pthread_mutex_destroy(&q->lock);
-#endif
-    free(threads);
+static char* unit_label(void* context, size_t index) {
+    const Queue* q = (const Queue*)context;
+    const Unit* u = &q->units[index];
+    return q->build->quiet
+               ? NULL
+               : snx_format("%08lx-%08lx, %lu blocks", (unsigned long)(q->blocks[u->first].key & ~1u),
+                            (unsigned long)(q->blocks[u->last - 1].key & ~1u), (unsigned long)(u->last - u->first));
 }
 
 /* ---- the descriptor: SnxArmModule, a constant the exported snx_module_arm() returns ---- */
@@ -757,15 +639,17 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     if (!options->quiet)
         printf("LLVM: %lu code unit%s and the module descriptor\n", (unsigned long)q.count, q.count == 1 ? "" : "s");
-    if (q.count) run(&q, build->jobs);
-    if (q.failed) {
-        snx_error("LLVM backend: %s", q.error);
-        goto done;
+    if (q.count) {
+        SnxUnitPool pool = {q.units, q.count, build->jobs, 0, &q, compile_unit, unit_label};
+        if (snx_unit_pool_run(&pool, error, sizeof(error))) {
+            snx_error("LLVM backend: %s", error);
+            goto done;
+        }
     }
     start = snx_seconds();
     ir = snx_ir_new("module", build->opt, error, sizeof(error));
     if (!ir || emit_descriptor(ir, d.blocks, d.count, options, loaded, error, sizeof(error)) ||
-        (build->keep_ir && save_ir(ir, build->keep_ir, "module")) ||
+        (build->keep_ir && snx_module_save_ir(ir, build->keep_ir, "module")) ||
         snx_ir_object(ir, build->opt, &module_object, &module_size, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;
