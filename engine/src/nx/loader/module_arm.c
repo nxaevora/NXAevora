@@ -12,6 +12,7 @@
 #include "nx/loader/unit_cache.h"
 #include "nx/loader/module_pool.h"
 #include "common/cpu/arm/llvm.h"
+#include "common/cpu/arm/successors.h"
 #include "common/cpu/recompiler/llvm/link.h"
 #include "snx_settings.h"
 #include <stdio.h>
@@ -20,7 +21,7 @@
 
 /* the most code one block may run through: the block compiler's limit, in instructions (A32) or halfwords (Thumb) */
 #define BLOCK_LIMIT 65536
-/* the most blocks one block goes on to: a32_next and thumb_next queue its branch's target and what follows it */
+/* the most blocks one block goes on to: snx_arm_successors finds its branch's target and what follows it */
 #define SUCCESSORS  2
 /* the module's i64 the runtime writes (SnxArmModule.poll_offset), which chained blocks read */
 #define POLL_OFFSET "snx_arm_poll_offset"
@@ -106,130 +107,13 @@ static void queue_pointer(Discovery* d, SnxU64 pointer) {
     queue(d, (SnxU32)pointer & ~1u, (int)(pointer & 1));
 }
 
-static SnxU32 sign_extend(SnxU32 value, unsigned bits) {
-    SnxU32 sign = 1u << (bits - 1);
-    return (value ^ sign) - sign;
-}
+/* queue as snx_arm_successors' found */
+static void queue_found(void* context, uint32_t address, int thumb) { queue((Discovery*)context, address, thumb); }
 
-/* whether control never reaches the instruction after the A32 instruction w when it runs: a branch without link, a
-   write to the PC, BKPT. A call returns there, as does an instruction the block compiler leaves to the backend
-   (SnxArmRt.undefined), which may run it. Anything else ends a block only at the code's end */
-static int a32_ends(SnxU32 w) {
-    unsigned rd = (w >> 12) & 15;
-    switch (snx_a32_decode(w)) {
-        case SNX_A32_BRANCH: return !(w & (1u << 24)); /* B; BL returns */
-        case SNX_A32_BX: return !(w & 0x20);           /* BX; BLX returns */
-        case SNX_A32_DATA: return rd == 15;
-        case SNX_A32_SINGLE:
-        case SNX_A32_EXTRA: return rd == 15 && (w & (1u << 20));
-        case SNX_A32_MULTIPLE: return (w & (1u << 15)) && (w & (1u << 20));
-        case SNX_A32_BKPT: return 1;
-        default: return 0;
-    }
-}
-
-/* What follows an A32 block whose last instruction is w at pc: the target of a direct branch, and the next
-   instruction unless control can't get there (a32_ends, when the instruction isn't conditional). Leaving a successor
-   out only sends the game through the runtime's block compiler there; one too many costs a block of code that never
-   runs */
-static void a32_next(Discovery* d, SnxU32 pc, SnxU32 w) {
-    SnxA32Kind kind = snx_a32_decode(w);
-    unsigned cond = w >> 28;
-    if (kind == SNX_A32_BRANCH) queue(d, pc + 8 + (sign_extend(w & 0xFFFFFF, 24) << 2), 0);
-    if (kind == SNX_A32_BLX_IMM) queue(d, pc + 8 + (sign_extend(w & 0xFFFFFF, 24) << 2) + ((w >> 23) & 2), 1);
-    if (!(a32_ends(w) && (cond == 14 || cond == 15))) queue(d, pc + 4, 0);
-}
-
-/* The same for a Thumb block of units halfwords at pc, compiled from count halfwords: its instructions are walked as
-   the block compiler walks them, IT state included, to its last one */
-static void thumb_next(Discovery* d, SnxU32 pc, const unsigned char* code, size_t units, size_t count) {
-    size_t used = 0, len = 1;
-    unsigned it_len = 0, it_idx = 0, it_conds[4], cond = 14, i;
-    SnxThumb t;
-    memset(&t, 0, sizeof(t));
-    while (used < units) {
-        unsigned hw1 = code[used * 2] | (unsigned)code[used * 2 + 1] << 8;
-        unsigned hw2 = used + 1 < count ? code[used * 2 + 2] | (unsigned)code[used * 2 + 3] << 8 : 0;
-        len = snx_thumb_decode((uint16_t)hw1, (uint16_t)hw2, &t);
-        if (!len || (len == TH_F32 && used + 1 >= count)) { /* as the block compiler steps over it */
-            t.shape = TH_UNDEF;
-            len = (hw1 >> 11) >= 0x1D && used + 1 < count ? 2 : 1;
-        }
-        cond = it_idx < it_len ? it_conds[it_idx++] : 14;
-        if (used + len >= units) break;
-        used += len;
-        if (t.shape == TH_IT) { /* as llvm_thumb.inc reads it: 4 - ctz(mask) instructions */
-            unsigned mask = t.imm & 15, first = (t.imm >> 4) & 15;
-            for (it_len = 4; !(mask & 1); mask >>= 1) --it_len;
-            mask = t.imm & 15;
-            it_idx = 0;
-            for (i = 0; i < it_len; ++i) it_conds[i] = i == 0 ? first : ((first & 0xE) | ((mask >> (4 - i)) & 1));
-        }
-    }
-    pc += (SnxU32)used * 2; /* the last instruction */
-    {
-        SnxU32 next = pc + (SnxU32)len * 2, base = pc + 4;
-        int always = cond == 14, ends = 0;
-        switch (t.shape) {
-            case TH_BRANCH: {
-                unsigned hw1 = t.rn, hw2 = t.rm, s = (hw1 >> 10) & 1;
-                unsigned i1 = !(((hw2 >> 13) & 1) ^ s), i2 = !(((hw2 >> 11) & 1) ^ s);
-                switch (t.op) {
-                    case BR_B:
-                        queue(d, base + (sign_extend(t.imm, 11) << 1), 1);
-                        ends = 1;
-                        break;
-                    case BR_BCOND:
-                        queue(d, base + (sign_extend(t.imm, 8) << 1), 1);
-                        always = 0;
-                        break;
-                    case BR_CBZ:
-                    case BR_CBNZ:
-                        queue(d, base + t.imm, 1);
-                        always = 0;
-                        break;
-                    case BR_BL:
-                    case BR_BW:
-                        queue(d,
-                              base +
-                                  (sign_extend(
-                                       (s << 23) | (i1 << 22) | (i2 << 21) | ((hw1 & 0x3FF) << 11) | (hw2 & 0x7FF), 24)
-                                   << 1),
-                              1);
-                        ends = t.op == BR_BW;
-                        break;
-                    case BR_BLX_IMM:
-                        queue(d,
-                              (base & ~3u) + (sign_extend((s << 23) | (i1 << 22) | (i2 << 21) | ((hw1 & 0x3FF) << 11) |
-                                                              (((hw2 >> 1) & 0x3FF) << 1),
-                                                          24)
-                                              << 1),
-                              0);
-                        break;
-                    case BR_BCOND_W:
-                        queue(d,
-                              base + (sign_extend((s << 19) | (((hw2 >> 11) & 1) << 18) | (((hw2 >> 13) & 1) << 17) |
-                                                      ((hw1 & 0x3F) << 11) | (hw2 & 0x7FF),
-                                                  20)
-                                      << 1),
-                              1);
-                        always = 0;
-                        break;
-                    case BR_BX: ends = 1; break;
-                    case BR_BKPT: ends = 1; break;
-                    default: break; /* BLX register and SVC return */
-                }
-                break;
-            }
-            case TH_TABLE: ends = 1; break;
-            case TH_HI: ends = t.rd == 15 && t.op != 1; break; /* MOV or ADD to the PC; not CMP */
-            case TH_LOAD: ends = t.rd == 15; break;
-            case TH_PUSHPOP: ends = t.op == 1 && t.ra; break; /* POP with the PC */
-            case TH_A32: ends = a32_ends(t.imm); break;
-            default: break;
-        }
-        if (!(ends && always)) queue(d, next, 1);
-    }
+/* What follows the block at key, covering units of code from count units the block compiler read: the target of a
+   direct branch, and the next instruction unless control can't get there (snx_arm_successors) */
+static void block_successors(Discovery* d, SnxU32 key, const unsigned char* code, size_t units, size_t count) {
+    snx_arm_successors(SNX_ARM_PROFILE_A57, key & ~1u, code, units, count, (int)(key & 1), queue_found, d);
 }
 
 static SnxU32 read32(const unsigned char* p) {
@@ -308,10 +192,7 @@ static int discover(Discovery* d, const SnxCodegenOptions* options, char* error,
         }
         d->blocks[d->count].key = key;
         d->blocks[d->count++].units = (SnxU32)units;
-        if (key & 1)
-            thumb_next(d, address, code, units, count);
-        else
-            a32_next(d, address + (SnxU32)(units - 1) * 4, read32(code + (units - 1) * 4));
+        block_successors(d, key, code, units, count);
     }
     snx_ir_free(scratch);
     return 0;
@@ -321,15 +202,11 @@ static int discover(Discovery* d, const SnxCodegenOptions* options, char* error,
 static size_t block_next(const SnxProgram* p, SnxU32 key, size_t units, size_t count, SnxU32* next) {
     Discovery s = {0};
     size_t bytes;
-    SnxU32 address = key & ~1u;
-    const unsigned char* code = code_at(p, address, &bytes);
+    const unsigned char* code = code_at(p, key & ~1u, &bytes);
     s.program = p;
     s.collect = 1;
     s.work = next;
-    if (key & 1)
-        thumb_next(&s, address, code, units, count);
-    else
-        a32_next(&s, address + (SnxU32)(units - 1) * 4, read32(code + (units - 1) * 4));
+    block_successors(&s, key, code, units, count);
     return s.work_count;
 }
 
@@ -575,13 +452,6 @@ static int emit_descriptor(SnxIr* ir, const Block* blocks, size_t count, const S
     return 0;
 }
 
-static const char* base_name(const char* path) {
-    const char *name = path, *s;
-    for (s = path; *s; ++s)
-        if (*s == '/' || *s == '\\') name = s + 1;
-    return name;
-}
-
 int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, const SnxLlvmBuild* build) {
     Discovery d;
     Queue q;
@@ -676,7 +546,7 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
         inputs[n++].name = "code unit";
     }
     exports[0] = "snx_module_arm";
-    if (snx_link(inputs, n, exports, 1, base_name(build->output), &linked, error, sizeof(error))) {
+    if (snx_link(inputs, n, exports, 1, snx_module_base_name(build->output), &linked, error, sizeof(error))) {
         snx_error("linking failed: %s", error);
         goto done;
     }

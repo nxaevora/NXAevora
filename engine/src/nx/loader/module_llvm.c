@@ -302,12 +302,6 @@ static int emit_module(SnxIr* ir, const SnxCodegen* codegen, const SnxCodegenOpt
 }
 
 unsigned snx_module_abi(void) { return SNX_ABI; }
-static const char* base_name(const char* path) {
-    const char *name = path, *p;
-    for (p = path; *p; ++p)
-        if (*p == '/' || *p == '\\') name = p + 1;
-    return name;
-}
 
 /* the unit cache's line, then the folder held to its limit */
 static void report_units(const Queue* q, const SnxLlvmBuild* build, int quiet) {
@@ -458,7 +452,8 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     exports[0] = "snx_module";
     if (variant_count) exports[export_count++] = "snx_variants";
     tmp = snx_format("%s.tmp", build->output);
-    if (snx_link(inputs, n, exports, export_count, base_name(build->output), &linked, error, sizeof(error))) {
+    if (snx_link(inputs, n, exports, export_count, snx_module_base_name(build->output), &linked, error,
+                 sizeof(error))) {
         snx_error("linking failed: %s", error);
         goto done;
     }

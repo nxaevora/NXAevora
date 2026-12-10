@@ -146,3 +146,10 @@ int snx_unit_pool_run(const SnxUnitPool* pool, char* error, size_t error_size) {
     if (q.failed) snprintf(error, error_size, "%s", q.error);
     return q.failed;
 }
+
+const char* snx_module_base_name(const char* path) {
+    const char *name = path, *s;
+    for (s = path; *s; ++s)
+        if (*s == '/' || *s == '\\') name = s + 1;
+    return name;
+}
