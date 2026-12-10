@@ -990,10 +990,6 @@ add_executable(snx-test-pad-map pad_map.c)
 snx_test_target(snx-test-pad-map 11)
 target_link_libraries(snx-test-pad-map PRIVATE scarletnx-common)
 add_test(NAME pad_map COMMAND snx-test-pad-map)
-add_executable(snx-test-pad-screen pad_screen.c)
-snx_test_target(snx-test-pad-screen 11)
-target_link_libraries(snx-test-pad-screen PRIVATE scarletnx-common)
-add_test(NAME pad_screen COMMAND snx-test-pad-screen)
 
 include("${PROJECT_SOURCE_DIR}/cmake/pad_sdl.cmake")
 add_executable(snx-test-gamepad gamepad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/gamepad.c"

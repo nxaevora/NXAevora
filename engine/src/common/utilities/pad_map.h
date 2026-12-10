@@ -2,9 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* What each control of a gamepad sends the game, as the console's buttons: by where they sit on the console's
    controller, A and B swapped or not (gamepad_swap_ab), over which a map the player made (the .ini's gamepad_map) sets
-   what it names. The runtime's gamepads
-   (src/nx/runtime/platform/backend/gamepad.c) and the button map screens of the launcher and the game's menu
-   (pad_screen.h) read it; no SDL here, each of them knows its pad */
+   what it names. The runtime's gamepads and the engine menu share this mapping logic. */
 #ifndef SNX_PAD_MAP_H
 #define SNX_PAD_MAP_H
 #include <stddef.h>
@@ -61,6 +59,8 @@ void snx_pad_map_swap_ab(SnxPadMap* map);
 /* every control SNX_PAD_UNSET; the unset ones of map taken from from */
 void snx_pad_map_unset(SnxPadMap* map);
 void snx_pad_map_fill(SnxPadMap* map, const SnxPadMap* from);
+/* Copy own, fill unset controls by position, then apply the A/B swap. */
+SnxPadMap snx_pad_map_resolve(const SnxPadMap* own, int swap_ab);
 /* text, "south:B east:A ...", over map: each control named once at most, the others left. 0, else -1 with error
    naming the word it could not read, and map as it was */
 int snx_pad_map_read(SnxPadMap* map, const char* text, char* error, size_t size);

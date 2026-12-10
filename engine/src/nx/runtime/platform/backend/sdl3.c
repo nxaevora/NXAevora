@@ -35,7 +35,6 @@
 #include "nx/runtime/platform/input_capture.h"
 #include "nx/runtime/platform/input_mode.h"
 #include "common/utilities/pad_sdl.h"
-#include "common/utilities/pad_screen.h"
 #include "common/utilities/exit_codes.h"
 #include <math.h>
 #include <stdio.h>
@@ -575,22 +574,11 @@ static int g_padmap_pending; /* g_padmap_next waits to be applied */
 /* gamepad_map as it will be: the map that waits, else the one in use. Under ui_lock */
 static SnxPadMap padmap_own(void) { return g_padmap_pending ? g_padmap_next : gamepad_config()->own; }
 
-/* the map the player sees (the button in each control's place under what gamepad_map names, A and B swapped) */
-static SnxPadMap padmap_shown(const SnxPadMap* own) {
-    SnxPadScreen s;
-    SnxPadMap shown;
-    snx_pad_screen_start(&s);
-    s.own = *own;
-    s.swap_ab = g_settings.swap_a_b;
-    snx_pad_screen_map(&s, &shown);
-    return shown;
-}
-
 void backend_padmap_view(BackendPadMap* v) {
     ui_lock();
     SnxPadMap own = padmap_own();
     ui_unlock();
-    SnxPadMap shown = padmap_shown(&own);
+    SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
     v->custom = 0;
     for (int c = 0; c < BACKEND_PADMAP_CONTROLS; ++c) {
         v->bit[c] = shown.bit[c];
@@ -608,7 +596,7 @@ void backend_padmap_request(int control, int bit) {
     if (all) {
         snx_pad_map_unset(&own);
     } else {
-        SnxPadMap shown = padmap_shown(&own);
+        SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
         refused = snx_pad_map_assign(&shown, control, bit);
         if (g_settings.swap_a_b) snx_pad_map_swap_ab(&shown); /* own is kept without the swap, which goes over it */
         own = shown;

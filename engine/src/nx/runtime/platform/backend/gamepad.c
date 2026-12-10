@@ -126,17 +126,13 @@ const char* gamepad_player_name(int player) {
     int i = gamepad_of_player(player);
     return i >= 0 ? gamepad_name(i) : NULL;
 }
-/* the map of a player (player < 0: no player's): its own over the every-player map, the positions filled, then A and B
+/* the map of a player (player < 0: no player's): its own or the every-player map, the positions filled, then A and B
    swapped as its setting says, else as every player's. The swap it used is written to *swap_ab when that is not NULL */
 static void player_map(int player, SnxPadMap* map, int* swap_ab) {
     const SnxPlayerConfig* p = player >= 0 && player < SNX_GAMEPADS ? &g_players[player] : NULL;
-    SnxPadMap placed;
     const int swap =
         p && g_settings.player_swap_a_b[player] >= 0 ? g_settings.player_swap_a_b[player] : g_settings.swap_a_b;
-    snx_pad_map_position(&placed);
-    *map = p && p->has_map ? p->own : g_cfg.own;
-    snx_pad_map_fill(map, &placed);
-    if (swap) snx_pad_map_swap_ab(map);
+    *map = snx_pad_map_resolve(p && p->has_map ? &p->own : &g_cfg.own, swap);
     if (swap_ab) *swap_ab = swap;
 }
 /* the player's map as the menu shows it: player_map's. Under ui_lock */
