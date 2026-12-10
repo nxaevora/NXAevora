@@ -32,6 +32,9 @@ typedef struct {
 } ImguiGlueInit;
 
 int imgui_glue_init(const ImguiGlueInit* in); /* 1 when ready */
+/* Adds in's fonts to the current ImGui context, which may be another one than the engine's (the crash page's): 1 when
+   every font loaded; a font that cannot be read leaves the built-in one */
+int imgui_glue_add_fonts(const ImguiGlueInit* in);
 void imgui_glue_shutdown(void);               /* the device is idle */
 int imgui_glue_ready(void);
 int imgui_glue_vk_failed(void); /* the backend got a Vulkan error since init: the caller shuts it down */

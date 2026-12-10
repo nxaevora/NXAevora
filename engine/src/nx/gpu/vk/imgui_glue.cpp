@@ -72,6 +72,8 @@ bool add_fonts(const ImguiGlueInit* in) {
 }
 } // namespace
 
+extern "C" int imgui_glue_add_fonts(const ImguiGlueInit* in) { return add_fonts(in) ? 1 : 0; }
+
 extern "C" int imgui_glue_init(const ImguiGlueInit* in) {
     if (g_ready) return 1;
     IMGUI_CHECKVERSION();

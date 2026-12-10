@@ -560,6 +560,16 @@ add_executable(snx-test-prepare-screen prepare_screen.c
 snx_test_target(snx-test-prepare-screen 11)
 add_test(NAME prepare_screen COMMAND snx-test-prepare-screen)
 
+# The crash page's pure builders (src/nx/gpu/vk/crash_view.h): the host exception's text and the view model fill.
+add_executable(snx-test-crash-view crash_view.c)
+snx_test_target(snx-test-crash-view 11)
+add_test(NAME crash_view COMMAND snx-test-crash-view)
+
+# The test stop switches' parse (src/nx/runtime/test_stop.c): its seconds, and every value outside 1 to 600.
+add_executable(snx-test-test-stop test_stop.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/test_stop.c")
+snx_test_target(snx-test-test-stop 11)
+add_test(NAME test_stop COMMAND snx-test-test-stop)
+
 add_executable(snx-test-imgui-input imgui_input.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_input.c")
 snx_test_target(snx-test-imgui-input 11)
 target_link_libraries(snx-test-imgui-input PRIVATE scarletnx-common)
