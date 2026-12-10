@@ -12,6 +12,9 @@ extern const u32 fxaa_fs_spv[];
 extern const u64 fxaa_fs_spv_size;
 extern const u32 bicubic_fs_spv[];
 extern const u64 bicubic_fs_spv_size;
+/* the swapchain's alpha made 1 (shaders/opaque.frag, gpu/vk/ui.c), over post.vert's triangle */
+extern const u32 opaque_fs_spv[];
+extern const u64 opaque_fs_spv_size;
 extern const u32 smaa_edges_fs_spv[];
 extern const u64 smaa_edges_fs_spv_size;
 extern const u32 smaa_weights_fs_spv[];

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-"""The generators' --check on a Windows checkout: every text source with CR LF line ends, as git writes it there."""
+"""The generator's --check on a Windows checkout: every text source with CR LF line ends, as git writes it there."""
 
 from pathlib import Path
 import shutil
@@ -12,11 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = [
     'scripts/build-controls.py',
-    'scripts/build-ui-shaders.py',
     'src/nx/runtime/platform/controls_atlas.h',
-    'src/nx/gpu/vk/ui_spv.h',
-    'src/nx/gpu/vk/shaders/ui.vert',
-    'src/nx/gpu/vk/shaders/ui.frag',
 ]
 
 
@@ -27,9 +23,8 @@ def main():
             (copy / name).parent.mkdir(parents=True, exist_ok=True)
             (copy / name).write_bytes((ROOT / name).read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
         shutil.copy(ROOT / 'dist/controls/controls.png', copy / 'dist/controls/controls.png')
-        for script in ('scripts/build-controls.py', 'scripts/build-ui-shaders.py'):
-            subprocess.run([sys.executable, str(copy / script), '--check'], check=True)
-    print('the generators check a CR LF checkout as an LF one')
+        subprocess.run([sys.executable, str(copy / 'scripts/build-controls.py'), '--check'], check=True)
+    print('the generator checks a CR LF checkout as an LF one')
 
 
 if __name__ == '__main__':

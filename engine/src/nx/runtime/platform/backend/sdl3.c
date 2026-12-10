@@ -323,7 +323,7 @@ void backend_keyboard_hide(u32 ticket) {
     ui_unlock();
 }
 
-/* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the renderer uploads */
+/* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the error's box draws with */
 static void controls_atlas(void) {
     SDL_Surface* png = SDL_LoadPNG_IO(SDL_IOFromConstMem(snx_controls_png, snx_controls_png_size), true);
     SDL_Surface* rgba = png ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : NULL;
@@ -382,7 +382,6 @@ void video_init(const char* title, const char* addons) {
     if (!g_win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
     snx_window_icon(g_win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
-    controls_atlas();
     vpad_set_store(ini_set);
     buzzer_open();
     SDL_GetWindowSizeInPixels(g_win, &w, &h);
@@ -880,7 +879,7 @@ static int fatal_screen(const char* msg) {
         LOG("video: no renderer for the error's box: %s\n", SDL_GetError());
         return 0;
     }
-    controls_atlas(); /* the renderer freed its copy once it had it */
+    controls_atlas(); /* made only here: nothing else draws with it */
     ui_lock();
     px = ui_atlas(&aw, &ah, &version);
     if (px) {
