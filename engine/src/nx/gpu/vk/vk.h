@@ -23,7 +23,7 @@
    compute.c   compute dispatches (on a queue of their own when there is one), landing their results in guest memory
    renderer.c  the renderer interface the GPU front end calls (gpu/renderer.h) and presenting
    renderdoc.c RenderDoc captures of chosen frames (renderdoc)
-   ui.c        the on-screen controls and the game's menu, drawn over the swapchain image
+   ui.c        the swapchain images' views, and the pass that makes a presented image's alpha 1
    vma.cpp     VulkanMemoryAllocator's implementation
 
    Everything that records commands runs under vk_lock(), which is reentrant: submits and presents come from the GPU
@@ -72,7 +72,9 @@ typedef struct {
     VkExtent2D sc_extent;
     int sc_win_w, sc_win_h; /* the window size it was made for (sc_extent: that as the surface takes it) */
     int sc_srgb;            /* its format is sRGB: what presented frames in sRGB formats are blitted to */
-    VkFormat sc_format;     /* its images' format, which the on-screen controls draw to (gpu/vk/ui.c) */
+    VkFormat sc_format;     /* its images' format */
+    VkCompositeAlphaFlagBitsKHR sc_composite_alpha; /* how the compositor reads its alpha: other than opaque, the alpha
+                                                       pass (gpu/vk/ui.c) makes it 1 */
     int sc_vsync;  /* the vsync setting it was made for (the present mode may be another: FIFO is the one every surface has) */
     int sc_turned; /* upright on a display held another way: Android calls each present suboptimal for it */
     int sc_lost;   /* the last create found the surface lost: show() has it made anew */
@@ -1115,7 +1117,8 @@ u64 vk_cs_skipped(char* why, size_t size);
 void vk_render_end(void); /* ends the dynamic rendering pass, if one is open */
 /* the clear part of the swapchain, x, y, w and h in its pixels */
 void vk_ui_clear_part(int safe[4]);
-/* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in */
+/* a swapchain image's alpha made 1, where its composite alpha is not opaque (otherwise nothing is recorded). The image
+   is in TRANSFER_DST_OPTIMAL, which it stays in */
 void vk_ui_draw(VkCommandBuffer cb, VkImage sc);
 /* gpu/vk/postfx.c: the frame through the anti-aliasing pass (VK_AA_*). The image to read from, the size of src's
    image, or VK_NULL_HANDLE where the frame is shown as it is. It is in TRANSFER_SRC_OPTIMAL, or with for_sampling in

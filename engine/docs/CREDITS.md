@@ -25,12 +25,10 @@ Generated modules include runtime ABI code. Game assets, keys and firmware are e
 | ENet / zstd (an Eden room's connection and its datagrams, `src/common/network/net_room.c`) | MIT / BSD-3-Clause |
 | miniz 3.1.2 (the zip of `logs export`, `src/common/utilities/logzip.c`) | MIT |
 | lunasvg / plutovg (the user picture's SVG) | MIT / MIT, with FreeType's rasterizer and stroker (FreeType License) and stb (MIT or public domain) |
-| Menu icons (`src/gui/icons.hex`), drawn after Lucide 1.61.0's (some derived from Feather) | GPL-3.0-or-later, after Lucide's ISC and Feather's MIT (in `src/gui/FONT-NOTICE.txt`) |
 | VGA BIOS font, `src/common/utilities/font.c` (SeaBIOS `vgafont16`, originally Joseph Gil's font collection) | Public domain (in `src/gui/FONT-NOTICE.txt`) |
 
 Code ported into the repository, and assets taken from other projects. In these places, the files whose header names
-a source keep that source's copyright lines and license, most with the revision they came from; the drawables of
-`dist/controls/` have theirs in [its README](../dist/controls/README.md):
+a source keep that source's copyright lines and license, most with the revision they came from:
 
 | Where | From | License |
 | --- | --- | --- |
@@ -56,7 +54,6 @@ a source keep that source's copyright lines and license, most with the revision 
 | `src/nx/gpu/texture/astc.comp` (the ASTC decoder shader, compiled into `astc_spv.h`) | Eden and yuzu (`astc_decoder.comp`) | GPL-3.0-or-later, GPL-2.0-or-later |
 | `tests/support/astc.c` and `astc.h` (the CPU ASTC decoder the tests check the shader against) | Eden and yuzu (`textures/astc.cpp`), with the University of North Carolina at Chapel Hill's FasTC decoder in it | GPL-3.0-or-later, GPL-2.0-or-later, Apache 2.0 |
 | `tests/ipc_message.c` (the HIPC, CMIF and TIPC request builders) | libnx | ISC |
-| `dist/controls/*.xml`, and `controls.png` made from them | yuzu's Android overlay, as Eden and rEden carry it | GPL-3.0-or-later |
 
 Dynarmic (0BSD) and its GPL-3.0-or-later fork were consulted for the recompiler's instruction semantics. No code was
 ported from them.

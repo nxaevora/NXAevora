@@ -55,11 +55,9 @@ int snx_unit_cache_keep(const SnxUnitCache* cache, const char* key, const unsign
    always keeps a tenth of itself free: the cache's oldest objects are removed to make room for a new one, and one
    there is no room for is not cached. Each reason a unit is not cached is said once, for the first unit it stops; the counts (units
    not cached, objects removed for room, reused ones whose time could not be renewed) at snx_unit_cache_close. Units
-   of one cache may run on several threads. key, when not NULL, gets the unit's key when its object is whole in the
-   cache on return, else an empty string; the cache then holds that object until snx_unit_cache_close, and makes no
-   room by removing it, so that the caller can read it back. 0, or -1 with why in error (snx_ir_object's) */
-int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, unsigned char** data, size_t* size, int* reused, char* key,
-                          char* error, size_t error_size);
+   of one cache may run on several threads. 0, or -1 with why in error (snx_ir_object's) */
+int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, unsigned char** data, size_t* size, int* reused, char* error,
+                          size_t error_size);
 /* The cache's files in folder (its .o, and the .tmp a write left) held to limit bytes, the oldest by their time (the
    last write or reuse) removed first, then by name; 0 for no limit. Each file it cannot remove is said on stderr. 0, or
    -1 with why in error when the folder cannot be listed */

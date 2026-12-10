@@ -14,7 +14,6 @@
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 
-/* ui.c's warning for a picture that does not draw */
 /* vpad.c's check of settings.txt's keys against its controls: a mismatch fails the test */
 void fatal(const char* fmt, ...) {
     va_list ap;

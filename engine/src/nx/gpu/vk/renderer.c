@@ -517,9 +517,9 @@ void vk_ui_clear_part(int safe[4]) {
 }
 
 /* The window's image: src's g_last_ rectangle (a frame of fw x fh, flipped by transform) letterboxed on black, or
-   black alone, with the on-screen controls and the game's menu over it; then the frame's commands are submitted and
-   the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src shows nothing.
-   Under vk_lock */
+   black alone, with the engine's ImGui windows (the on-screen controls, the menu) over it; then the frame's commands
+   are submitted and the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src
+   shows nothing. Under vk_lock */
 static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     SNX_ZONE(z_show, "vk show");
     u64 show_start_ns = plat_ns(); /* the Debug window's cost of showing a frame (debug_stats.h) */
@@ -637,7 +637,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                     rec_CmdBlitImage(cb, blit_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
             }
-            vk_ui_draw(cb, sc);
+            vk_ui_draw(cb, sc); /* the alpha made 1, unless the swapchain's composite alpha is opaque: no pass */
             {
                 /* what the upscaler did for this frame (ImguiFrame), from the state of its last evaluation */
                 VkUpscalerState upscaler = {0};
