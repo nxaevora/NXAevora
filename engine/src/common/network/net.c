@@ -1031,9 +1031,7 @@ void snx_socket_unref(SnxSocket* s) {
     if (s->ops->destroy) s->ops->destroy(s);
     free(s);
 }
-int snx_socket_domain(const SnxSocket* s) { return s->domain; }
 int snx_socket_type(const SnxSocket* s) { return s->type; }
-int snx_socket_protocol(const SnxSocket* s) { return s->protocol; }
 int snx_socket_emulated(const SnxSocket* s) { return s->ops != &g_host_ops; }
 int snx_socket_nonblocking(const SnxSocket* s) { return s->nonblocking; }
 int snx_socket_set_nonblocking(SnxSocket* s, int on) {

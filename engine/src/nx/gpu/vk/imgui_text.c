@@ -66,3 +66,33 @@ void imgui_text_mask(const char* s, char* out, size_t size) {
     }
     out[at] = '\0';
 }
+
+int imgui_text_utf8_len(unsigned char lead) {
+    if ((lead & 0x80u) == 0) return 1;
+    if ((lead & 0xE0u) == 0xC0u) return 2;
+    if ((lead & 0xF0u) == 0xE0u) return 3;
+    if ((lead & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+void imgui_text_utf8_encode(uint32_t codepoint, char out[5]) {
+    if (codepoint < 0x80u) {
+        out[0] = (char)codepoint;
+        out[1] = 0;
+    } else if (codepoint < 0x800u) {
+        out[0] = (char)(0xC0u | (codepoint >> 6));
+        out[1] = (char)(0x80u | (codepoint & 0x3Fu));
+        out[2] = 0;
+    } else if (codepoint < 0x10000u) {
+        out[0] = (char)(0xE0u | (codepoint >> 12));
+        out[1] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (codepoint & 0x3Fu));
+        out[3] = 0;
+    } else {
+        out[0] = (char)(0xF0u | (codepoint >> 18));
+        out[1] = (char)(0x80u | ((codepoint >> 12) & 0x3Fu));
+        out[2] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        out[3] = (char)(0x80u | (codepoint & 0x3Fu));
+        out[4] = 0;
+    }
+}

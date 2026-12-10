@@ -69,7 +69,7 @@ bool InsertBytes(EngineKeyboardState& state, const char* bytes, int length, unsi
 int CompleteCharacter(const char* text, int i, int length) {
     const unsigned char lead = static_cast<unsigned char>(text[i]);
     if (lead < 0x80u) return 1;
-    const int step = EngineKeyboardUtf8Length(lead);
+    const int step = imgui_text_utf8_len(lead);
     if (step < 2 || i + step > length) return 0;
     for (int j = 1; j < step; ++j)
         if ((static_cast<unsigned char>(text[i + j]) & 0xC0u) != 0x80u) return 0;
@@ -77,14 +77,6 @@ int CompleteCharacter(const char* text, int i, int length) {
 }
 
 } // namespace
-
-int EngineKeyboardUtf8Length(unsigned char lead) {
-    if ((lead & 0x80u) == 0) return 1;
-    if ((lead & 0xE0u) == 0xC0u) return 2;
-    if ((lead & 0xF0u) == 0xE0u) return 3;
-    if ((lead & 0xF8u) == 0xF0u) return 4;
-    return 1;
-}
 
 int EngineKeyboardPrevBoundary(const char* text, int pos) {
     if (text == nullptr || pos <= 0) return 0;
@@ -112,7 +104,7 @@ unsigned EngineKeyboardCount(const char* text) {
     if (text == nullptr) return 0;
     unsigned count = 0;
     for (int i = 0; text[i] != '\0'; ++count) {
-        int step = EngineKeyboardUtf8Length(static_cast<unsigned char>(text[i]));
+        int step = imgui_text_utf8_len(static_cast<unsigned char>(text[i]));
         if (step < 1) step = 1;
         i += step;
     }

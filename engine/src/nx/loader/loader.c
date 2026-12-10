@@ -1182,18 +1182,6 @@ done:
     return rc;
 }
 
-int snx_load_program_from(const SnxExefsReader* exefs, const char* entry, unsigned char* nacp, size_t nacp_size,
-                          SnxProgram* program, char* error, size_t error_size) {
-    int rc;
-    memset(program, 0, sizeof(*program));
-    set_paths(program, entry, NULL, NULL, NULL);
-    program->nacp = nacp;
-    program->nacp_size = nacp ? nacp_size : 0;
-    rc = load_modules(exefs, entry, program, error, error_size);
-    if (rc) snx_free_program(program);
-    return rc;
-}
-
 int snx_load_program(const char* entry, SnxProgram* program, char* error, size_t error_size) {
     return snx_load_program_mods(entry, NULL, NULL, 0, program, error, error_size);
 }

@@ -738,6 +738,11 @@ void vk_defer_call(void (*fn)(void*), void* arg) {
     vk_cmd();
     dead_push(&g_fr[g_cur], (Dead){.fn = fn, .arg = arg});
 }
+void vk_defer_pipeline_destroy(void* arg) {
+    VkPipeline pipe = *(const VkPipeline*)arg;
+    free(arg);
+    if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
+}
 
 void vk_barrier_layers(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, u32 base, u32 count,
                        VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkImageLayout from,

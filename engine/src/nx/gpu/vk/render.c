@@ -1358,12 +1358,6 @@ static void fs_key(GpuChannel* ch, const VkSh* s0, TexRes* res, u32 last_out, u3
    lit scene colour whose fragment program binds AO_PROBE_OCCLUSION_HANDLE. It logs every texture slot's surface and
    the bank 3 gate of the occlusion input. Reads only: no binding, pass or setting changes. */
 #define AO_PROBE_OCCLUSION_HANDLE 0x38u /* the game's lit draw samples the occlusion visibility at this handle */
-static float ao_probe_f32(u64 gva) {
-    u32 v = gmem_r32(gva);
-    float f;
-    memcpy(&f, &v, sizeof f);
-    return f;
-}
 /* Copies each resolved slot's handle: 1 when a slot's handle word in the constant buffer (ShTex.cbuf_off) is
    AO_PROBE_OCCLUSION_HANDLE. TexRes.handle is the value read there, not the word. */
 static int ao_probe_handles(const VkSh* fs0, const TexRes* res, int nt, u32* handles) {
@@ -1390,8 +1384,8 @@ static void ao_probe_say(GpuChannel* ch, const VkSh* fs0, const TexRes* res, con
     if (!bank)
         LOG("ao: probe: bank 3 not bound\n");
     else
-        LOG("ao: probe: bank 3 +0x708 %g, +0x628 %g, +0x62c %g\n", ao_probe_f32(bank + 0x708),
-            ao_probe_f32(bank + 0x628), ao_probe_f32(bank + 0x62C));
+        LOG("ao: probe: bank 3 +0x708 %g, +0x628 %g, +0x62c %g\n", vk_gmem_f32(bank + 0x708),
+            vk_gmem_f32(bank + 0x628), vk_gmem_f32(bank + 0x62C));
 }
 /* 1 when it logged, so the caller stops probing for the session. */
 static int ao_probe(GpuChannel* ch, const VkSh* fs0, const TexRes* res, int pass) {

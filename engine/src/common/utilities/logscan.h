@@ -154,9 +154,8 @@ typedef char* (*SnxDemangle)(const char* name);
 int snx_logscan_begin(SnxLogScan* s);
 void snx_logscan_line(SnxLogScan* s, const char* line, size_t n);
 void snx_logscan_end(SnxLogScan* s);
-/* The whole scan of size bytes of text, or of a file read in pieces (a line past 64 KiB keeps its first 64 KiB).
-   0, or -1 out of memory or for a read error */
-int snx_logscan(SnxLogScan* s, const char* text, size_t size);
+/* The whole scan of a file read in pieces (a line past 64 KiB keeps its first 64 KiB). 0, or -1 out of memory or for
+   a read error */
 int snx_logscan_file(SnxLogScan* s, FILE* f);
 void snx_logscan_free(SnxLogScan* s);
 const char* snx_logscan_text(const SnxLogScan* s, unsigned at);

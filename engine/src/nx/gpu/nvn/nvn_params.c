@@ -380,12 +380,6 @@ int nvn_multisample_locations_fit(uint32_t index, uint32_t count) {
     return index <= NVN_MULTISAMPLE_LOCATION_BYTES && count <= NVN_MULTISAMPLE_LOCATION_BYTES - index;
 }
 
-static uint32_t float_bits(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    return bits;
-}
-
 int nvn_raster_methods(NvnRasterKind which, const uint32_t w[3], NvnRasterMethod out[NVN_RASTER_METHODS_MAX],
                        uint32_t* count) {
     uint32_t n = 0;
@@ -406,7 +400,7 @@ int nvn_raster_methods(NvnRasterKind which, const uint32_t w[3], NvnRasterMethod
         float units;
         memcpy(&units, &w[1], sizeof units);
         out[n++] = (NvnRasterMethod){NVN_RASTER_METHOD_POLYGON_OFFSET, w[0]};
-        out[n++] = (NvnRasterMethod){NVN_RASTER_METHOD_POLYGON_OFFSET_UNITS, float_bits(units + units)};
+        out[n++] = (NvnRasterMethod){NVN_RASTER_METHOD_POLYGON_OFFSET_UNITS, nvn_float_bits(units + units)};
         out[n++] = (NvnRasterMethod){NVN_RASTER_METHOD_POLYGON_OFFSET_CLAMP, w[2]};
         break;
     }
@@ -437,10 +431,10 @@ void nvn_depth_range_methods(uint32_t index, uint32_t depth_mode, float near_val
     float highest = near_value > far_value ? near_value : far_value;
     uint32_t method_stride = NVN_DEPTH_RANGE_METHOD_STRIDE * index;
     uint32_t clip_stride = NVN_DEPTH_RANGE_CLIP_STRIDE * index;
-    out[0] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_FRACTION + method_stride, float_bits(fraction)};
-    out[1] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_TRANSLATE + method_stride, float_bits(translate)};
-    out[2] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_MIN + clip_stride, float_bits(lowest)};
-    out[3] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_MAX + clip_stride, float_bits(highest)};
+    out[0] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_FRACTION + method_stride, nvn_float_bits(fraction)};
+    out[1] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_TRANSLATE + method_stride, nvn_float_bits(translate)};
+    out[2] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_MIN + clip_stride, nvn_float_bits(lowest)};
+    out[3] = (NvnDepthRangeMethod){NVN_DEPTH_RANGE_METHOD_MAX + clip_stride, nvn_float_bits(highest)};
 }
 
 const NvnQueueDeviceWords nvn_queue_device_words = {.w8c = 0x80, .w94 = 2, .w98 = 1, .we0 = 1, .we4 = 0x1000, .w1af4 = 0};
@@ -703,13 +697,13 @@ static uint32_t sampler_border_byte(uint32_t bits) {
     if (x > 1) return 255;
     float y = x < SAMPLER_SRGB_THRESHOLD ? x * SAMPLER_SRGB_LINEAR :
               powf(x, SAMPLER_SRGB_EXPONENT) * SAMPLER_SRGB_SCALE + SAMPLER_SRGB_OFFSET;
-    return float_bits(y * 255.0f + SAMPLER_ROUND_MAGIC) & 255u;
+    return nvn_float_bits(y * 255.0f + SAMPLER_ROUND_MAGIC) & 255u;
 }
 static uint32_t sampler_anisotropy(float value) {
     static const uint8_t codes[] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7};
     if (!(value > 1)) return 0;
     if (value >= 16) return 7;
-    uint32_t rounded = float_bits(value + SAMPLER_ROUND_MAGIC) - float_bits(SAMPLER_ROUND_MAGIC);
+    uint32_t rounded = nvn_float_bits(value + SAMPLER_ROUND_MAGIC) - nvn_float_bits(SAMPLER_ROUND_MAGIC);
     return codes[rounded - 1];
 }
 int nvn_sampler_descriptor(const NvnSampler* s, const NvnSamplerDeviceWords* dev,

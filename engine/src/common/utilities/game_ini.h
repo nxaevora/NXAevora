@@ -48,6 +48,4 @@ typedef struct {
 /* text's entries that are add-ons of the game named game, into list (max of them), each title ID once: an update at
    most, the last one listed, as one runs at a time. Their count; anything else in text is left out */
 size_t snx_addons_parse(const char* text, const char* game, SnxAddon* list, size_t max);
-/* list as addons= writes it, malloc'd */
-char* snx_addons_text(const SnxAddon* list, size_t count);
 #endif

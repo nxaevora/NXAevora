@@ -56,7 +56,6 @@ void snx_link_names_free(SnxLinkNames* names);
    its access size does not divide) */
 enum { SNX_LINK_RANGE = 1, SNX_LINK_OUTSIDE, SNX_LINK_UNSUPPORTED, SNX_LINK_MISALIGNED };
 void snx_link_put32(unsigned char* p, uint32_t value);
-void snx_link_put64(unsigned char* p, uint64_t value);
 /* target - place into the signed 32-bit field at p: 0, or SNX_LINK_RANGE with nothing written when it does not fit */
 int snx_link_rel32(unsigned char* p, uint64_t target, uint64_t place);
 

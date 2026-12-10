@@ -1131,19 +1131,6 @@ void snx_logscan_end(SnxLogScan* s) {
     }
 }
 
-int snx_logscan(SnxLogScan* s, const char* text, size_t size) {
-    const char *p = text, *end = text + size, *nl;
-    if (snx_logscan_begin(s)) return -1;
-    while (p < end) {
-        nl = (const char*)memchr(p, '\n', (size_t)(end - p));
-        if (!nl) nl = end;
-        snx_logscan_line(s, p, (size_t)(nl - p));
-        p = nl + 1;
-    }
-    snx_logscan_end(s);
-    return 0;
-}
-
 #define CHUNK     (1 << 20)
 #define LINE_KEEP (64 << 10)
 int snx_logscan_file(SnxLogScan* s, FILE* f) {

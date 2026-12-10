@@ -68,7 +68,6 @@ extern __thread void* tls_thread;
 /* ---- time */
 u64 plat_ns(void);        /* a monotonic clock in nanoseconds */
 i64 plat_unix_time(void); /* seconds since 1970 UTC */
-i64 plat_tz_offset(void); /* local time minus UTC, in seconds */
 
 /* ---- the guest's address space */
 /* The host's page, which the reservation is committed, decommitted and aliased in: 4 KiB, the Switch's own, on x86-64

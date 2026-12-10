@@ -15,12 +15,6 @@ i64 plat_unix_time(void) {
     SDL_Time t;
     return SDL_GetCurrentTime(&t) ? (i64)(t / (SDL_Time)SDL_NS_PER_SECOND) : 0;
 }
-i64 plat_tz_offset(void) {
-    SDL_Time t;
-    SDL_DateTime dt;
-    if (!SDL_GetCurrentTime(&t) || !SDL_TimeToDateTime(t, &dt, true)) return 0;
-    return (i64)dt.utc_offset;
-}
 /* a thread's own high-resolution waitable timer on Windows, nanosleep elsewhere */
 void plat_sleep_ns(i64 ns) {
     if (ns <= 0) {

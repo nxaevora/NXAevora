@@ -127,14 +127,6 @@ int vk_foliage_on(void) {
     return __atomic_load_n(&g_settings.foliage_light, __ATOMIC_RELAXED) != 0;
 }
 
-/* A 32-bit word of the guest's constant banks as a float. */
-static float foliage_f32(u64 gva) {
-    const u32 word = gmem_r32(gva);
-    float value;
-    memcpy(&value, &word, sizeof value);
-    return value;
-}
-
 /* The text of a skip reason, for the one line a change writes. */
 static const char* foliage_reason_text(int reason) {
     switch (reason) {
@@ -258,28 +250,28 @@ static void foliage_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u3
         foliage_reason(FOLIAGE_SKIP_BANK4);
         return;
     }
-    const float stored[3] = {foliage_f32(bank3 + FOLIAGE_BANK3_SUN_OFF),
-                             foliage_f32(bank3 + FOLIAGE_BANK3_SUN_OFF + 4u),
-                             foliage_f32(bank3 + FOLIAGE_BANK3_SUN_OFF + 8u)};
+    const float stored[3] = {vk_gmem_f32(bank3 + FOLIAGE_BANK3_SUN_OFF),
+                             vk_gmem_f32(bank3 + FOLIAGE_BANK3_SUN_OFF + 4u),
+                             vk_gmem_f32(bank3 + FOLIAGE_BANK3_SUN_OFF + 8u)};
     if (!foliage_sun(stored, lit.sun)) {
         foliage_reason(FOLIAGE_SKIP_SUN);
         return;
     }
-    lit.colour[0] = foliage_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF);
-    lit.colour[1] = foliage_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF + 4u);
-    lit.colour[2] = foliage_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF + 8u);
-    lit.intensity = foliage_f32(bank3 + FOLIAGE_BANK3_INTENSITY_OFF);
+    lit.colour[0] = vk_gmem_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF);
+    lit.colour[1] = vk_gmem_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF + 4u);
+    lit.colour[2] = vk_gmem_f32(bank3 + FOLIAGE_BANK3_COLOUR_OFF + 8u);
+    lit.intensity = vk_gmem_f32(bank3 + FOLIAGE_BANK3_INTENSITY_OFF);
     if (!foliage_light_ok(lit.colour, lit.intensity)) {
         foliage_reason(FOLIAGE_SKIP_LIGHT);
         return;
     }
-    lit.normal_scale = foliage_f32(bank1 + FOLIAGE_BANK1_SCALE_OFF);
+    lit.normal_scale = vk_gmem_f32(bank1 + FOLIAGE_BANK1_SCALE_OFF);
     if (!isfinite(lit.normal_scale) || lit.normal_scale == 0.0f) {
         foliage_reason(FOLIAGE_SKIP_SCALE);
         return;
     }
-    for (int i = 0; i < 16; ++i) lit.world[i] = foliage_f32(bank4 + FOLIAGE_BANK4_WORLD_OFF + 4u * (u64)i);
-    for (int i = 0; i < 3; ++i) lit.camera[i] = foliage_f32(bank4 + FOLIAGE_BANK4_CAMERA_OFF + 4u * (u64)i);
+    for (int i = 0; i < 16; ++i) lit.world[i] = vk_gmem_f32(bank4 + FOLIAGE_BANK4_WORLD_OFF + 4u * (u64)i);
+    for (int i = 0; i < 3; ++i) lit.camera[i] = vk_gmem_f32(bank4 + FOLIAGE_BANK4_CAMERA_OFF + 4u * (u64)i);
     lit.albedo = albedo;
     lit.normal = normal;
     lit.shadow = shadow;
@@ -389,11 +381,6 @@ static VkPipeline foliage_pipe_make(VkFormat fmt, int debug) {
 
 /* A pipeline that a recorded frame may still use: destroyed after the frames in flight, as the renderer defers its
    images. */
-static void foliage_pipeline_destroy(void* arg) {
-    VkPipeline pipe = *(const VkPipeline*)arg;
-    free(arg);
-    if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
-}
 static void foliage_pipeline_retire(VkPipeline pipe) {
     if (!pipe) return;
     VkPipeline* hold = malloc(sizeof *hold);
@@ -403,7 +390,7 @@ static void foliage_pipeline_retire(VkPipeline pipe) {
         return;
     }
     *hold = pipe;
-    vk_defer_call(foliage_pipeline_destroy, hold);
+    vk_defer_call(vk_defer_pipeline_destroy, hold);
 }
 
 /* The sampler, the set layout and the pipeline layout a recorded frame may still use: destroyed after the frames in
@@ -480,18 +467,6 @@ static int foliage_objects(VkFormat fmt) {
     return 1;
 }
 
-/* Writes a uniform buffer range at an offset into a fresh set. */
-static void foliage_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
-    VkDescriptorBufferInfo bi = {buf, offset, size};
-    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                               .dstSet = set,
-                               .dstBinding = binding,
-                               .descriptorCount = 1,
-                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                               .pBufferInfo = &bi};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
-}
-
 static void foliage_set_write_views(VkDescriptorSet set, const VkImageView views[4]) {
     VkDescriptorImageInfo di[4];
     VkWriteDescriptorSet wr[4];
@@ -547,7 +522,7 @@ static int foliage_record(Surf* scene, Surf* depth) {
     memcpy(scene_bytes, &uniform, sizeof uniform);
     const VkImageView views[4] = {albedo_view, normal_view, depth_view, shadow_view};
     foliage_set_write_views(set, views);
-    foliage_set_write_ubo(set, FOLIAGE_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
+    vk_set_write_ubo(set, FOLIAGE_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
     float strength;
     __atomic_load((const float*)&g_settings.foliage_light_strength, &strength, __ATOMIC_RELAXED);
     const int debug = foliage_debug_mode(__atomic_load_n(&g_settings.foliage_debug_view, __ATOMIC_RELAXED));
