@@ -14,12 +14,12 @@ set_target_properties(scarletnx PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON 
                       RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}" LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 target_compile_options(scarletnx PRIVATE -Wall -Wextra -Werror=missing-prototypes)
 
-# The drivers, each as its folder is configured (the top-level CMakeLists.txt): main.c's SNX_MULTICALL_<id>, the
-# library, the program's name for it, and the variable of cmake/deploy.cmake whose games get a copy of scarletnx
+# The drivers, each as its folder is configured (the top-level CMakeLists.txt): an id, the library (main.c runs the
+# Switch's, the only one), the program's name for it, and the variable of cmake/deploy.cmake whose games get a copy
+# of scarletnx
 set(snx_names "")
 set(snx_deployed "")
 macro(snx_multicall_driver id library name deploy)
-    target_compile_definitions(scarletnx PRIVATE SNX_MULTICALL_${id})
     target_link_libraries(scarletnx PRIVATE ${library})
     list(APPEND snx_names ${name})
     if(NOT "${deploy}" STREQUAL "")
