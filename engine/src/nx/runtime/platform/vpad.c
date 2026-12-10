@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/platform/vpad.h"
-#include "nx/runtime/platform/controls_atlas.h"
 #include "nx/runtime/platform/log.h"
 #include <math.h>
 #include <stdio.h>
@@ -11,7 +10,8 @@
 enum { KIND_BUTTON = SNX_VPAD_KIND_BUTTON, KIND_DPAD = SNX_VPAD_KIND_DPAD, KIND_STICK = SNX_VPAD_KIND_STICK };
 typedef struct {
     const char* name;
-    int sprite, kind;
+    int w, h; /* its drawable's size in pixels, as rEden draws it: the box keeps its proportion */
+    int kind;
     int bit;    /* its HidNpadButton bit, -1 for none */
     float size; /* its longer side, of the clear part's shorter one, as rEden sizes it */
     float x, y; /* where it starts: the console's controllers, the left one's on the left */
@@ -19,28 +19,28 @@ typedef struct {
 /* each control: its SNX_VPAD_ name, its .ini key, then its Info. INFO is made from this list, its order is checked
    against vpad.h's enum, and the keys of settings.txt's list controls against its keys on first use */
 #define VPAD_CONTROLS(ROW)                                                                                             \
-    ROW(L, "l", "L", SNX_SPRITE_L, KIND_BUTTON, 6, 0.26f, 0.09f, 0.21f)                                                \
-    ROW(R, "r", "R", SNX_SPRITE_R, KIND_BUTTON, 7, 0.26f, 0.91f, 0.21f)                                                \
-    ROW(ZL, "zl", "ZL", SNX_SPRITE_ZL, KIND_BUTTON, 8, 0.26f, 0.09f, 0.08f)                                            \
-    ROW(ZR, "zr", "ZR", SNX_SPRITE_ZR, KIND_BUTTON, 9, 0.26f, 0.91f, 0.08f)                                            \
-    ROW(MINUS, "minus", "-", SNX_SPRITE_MINUS, KIND_BUTTON, 11, 0.07f, 0.25f, 0.07f)                                   \
-    ROW(PLUS, "plus", "+", SNX_SPRITE_PLUS, KIND_BUTTON, 10, 0.07f, 0.75f, 0.07f)                                      \
-    ROW(CAPTURE, "capture", "Capture", SNX_SPRITE_CAPTURE, KIND_BUTTON, -1, 0.07f, 0.36f, 0.90f)                       \
-    ROW(HOME, "home", "Home", SNX_SPRITE_HOME, KIND_BUTTON, -1, 0.07f, 0.64f, 0.90f)                                   \
-    ROW(L3, "l3", "L3", SNX_SPRITE_L3, KIND_BUTTON, 4, 0.155f, 0.25f, 0.36f)                                           \
-    ROW(R3, "r3", "R3", SNX_SPRITE_R3, KIND_BUTTON, 5, 0.155f, 0.64f, 0.62f)                                           \
-    ROW(DPAD, "dpad", "D-pad", SNX_SPRITE_DPAD, KIND_DPAD, -1, 0.25f, 0.23f, 0.78f)                                    \
-    ROW(STICK_L, "stick_l", "Left stick", SNX_SPRITE_STICK_RANGE, KIND_STICK, -1, 0.30f, 0.12f, 0.47f)                 \
-    ROW(STICK_R, "stick_r", "Right stick", SNX_SPRITE_STICK_RANGE, KIND_STICK, -1, 0.30f, 0.77f, 0.78f)                \
-    ROW(A, "a", "A", SNX_SPRITE_A, KIND_BUTTON, 0, 0.11f, 0.93f, 0.47f)                                                \
-    ROW(B, "b", "B", SNX_SPRITE_B, KIND_BUTTON, 1, 0.11f, 0.87f, 0.60f)                                                \
-    ROW(X, "x", "X", SNX_SPRITE_X, KIND_BUTTON, 2, 0.11f, 0.87f, 0.34f)                                                \
-    ROW(Y, "y", "Y", SNX_SPRITE_Y, KIND_BUTTON, 3, 0.11f, 0.81f, 0.47f)
-#define INFO_ROW(id, key, name, sprite, kind, bit, size, x, y) {name, sprite, kind, bit, size, x, y},
+    ROW(L, "l", "L", 367, 148, KIND_BUTTON, 6, 0.26f, 0.09f, 0.21f)                                                    \
+    ROW(R, "r", "R", 367, 148, KIND_BUTTON, 7, 0.26f, 0.91f, 0.21f)                                                    \
+    ROW(ZL, "zl", "ZL", 367, 148, KIND_BUTTON, 8, 0.26f, 0.09f, 0.08f)                                                 \
+    ROW(ZR, "zr", "ZR", 367, 148, KIND_BUTTON, 9, 0.26f, 0.91f, 0.08f)                                                 \
+    ROW(MINUS, "minus", "-", 105, 105, KIND_BUTTON, 11, 0.07f, 0.25f, 0.07f)                                           \
+    ROW(PLUS, "plus", "+", 105, 105, KIND_BUTTON, 10, 0.07f, 0.75f, 0.07f)                                             \
+    ROW(CAPTURE, "capture", "Capture", 105, 105, KIND_BUTTON, -1, 0.07f, 0.36f, 0.90f)                                 \
+    ROW(HOME, "home", "Home", 106, 106, KIND_BUTTON, -1, 0.07f, 0.64f, 0.90f)                                          \
+    ROW(L3, "l3", "L3", 157, 168, KIND_BUTTON, 4, 0.155f, 0.25f, 0.36f)                                                \
+    ROW(R3, "r3", "R3", 157, 168, KIND_BUTTON, 5, 0.155f, 0.64f, 0.62f)                                                \
+    ROW(DPAD, "dpad", "D-pad", 333, 333, KIND_DPAD, -1, 0.25f, 0.23f, 0.78f)                                           \
+    ROW(STICK_L, "stick_l", "Left stick", 398, 398, KIND_STICK, -1, 0.30f, 0.12f, 0.47f)                               \
+    ROW(STICK_R, "stick_r", "Right stick", 398, 398, KIND_STICK, -1, 0.30f, 0.77f, 0.78f)                              \
+    ROW(A, "a", "A", 155, 155, KIND_BUTTON, 0, 0.11f, 0.93f, 0.47f)                                                    \
+    ROW(B, "b", "B", 155, 155, KIND_BUTTON, 1, 0.11f, 0.87f, 0.60f)                                                    \
+    ROW(X, "x", "X", 155, 155, KIND_BUTTON, 2, 0.11f, 0.87f, 0.34f)                                                    \
+    ROW(Y, "y", "Y", 155, 155, KIND_BUTTON, 3, 0.11f, 0.81f, 0.47f)
+#define INFO_ROW(id, key, name, w, h, kind, bit, size, x, y) {name, w, h, kind, bit, size, x, y},
 static const Info INFO[SNX_VPAD_COUNT] = {VPAD_CONTROLS(INFO_ROW)};
-#define ORDER_INDEX(id, key, name, sprite, kind, bit, size, x, y) ORDER_##id,
+#define ORDER_INDEX(id, key, name, w, h, kind, bit, size, x, y) ORDER_##id,
 enum { VPAD_CONTROLS(ORDER_INDEX) ORDER_COUNT };
-#define ORDER_CHECK(id, key, name, sprite, kind, bit, size, x, y)                                                      \
+#define ORDER_CHECK(id, key, name, w, h, kind, bit, size, x, y)                                                        \
     typedef char vpad_order_##id[SNX_VPAD_##id == ORDER_##id ? 1 : -1];
 VPAD_CONTROLS(ORDER_CHECK)
 typedef char vpad_order_count[ORDER_COUNT == SNX_VPAD_COUNT ? 1 : -1];
@@ -80,7 +80,7 @@ static void default_place(int c, SnxVpadPlace* p) {
     p->y = INFO[c].y;
     p->size = DEF_SIZE;
 }
-#define KEY_ROW(id, key, name, sprite, kind, bit, size, x, y) "controls_" key,
+#define KEY_ROW(id, key, name, w, h, kind, bit, size, x, y) "controls_" key,
 static const char* const KEYS[SNX_VPAD_COUNT] = {VPAD_CONTROLS(KEY_ROW)};
 static void placed(void) {
     if (!g_placed) {
@@ -178,11 +178,11 @@ void vpad_store_shown(int control) {
 
 /* a control's rectangle (x, y, w, h) on a clear part of safe */
 static void box(int c, const int safe[4], float r[4]) {
-    const unsigned short* s = snx_controls_sprites[INFO[c].sprite];
-    float shorter = (float)(safe[2] < safe[3] ? safe[2] : safe[3]), big = (float)(s[2] > s[3] ? s[2] : s[3]);
+    const int sw = INFO[c].w, sh = INFO[c].h;
+    float shorter = (float)(safe[2] < safe[3] ? safe[2] : safe[3]), big = (float)(sw > sh ? sw : sh);
     float side = INFO[c].size * shorter * (float)(g_settings.controls_scale + 50) / 100 * (float)g_vpad.at[c].size / 100;
-    r[2] = side * (float)s[2] / big;
-    r[3] = side * (float)s[3] / big;
+    r[2] = side * (float)sw / big;
+    r[3] = side * (float)sh / big;
     r[0] = (float)safe[0] + g_vpad.at[c].x * (float)safe[2] - r[2] / 2;
     r[1] = (float)safe[1] + g_vpad.at[c].y * (float)safe[3] - r[3] / 2;
 }
