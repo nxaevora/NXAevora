@@ -46,7 +46,6 @@
 #include <time.h>
 #include "common/utilities/common.h"
 #include "common/utilities/window_icon.h"
-#include "nx/runtime/platform/controls_png.h"
 #include "common/utilities/build_info.h"
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
@@ -323,22 +322,6 @@ void backend_keyboard_hide(u32 ticket) {
     ui_unlock();
 }
 
-/* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the error's box draws with */
-static void controls_atlas(void) {
-    SDL_Surface* png = SDL_LoadPNG_IO(SDL_IOFromConstMem(snx_controls_png, snx_controls_png_size), true);
-    SDL_Surface* rgba = png ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : NULL;
-    u32* px = rgba ? malloc((size_t)rgba->w * (size_t)rgba->h * 4) : NULL;
-    if (px) {
-        for (int y = 0; y < rgba->h; y++)
-            memcpy(px + (size_t)y * (size_t)rgba->w, (const u8*)rgba->pixels + (size_t)y * (size_t)rgba->pitch,
-                   (size_t)rgba->w * 4);
-        ui_atlas_set(px, rgba->w, rgba->h);
-    } else
-        WARN("input: the on-screen controls' image could not be read: %s\n", SDL_GetError());
-    free(px);
-    SDL_DestroySurface(rgba);
-    SDL_DestroySurface(png);
-}
 /* a gamepad's motors are no buzz for a finger */
 static void buzzer_open(void) {
 }
@@ -807,7 +790,7 @@ static void set_fullscreen(int on) {
 static char* g_fatal_left; /* an error another thread left for the main thread to show */
 static int g_fatal_taken;  /* the main thread is showing it */
 
-/* ui.h's quads, as the Vulkan renderer draws them (gpu/vk/ui.c): the atlas's premultiplied texels times their colour */
+/* ui.h's quads: the atlas's premultiplied texels times their colour */
 static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, const SnxUiList* l) {
     static const int corners[6] = {0, 1, 2, 0, 2, 3};
     int i;
@@ -879,7 +862,7 @@ static int fatal_screen(const char* msg) {
         LOG("video: no renderer for the error's box: %s\n", SDL_GetError());
         return 0;
     }
-    controls_atlas(); /* made only here: nothing else draws with it */
+    ui_atlas_make(); /* made only here: nothing else draws with it */
     ui_lock();
     px = ui_atlas(&aw, &ah, &version);
     if (px) {
@@ -887,6 +870,7 @@ static int fatal_screen(const char* msg) {
         if (image) atlas = SDL_CreateTextureFromSurface(r, image);
         SDL_DestroySurface(image);
     }
+    ui_atlas_done();
     ui_unlock();
     if (!atlas) {
         LOG("video: no atlas for the error's box: %s\n", SDL_GetError());

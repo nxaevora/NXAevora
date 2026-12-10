@@ -70,15 +70,13 @@ target_link_libraries(snx_gpu PRIVATE snx_llvm)
 include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
 snx_ship_walk(gpu/shipped_pass.c)
 
-include("${PROJECT_SOURCE_DIR}/cmake/controls_atlas.cmake")
 set(platform runtime/platform/plat.c runtime/platform/plat_sdl.c runtime/platform/unattended.c
              runtime/platform/backend/sdl3.c runtime/platform/backend/imgui_sdl.c runtime/platform/backend/keybind.c
              runtime/platform/backend/gamepad.c runtime/platform/input_mode.c runtime/platform/input_capture.c
              runtime/platform/tracy.c
              runtime/platform/hud.c runtime/platform/overlay.c runtime/platform/stats.c runtime/platform/touch.c
              runtime/platform/ui.c runtime/platform/vpad.c runtime/platform/fatal_screen.c
-             runtime/platform/prepare_screen.c
-             "${PROJECT_BINARY_DIR}/generated/controls_png.c")
+             runtime/platform/prepare_screen.c)
 if(WIN32)
     list(APPEND platform runtime/platform/plat_win32.c runtime/platform/profiler_win32.c runtime/platform/profile_calc.c)
 else()

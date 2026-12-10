@@ -551,7 +551,7 @@ add_executable(snx-test-overlay overlay.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-overlay 11)
-target_link_libraries(snx-test-overlay PRIVATE scarletnx-common snx_picture m)
+target_link_libraries(snx-test-overlay PRIVATE scarletnx-common m)
 add_test(NAME overlay COMMAND snx-test-overlay)
 
 # The prepare screen's state copy and pure model (src/nx/runtime/platform/prepare_screen.c), with no ImGui.
@@ -961,14 +961,14 @@ add_executable(snx-test-vpad vpad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platfo
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-vpad 11)
-target_link_libraries(snx-test-vpad PRIVATE scarletnx-common snx_picture m)
+target_link_libraries(snx-test-vpad PRIVATE scarletnx-common m)
 target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME vpad COMMAND snx-test-vpad)
 
 add_executable(snx-test-hud hud.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/hud.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
 snx_test_target(snx-test-hud 11)
-target_link_libraries(snx-test-hud PRIVATE scarletnx-common snx_picture m)
+target_link_libraries(snx-test-hud PRIVATE scarletnx-common m)
 target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
 add_test(NAME hud COMMAND snx-test-hud)
 
@@ -976,7 +976,7 @@ add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/plat
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-stats 11)
-target_link_libraries(snx-test-stats PRIVATE scarletnx-common snx_picture m)
+target_link_libraries(snx-test-stats PRIVATE scarletnx-common m)
 target_include_directories(snx-test-stats PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
 add_test(NAME stats COMMAND snx-test-stats)
 
@@ -993,7 +993,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/pad_sdl.cmake")
 add_executable(snx-test-gamepad gamepad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/gamepad.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-gamepad 11)
-target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl snx_picture m)
+target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl m)
 target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME gamepad COMMAND snx-test-gamepad)
 
@@ -1013,11 +1013,7 @@ add_executable(snx-test-result-macros result_macros.c)
 snx_test_target(snx-test-result-macros 99)
 add_test(NAME result_macros COMMAND snx-test-result-macros)
 
-# generated and checked in (the controls' atlas): its sources must still make it
 if(Python3_Interpreter_FOUND)
-    add_test(NAME controls_atlas_current
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-controls.py" --check)
-    add_test(NAME generators_crlf COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/generators_crlf.py")
     # every 3D method that acts is marked in the fast path's table (engines.c g_m3d_group)
     add_test(NAME m3d_acts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/m3d_acts_test.py")
     # no keys, dumps, stray binaries, piracy sites or the console maker's name in prose among the tracked files: the
