@@ -1,34 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* nxaevora-engine's main, the program's only one: the Switch driver the build has is a library linked into it, run by
-   the name the program was started under (nxaevora-engine-switch: a link beside it on Linux), or by that name
-   as its first argument (nxaevora-engine nxaevora-engine-switch ..., how the launcher runs it on Windows, which has no
-   links). Any other name is the Switch driver, which takes a game's copy's name for the game it runs, or in a build
-   without it the one driver there is. One program carries LLVM, SDL and the code they share once */
-#ifdef SNX_MULTICALL_SWITCH
+/* nxaevora-engine's main, the program's only one: it runs the Switch driver, a library linked into it. The driver's
+   name may come first (nxaevora-engine nxaevora-engine-switch ..., how the launcher runs it on Windows, which has no
+   links), and is then shifted off so the driver sees it as its argv[0]. Started under any name, the driver's own (a
+   link beside it on Linux) or a game's copy's, it gets argv as it is: a copy's name is the game it runs. One program
+   carries LLVM, SDL and the code they share once */
 #include "nx/runtime/entry.h"
-#endif
 #include "common/utilities/common.h"
 #include <stdbool.h>
-#include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 
-typedef struct {
-    const char* name;                 /* its program's name, the link's */
-    int (*main)(int argc, char** argv);
-    bool (*copy)(const char* argv0); /* whether the program started as argv0 is a copy of one of its games */
-} Driver;
-
-/* the Switch's, every name's */
-static const Driver drivers[] = {
-#ifdef SNX_MULTICALL_SWITCH
-    {SNX_SWITCH_DRIVER, snx_switch_main, NULL},
-#endif
-};
-#define DRIVERS (sizeof drivers / sizeof *drivers)
-
-/* the driver named name, the last part of a path, ".exe" left out on Windows; NULL for none */
-static const Driver* named(const char* path) {
+/* whether path's last part is the Switch driver's name, ".exe" left out on Windows */
+static bool is_driver(const char* path) {
     const char* name = path;
     for (const char* c = path; *c; ++c)
         if (*c == '/' || *c == '\\') name = c + 1;
@@ -36,27 +20,12 @@ static const Driver* named(const char* path) {
 #ifdef _WIN32
     if (n > 4 && (!strcmp(name + n - 4, ".exe") || !strcmp(name + n - 4, ".EXE"))) n -= 4;
 #endif
-    for (size_t i = 0; i < DRIVERS; ++i)
-        if (strlen(drivers[i].name) == n && !strncmp(name, drivers[i].name, n)) return &drivers[i];
-    return NULL;
+    return n == sizeof SNX_SWITCH_DRIVER - 1 && !strncmp(name, SNX_SWITCH_DRIVER, n);
 }
 
 __attribute__((visibility("default"))) int main(int argc, char** argv);
 
 int main(int argc, char** argv) {
-    const char* self = argc > 0 && argv[0] ? argv[0] : "";
-    const Driver* driver = argc > 1 ? named(argv[1]) : NULL;
-    if (driver) return driver->main(argc - 1, argv + 1); /* its name as its argv[0] */
-    if ((driver = named(self))) return driver->main(argc, argv);
-    for (size_t i = 0; i < DRIVERS; ++i)
-        if (drivers[i].copy && drivers[i].copy(self)) return drivers[i].main(argc, argv);
-#ifdef SNX_MULTICALL_SWITCH
+    if (argc > 1 && argv[1] && is_driver(argv[1])) return snx_switch_main(argc - 1, argv + 1);
     return snx_switch_main(argc, argv);
-#else
-    if (DRIVERS == 1) return drivers[0].main(argc, argv);
-    fputs("nxaevora-engine: start it as one of its drivers, by its name or with its name first:", stderr);
-    for (size_t i = 0; i < DRIVERS; ++i) fprintf(stderr, " %s", drivers[i].name);
-    fputc('\n', stderr);
-    return 2;
-#endif
 }
