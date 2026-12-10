@@ -40,6 +40,7 @@
 #include "nx/runtime/state.h"
 #include "nx/runtime/rtapi.h"
 #include "nx/runtime/startup.h"
+#include "nx/runtime/test_stop.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
@@ -846,6 +847,7 @@ int snx_main(int argc, char** argv) {
     plat_install_crash_handler();
     clock_start();
     g_mod = mod; /* from here the log is a file, in the state folder */
+    test_stop_start();
     title = mod->title && mod->title[0] ? mod->title : g_exename;
 #if defined(SNX_TRACY)
     if (g_settings.tracy_profiler) g_opt_tracy_client = 1; /* the .ini's Debug section asks for the client */

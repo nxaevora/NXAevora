@@ -19,6 +19,7 @@
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_keyboard.h"
+#include "nx/gpu/vk/crash_view.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/gpu/vk/imgui_input.h"
 #include "nx/runtime/platform/log.h"
@@ -786,7 +787,7 @@ static void set_fullscreen(int on) {
 }
 /* ---- a fatal error's box (plat.c's fatal): the game's menu panel (overlay.c) with the error, what it means and what
    to do, until the player closes it. The game's renderer lets go of the window first (its device may be what was
-   lost), and an SDL renderer of its own draws the panel's quads from the same atlas ---- */
+   lost), and a second ImGui context on an SDL renderer draws the MD3 C2 page (gpu/vk/crash_view.h) ---- */
 static char* g_fatal_left; /* an error another thread left for the main thread to show */
 static int g_fatal_taken;  /* the main thread is showing it */
 
@@ -808,7 +809,6 @@ static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, con
         SDL_RenderGeometry(r, atlas, v, 4, corners, 6);
     }
 }
-/* 0 when no box could be shown (no window, the renderer didn't let go, no renderer or atlas here) */
 /* Share Log, as the launcher's: scarletnx.log beside the game's log; its
    path in saved once written (else left as it was), what it did in said */
 static void fatal_share(const char* msg, const char* game_log, char* saved, size_t saved_size, char* said,
@@ -828,30 +828,43 @@ static void fatal_copy(const char* path, char* said, size_t size) {
     else
         snprintf(said, size, "The path could not be copied: %s", SDL_GetError());
 }
-enum { FATAL_LINK = SNX_OVERLAY_ERROR_ITEMS, FATAL_OUT }; /* past the items: the log's link, and the rest */
-/* what a press at x, y is on: an item, the link or the rest */
-static int fatal_at(const SnxOverlayError* panel, float x, float y) {
-    int i;
-    if (overlay_error_hit(&panel->link, x, y)) return FATAL_LINK;
-    for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i)
-        if (overlay_error_hit(&panel->items[i], x, y)) return i;
-    return FATAL_OUT;
+/* the log plat.c writes, in the state folder. Beside the game that is argv[0]'s folder, which may be relative (./
+   for ./MyGame): the page's link and file URI need an absolute path */
+static void fatal_log_path(char* out, size_t size) {
+    char* full;
+    snprintf(out, size, "%s%s.log", g_statedir, g_exename);
+    full = snx_absolute(out);
+    if (full && strlen(full) < size) memcpy(out, full, strlen(full) + 1);
+    free(full);
 }
+/* Share Log and Copy path for the C2 page (crash_view.h): the same as the old panel's items */
+typedef struct {
+    const char* msg;
+    const char* log_path;
+    char saved[1300];
+} FatalActions;
+static void fatal_share_action(void* user, SnxCrashModel* model) {
+    FatalActions* actions = user;
+    char said[SNX_CRASH_SAID];
+    fatal_share(actions->msg, actions->log_path, actions->saved, sizeof actions->saved, said, sizeof said);
+    snprintf(model->said, sizeof model->said, "%s", said);
+}
+static void fatal_copy_action(void* user, SnxCrashModel* model) {
+    FatalActions* actions = user;
+    char said[SNX_CRASH_SAID];
+    fatal_copy(actions->saved[0] ? actions->saved : actions->log_path, said, sizeof said);
+    snprintf(model->said, sizeof model->said, "%s", said);
+}
+/* 0 when the page could not start (no window, the renderer didn't let go, no renderer, no SDL3 or ImGui context) */
 static int fatal_screen(const char* msg) {
-    static const char* const how = "The game's log has what ran last: ";
-    char log_url[3608];
-    static SnxUiQuad quads[4096]; /* as many as the renderer's list: a long message's rows on a wide window */
-    SnxUiList l = {quads, 0, 4096};
-    char name[256], what[1400], log_path[1200], said[1400], saved[1300] = "", *full;
-    SnxOverlayError panel;
-    SDL_FingerID finger = 0;
-    int pointer = 0, pressed = FATAL_OUT, button = -1; /* pointer: 1 the left button, 2 a finger, 3 another button */
+    SnxCrashModel model;
+    SnxCrashHandlers handlers;
+    FatalActions actions;
+    char name[SNX_CRASH_GAME_NAME], log_path[SNX_CRASH_LOG_PATH], log_url[SNX_CRASH_LOG_URL];
+    const char* hint;
     SDL_Renderer* r;
-    SDL_Texture* atlas = NULL;
-    const u32* px;
-    int aw = 0, ah = 0, done = 0, i;
-    u32 version;
-    Uint64 since;
+    float display_scale;
+    int link;
     if (!g_win) return 0;
     __atomic_store_n(&g_given_up, 1, __ATOMIC_RELEASE);
     if (g_renderer_up && g_renderer->release_window && !g_renderer->release_window()) return 0;
@@ -859,148 +872,32 @@ static int fatal_screen(const char* msg) {
     r = SDL_CreateRenderer(g_win, "vulkan");
     if (!r) r = SDL_CreateRenderer(g_win, NULL);
     if (!r) {
-        LOG("video: no renderer for the error's box: %s\n", SDL_GetError());
+        LOG("video: no renderer for the error's page: %s\n", SDL_GetError());
         return 0;
     }
-    ui_atlas_make(); /* made only here: nothing else draws with it */
-    ui_lock();
-    px = ui_atlas(&aw, &ah, &version);
-    if (px) {
-        SDL_Surface* image = SDL_CreateSurfaceFrom(aw, ah, SDL_PIXELFORMAT_RGBA32, (void*)px, aw * 4);
-        if (image) atlas = SDL_CreateTextureFromSurface(r, image);
-        SDL_DestroySurface(image);
+    {
+        const size_t wrote = snx_crash_upper_utf8(name, sizeof name, g_title);
+        snprintf(name + wrote, sizeof name - wrote, " \xC2\xB7 NXAevora");
     }
-    ui_atlas_done();
-    ui_unlock();
-    if (!atlas) {
-        LOG("video: no atlas for the error's box: %s\n", SDL_GetError());
+    fatal_log_path(log_path, sizeof log_path);
+    log_url[0] = 0;
+    /* a link only to a log that is there: plat.c makes it once the game's code has loaded, so an error before that has
+       none, and the path stays plain text */
+    link = snx_is_file(log_path) && fatal_log_url(log_path, log_url, sizeof log_url);
+    hint = fatal_hint(msg);
+    snx_crash_model_fill(&model, name, msg, hint, log_path, log_url, link, "");
+    actions.msg = msg;
+    actions.log_path = log_path;
+    actions.saved[0] = 0;
+    handlers.share = fatal_share_action;
+    handlers.copy = fatal_copy_action;
+    handlers.user = &actions;
+    display_scale = SDL_GetWindowDisplayScale(g_win);
+    if (display_scale <= 0) display_scale = 1.0f;
+    if (!snx_crash_screen_run(g_win, r, &model, &handlers, display_scale)) {
         SDL_DestroyRenderer(r);
         return 0;
     }
-    SDL_SetTextureBlendMode(atlas, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-    SDL_SetTextureScaleMode(atlas, SDL_SCALEMODE_NEAREST);
-    for (i = 0; g_title[i] && i < (int)sizeof name - 1; ++i)
-        name[i] = g_title[i] >= 'a' && g_title[i] <= 'z' ? (char)(g_title[i] - 32) : g_title[i];
-    name[i] = 0;
-    memset(&panel, 0, sizeof panel);
-    panel.name = name;
-    panel.msg = msg;
-    panel.how = what;
-    panel.focus = SNX_OVERLAY_ERROR_CLOSE;
-    /* the log plat.c writes, in the state folder. Beside the game that is argv[0]'s folder, which may be relative (./
-       for ./MyGame): Share Log and a file URI need an absolute path */
-    snprintf(log_path, sizeof log_path, "%s%s.log", g_statedir, g_exename);
-    full = snx_absolute(log_path);
-    if (full && strlen(full) < sizeof log_path) memcpy(log_path, full, strlen(full) + 1);
-    free(full);
-    /* a link only to a log that is there: plat.c makes it once the game's code has loaded, so an error before that has
-       none, and the path stays plain text */
-    if (snx_is_file(log_path) && fatal_log_url(log_path, log_url, sizeof log_url)) {
-        snprintf(what, sizeof what, "%s", how);
-        panel.log = log_path;
-    } else
-        snprintf(what, sizeof what, "%s%s", how, log_path);
-    since = SDL_GetTicks();
-    while (!done) {
-        SDL_Event e;
-        int w = 0, h = 0, item = -1, at;
-        float x, y;
-        SDL_GetRenderOutputSize(r, &w, &h);
-        l.n = 0;
-        overlay_error_draw(&l, w, h, &panel);
-        while (SDL_PollEvent(&e)) {
-            switch (e.type) {
-                case SDL_EVENT_QUIT:
-                case SDL_EVENT_WINDOW_CLOSE_REQUESTED: done = 1; break;
-                /* a press made on this box: not a key held from the game, nor one that came as the error did. Up and
-                   Down move between the items, Enter and Space do the one in focus, any other key closes */
-                case SDL_EVENT_KEY_DOWN:
-                    if (e.key.repeat || SDL_GetTicks() - since <= 500) break;
-                    if (e.key.key == SDLK_UP)
-                        panel.focus = (panel.focus + SNX_OVERLAY_ERROR_ITEMS - 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.key.key == SDLK_DOWN || e.key.key == SDLK_TAB)
-                        panel.focus = (panel.focus + 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE)
-                        item = panel.focus;
-                    else
-                        done = 1;
-                    break;
-                /* a gamepad's the same: the D-pad moves, A does the item in focus, any other button closes */
-                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: button = e.gbutton.button; break;
-                case SDL_EVENT_GAMEPAD_BUTTON_UP:
-                    if (e.gbutton.button != button) break;
-                    button = -1;
-                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP)
-                        panel.focus = (panel.focus + SNX_OVERLAY_ERROR_ITEMS - 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN)
-                        panel.focus = (panel.focus + 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
-                        item = panel.focus;
-                    else
-                        done = 1;
-                    break;
-                /* a click or a tap does what it is let go on, if it went down there: an item, the log's link (which
-                   opens it), anywhere else closes. Any other mouse button closes, as before there were items */
-                case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                    if (e.button.which == SDL_TOUCH_MOUSEID || pointer) break;
-                    pointer = e.button.button == SDL_BUTTON_LEFT ? 1 : 3;
-                    pressed = SDL_RenderCoordinatesFromWindow(r, e.button.x, e.button.y, &x, &y)
-                                  ? fatal_at(&panel, x, y)
-                                  : FATAL_OUT;
-                    break;
-                case SDL_EVENT_FINGER_DOWN:
-                    if (pointer) break;
-                    pointer = 2;
-                    finger = e.tfinger.fingerID;
-                    pressed = fatal_at(&panel, e.tfinger.x * (float)w, e.tfinger.y * (float)h);
-                    break;
-                case SDL_EVENT_MOUSE_BUTTON_UP:
-                case SDL_EVENT_FINGER_UP:
-                    if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                        if ((pointer != 1 && pointer != 3) || e.button.which == SDL_TOUCH_MOUSEID) break;
-                        at = pointer == 3 ? FATAL_OUT
-                             : SDL_RenderCoordinatesFromWindow(r, e.button.x, e.button.y, &x, &y)
-                                 ? fatal_at(&panel, x, y)
-                                 : FATAL_OUT;
-                    } else {
-                        if (pointer != 2 || e.tfinger.fingerID != finger) break;
-                        at = fatal_at(&panel, e.tfinger.x * (float)w, e.tfinger.y * (float)h);
-                    }
-                    if (pointer == 3 || (at == pressed && at == FATAL_OUT))
-                        done = 1;
-                    else if (at == pressed && at == FATAL_LINK) {
-                        if (!SDL_OpenURL(log_url)) LOG("video: could not open the log: %s\n", SDL_GetError());
-                    } else if (at == pressed)
-                        item = at;
-                    pointer = 0;
-                    pressed = FATAL_OUT;
-                    break;
-                case SDL_EVENT_FINGER_CANCELED:
-                    if (pointer == 2 && e.tfinger.fingerID == finger) {
-                        pointer = 0;
-                        pressed = FATAL_OUT;
-                    }
-                    break;
-            }
-            if (item == SNX_OVERLAY_ERROR_CLOSE) done = 1;
-            if (item == SNX_OVERLAY_ERROR_SHARE || item == SNX_OVERLAY_ERROR_COPY) {
-                panel.focus = item;
-                if (item == SNX_OVERLAY_ERROR_SHARE)
-                    fatal_share(msg, log_path, saved, sizeof saved, said, sizeof said);
-                else
-                    fatal_copy(saved[0] ? saved : log_path, said, sizeof said);
-                panel.said = said;
-            }
-            item = -1;
-        }
-        /* where the game's picture was: the device that drew it may be gone */
-        SDL_SetRenderDrawColor(r, 0x14, 0x14, 0x16, 255);
-        SDL_RenderClear(r);
-        ui_draw_sdl(r, atlas, aw, ah, &l);
-        SDL_RenderPresent(r);
-        SDL_Delay(16);
-    }
-    SDL_DestroyTexture(atlas);
     SDL_DestroyRenderer(r);
     return 1;
 }
@@ -1029,6 +926,8 @@ void win_fatal_log(const char* msg) {
    the log and on stderr. Nothing for an unattended run, where nobody would close it */
 void win_fatal_box(const char* msg) {
     if (g_opt_headless || unattended_active()) return;
+    /* a host exception showed its own box in the crash report: no SDL and no ImGui on a heap that may be broken */
+    if (snx_crash_report_boxed()) return;
     if (SDL_IsMainThread()) {
         /* an error another thread left first: this one followed from it */
         char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);

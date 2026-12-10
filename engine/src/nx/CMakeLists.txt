@@ -33,7 +33,7 @@ function(snx_component name)
     target_link_libraries(snx_${name} PUBLIC snx_nx_flags)
 endfunction()
 
-snx_component(core runtime/main.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c
+snx_component(core runtime/main.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/test_stop.c runtime/options.c
               runtime/settings_cli.c runtime/maintenance_cli.c runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c
               runtime/cheats.c runtime/arceus_clock.c runtime/arceus_graphics.c runtime/discord_presence.c)
 target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
@@ -71,12 +71,15 @@ include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
 snx_ship_walk(gpu/shipped_pass.c)
 
 set(platform runtime/platform/plat.c runtime/platform/plat_sdl.c runtime/platform/unattended.c
-             runtime/platform/backend/sdl3.c runtime/platform/backend/imgui_sdl.c runtime/platform/backend/keybind.c
+             runtime/platform/backend/sdl3.c runtime/platform/backend/imgui_sdl.c runtime/platform/backend/crash_screen.cpp
+             runtime/platform/backend/keybind.c
              runtime/platform/backend/gamepad.c runtime/platform/input_mode.c runtime/platform/input_capture.c
              runtime/platform/tracy.c
              runtime/platform/hud.c runtime/platform/overlay.c runtime/platform/stats.c runtime/platform/touch.c
              runtime/platform/ui.c runtime/platform/vpad.c runtime/platform/fatal_screen.c
-             runtime/platform/prepare_screen.c)
+             runtime/platform/prepare_screen.c
+             "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+             "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
 if(WIN32)
     list(APPEND platform runtime/platform/plat_win32.c runtime/platform/profiler_win32.c runtime/platform/profile_calc.c)
 else()
@@ -87,6 +90,13 @@ if(SNX_TRACY)
     list(APPEND platform runtime/platform/tracy_conn.cpp)
 endif()
 snx_component(platform ${platform})
+# The crash page's second ImGui context and its SDL3 / SDL renderer backends (runtime/platform/backend/crash_screen.cpp):
+# the ImGui tree the engine menu uses, and its IMGUI_USE_WCHAR32 as the core in snx_vk is compiled
+target_include_directories(snx_platform PRIVATE "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
+target_compile_definitions(snx_platform PRIVATE IMGUI_USE_WCHAR32)
+set_source_files_properties("${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+                            "${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp" PROPERTIES COMPILE_OPTIONS
+                            "${snx_third_party_flags}")
 
 snx_component(shader gpu/shader/shader.c gpu/shader/decode.c gpu/shader/corpus.c gpu/shader/shipped.c
                      gpu/shader/spirv_translate.c gpu/shader/spirv_compute.c gpu/shader/structure.c)
@@ -96,7 +106,7 @@ snx_shaderdec(snx_shader)
 snx_component(vk gpu/vk/landing.c gpu/vk/land_sections.c gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/rt_group.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c
                  gpu/vk/pending_pages.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c
-                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
+                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/crash_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
                  "${volk_SOURCE_DIR}/volk.c"
                  "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
                  "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
