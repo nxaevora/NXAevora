@@ -6,12 +6,12 @@
     scripts/make-icons.py           render them again (needs rsvg-convert, from librsvg, and optipng)
     scripts/make-icons.py --check   check them against the SVG and the manifest (no renderer needed)
 
-dist/icons/hicolor/ holds the PNG sizes desktops look for, laid out as installed under share/icons/; wimsy.ico packs
-the Windows sizes for the executables' resources (src/common/platform/runtime.rc); the 128 one is the window
-icon (cmake/window_icon.cmake). Each PNG goes through optipng, keeping it RGBA (the ICO's images must be, and a
-palette came out larger). MANIFEST records the SVG's and every output's SHA-256 and the tools that made them; other
-lines name files another script made (the engine icon), and their hashes are checked too. A changed SVG, or an
-output edited by hand, fails the check until this runs again. When the tools at hand are the recorded ones, --check
+dist/icons/hicolor/ holds the PNG sizes desktops look for, laid out as installed under share/icons/; the 128 one is
+the window icon (cmake/window_icon.cmake). Windows has the engine icon in its executable instead
+(src/common/platform/runtime.rc). Each PNG goes through optipng, keeping it RGBA (a palette came out larger).
+MANIFEST records the SVG's and every output's SHA-256 and the tools that made them; other lines name files another
+script made (the engine icon), and their hashes are checked too. A changed SVG, or an output edited by hand, fails
+the check until this runs again. When the tools at hand are the recorded ones, --check
 also makes each size again and compares the bytes.
 """
 
@@ -29,7 +29,6 @@ SOURCE = DIST / 'wimsy.svg'
 ICONS = DIST / 'icons'
 MANIFEST = ICONS / 'MANIFEST'
 SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
-ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
 
@@ -38,7 +37,7 @@ def png_path(size):
 
 
 def outputs():
-    return [png_path(size) for size in SIZES] + [ICONS / 'wimsy.ico']
+    return [png_path(size) for size in SIZES]
 
 
 def sha256(path):
@@ -78,34 +77,6 @@ def png_size(data):
     return width, height, colour
 
 
-def make_ico(images):
-    """An ICO holding each PNG as is (Windows reads PNG images in icons since Vista)."""
-    header = struct.pack('<HHH', 0, 1, len(images))
-    offset = len(header) + 16 * len(images)
-    entries, payload = b'', b''
-    for size, data in images:
-        # 0 in a width or height byte means 256
-        entries += struct.pack('<BBBBHHII', size % 256, size % 256, 0, 0, 1, 32, len(data), offset + len(payload))
-        payload += data
-    return header + entries + payload
-
-
-def read_ico(data):
-    """The (size, image bytes) pairs of an ICO."""
-    reserved, kind, count = struct.unpack('<HHH', data[:6])
-    if reserved != 0 or kind != 1:
-        raise ValueError('not an icon file')
-    images = []
-    for i in range(count):
-        width, height, _colours, _reserved, _planes, _bits, length, offset = struct.unpack(
-            '<BBBBHHII', data[6 + 16 * i : 22 + 16 * i]
-        )
-        if width != height:
-            raise ValueError(f'entry {i} is not square')
-        images.append((width or 256, data[offset : offset + length]))
-    return images
-
-
 def make():
     drawn_by = renderer()
     if not drawn_by:
@@ -113,8 +84,6 @@ def make():
     for size in SIZES:
         png_path(size).parent.mkdir(parents=True, exist_ok=True)
         render(size, png_path(size))
-    ico = make_ico([(size, png_path(size).read_bytes()) for size in ICO_SIZES])
-    (ICONS / 'wimsy.ico').write_bytes(ico)
     lines = [f'# scripts/make-icons.py drew these from wimsy.svg with {drawn_by}; run it again after changing the SVG']
     for path in [SOURCE] + outputs():
         lines.append(f'{sha256(path)}  {path.relative_to(DIST).as_posix()}')
@@ -162,13 +131,6 @@ def check():
             width, height, colour = png_size(png_path(size).read_bytes())
             if (width, height) != (size, size) or colour != 6:
                 problems.append(f'{png_path(size).relative_to(DIST)} is {width}x{height}, colour type {colour}')
-    if (ICONS / 'wimsy.ico').is_file():
-        images = read_ico((ICONS / 'wimsy.ico').read_bytes())
-        if [size for size, _ in images] != list(ICO_SIZES):
-            problems.append(f'wimsy.ico holds the sizes {[size for size, _ in images]}, not {list(ICO_SIZES)}')
-        for size, data in images:
-            if size in SIZES and png_path(size).is_file() and data != png_path(size).read_bytes():
-                problems.append(f"wimsy.ico's {size} image is not hicolor/{size}x{size}/apps/wimsy.png")
     if not problems:
         at_hand = renderer()
         if at_hand and at_hand == drawn_by:

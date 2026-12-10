@@ -35,7 +35,6 @@
 #include "nx/runtime/platform/input_capture.h"
 #include "nx/runtime/platform/input_mode.h"
 #include "common/utilities/pad_sdl.h"
-#include "common/utilities/pad_screen.h"
 #include "common/utilities/exit_codes.h"
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +46,6 @@
 #include <time.h>
 #include "common/utilities/common.h"
 #include "common/utilities/window_icon.h"
-#include "nx/runtime/platform/controls_png.h"
 #include "common/utilities/build_info.h"
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
@@ -324,22 +322,6 @@ void backend_keyboard_hide(u32 ticket) {
     ui_unlock();
 }
 
-/* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the renderer uploads */
-static void controls_atlas(void) {
-    SDL_Surface* png = SDL_LoadPNG_IO(SDL_IOFromConstMem(snx_controls_png, snx_controls_png_size), true);
-    SDL_Surface* rgba = png ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : NULL;
-    u32* px = rgba ? malloc((size_t)rgba->w * (size_t)rgba->h * 4) : NULL;
-    if (px) {
-        for (int y = 0; y < rgba->h; y++)
-            memcpy(px + (size_t)y * (size_t)rgba->w, (const u8*)rgba->pixels + (size_t)y * (size_t)rgba->pitch,
-                   (size_t)rgba->w * 4);
-        ui_atlas_set(px, rgba->w, rgba->h);
-    } else
-        WARN("input: the on-screen controls' image could not be read: %s\n", SDL_GetError());
-    free(px);
-    SDL_DestroySurface(rgba);
-    SDL_DestroySurface(png);
-}
 /* a gamepad's motors are no buzz for a finger */
 static void buzzer_open(void) {
 }
@@ -383,7 +365,6 @@ void video_init(const char* title, const char* addons) {
     if (!g_win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
     snx_window_icon(g_win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
-    controls_atlas();
     vpad_set_store(ini_set);
     buzzer_open();
     SDL_GetWindowSizeInPixels(g_win, &w, &h);
@@ -575,22 +556,11 @@ static int g_padmap_pending; /* g_padmap_next waits to be applied */
 /* gamepad_map as it will be: the map that waits, else the one in use. Under ui_lock */
 static SnxPadMap padmap_own(void) { return g_padmap_pending ? g_padmap_next : gamepad_config()->own; }
 
-/* the map the player sees (the button in each control's place under what gamepad_map names, A and B swapped) */
-static SnxPadMap padmap_shown(const SnxPadMap* own) {
-    SnxPadScreen s;
-    SnxPadMap shown;
-    snx_pad_screen_start(&s);
-    s.own = *own;
-    s.swap_ab = g_settings.swap_a_b;
-    snx_pad_screen_map(&s, &shown);
-    return shown;
-}
-
 void backend_padmap_view(BackendPadMap* v) {
     ui_lock();
     SnxPadMap own = padmap_own();
     ui_unlock();
-    SnxPadMap shown = padmap_shown(&own);
+    SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
     v->custom = 0;
     for (int c = 0; c < BACKEND_PADMAP_CONTROLS; ++c) {
         v->bit[c] = shown.bit[c];
@@ -608,7 +578,7 @@ void backend_padmap_request(int control, int bit) {
     if (all) {
         snx_pad_map_unset(&own);
     } else {
-        SnxPadMap shown = padmap_shown(&own);
+        SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
         refused = snx_pad_map_assign(&shown, control, bit);
         if (g_settings.swap_a_b) snx_pad_map_swap_ab(&shown); /* own is kept without the swap, which goes over it */
         own = shown;
@@ -820,7 +790,7 @@ static void set_fullscreen(int on) {
 static char* g_fatal_left; /* an error another thread left for the main thread to show */
 static int g_fatal_taken;  /* the main thread is showing it */
 
-/* ui.h's quads, as the Vulkan renderer draws them (gpu/vk/ui.c): the atlas's premultiplied texels times their colour */
+/* ui.h's quads: the atlas's premultiplied texels times their colour */
 static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, const SnxUiList* l) {
     static const int corners[6] = {0, 1, 2, 0, 2, 3};
     int i;
@@ -892,7 +862,7 @@ static int fatal_screen(const char* msg) {
         LOG("video: no renderer for the error's box: %s\n", SDL_GetError());
         return 0;
     }
-    controls_atlas(); /* the renderer freed its copy once it had it */
+    ui_atlas_make(); /* made only here: nothing else draws with it */
     ui_lock();
     px = ui_atlas(&aw, &ah, &version);
     if (px) {
@@ -900,6 +870,7 @@ static int fatal_screen(const char* msg) {
         if (image) atlas = SDL_CreateTextureFromSurface(r, image);
         SDL_DestroySurface(image);
     }
+    ui_atlas_done();
     ui_unlock();
     if (!atlas) {
         LOG("video: no atlas for the error's box: %s\n", SDL_GetError());

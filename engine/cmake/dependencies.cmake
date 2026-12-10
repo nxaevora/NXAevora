@@ -43,6 +43,14 @@ function(snx_quiet)
     endforeach()
 endfunction()
 
+# The runtime's own libraries, which the tools-only driver never links: xxHash, ENet and zstd here, and src/common's
+# network libraries (scarletnx-net, scarletnx-ldn). A tools-only build has them only for its tests
+if(NOT SNX_TOOLS_ONLY OR BUILD_TESTING)
+    set(snx_runtime_libs ON)
+else()
+    set(snx_runtime_libs OFF)
+endif()
+
 # LZ4's block decoder for NSO segments (src/nx/loader/loader.c, src/nx/runtime/loader.c). Only lib/lz4.c is built
 # (BSD-2-Clause): the rest of LZ4 is its frame format, the HC compressor and the command-line program, none of which an
 # NSO uses
@@ -59,7 +67,7 @@ endif()
 # xxHash (BSD-2-Clause) for the renderer's content hashes (src/nx/gpu/vk/cmd.c's vk_hash): XXH3, about three times
 # XXH64's speed. src/nx/gpu/vk/xxh3.c builds the dispatcher on x86 (the CPU's SSE2, AVX2 or AVX-512 loop, chosen at
 # run time) and xxhash.c on every other architecture, by the compiler's own macros
-if(SNX_BUILD_NX)
+if(SNX_BUILD_NX AND snx_runtime_libs)
     CPMAddPackage(NAME xxhash VERSION 0.8.3
                   URL https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz
                   URL_HASH SHA256=aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80
@@ -73,7 +81,7 @@ endif()
 # and a game's datagrams in it are zstd frames. ENet's own sources, with the POSIX calls every target but Windows
 # has; zstd's compressor and decompressor alone, in C (no assembly, so every target builds the same). The tests of
 # the network services link them in a build without the runtime too
-if(SNX_BUILD_NX OR BUILD_TESTING)
+if((SNX_BUILD_NX AND snx_runtime_libs) OR BUILD_TESTING)
     CPMAddPackage(NAME enet VERSION 1.3.18
                   URL https://github.com/lsalzman/enet/archive/refs/tags/v1.3.18.tar.gz
                   URL_HASH SHA256=28603c895f9ed24a846478180ee72c7376b39b4bb1287b73877e5eae7d96b0dd

@@ -54,6 +54,12 @@ static int arceus_switch_enabled(const char* name, int default_on) {
     const char* value = getenv(name);
     return value ? !strcmp(value, "1") : default_on;
 }
+/* The level of a default hook's line, for logf_: 1 (LOG) for the hits it always reports (its first calls, a change,
+   an end), 2 (LOGV) for its repeating every-nth-call cadence, which only log=2 keeps, and 0 for neither. A default
+   run's steady frames then format nothing and never take the log's lock, and log=2 writes every line it did before */
+static int cadence_level(int always, int every) {
+    return always ? 1 : every && __atomic_load_n(&g_settings.log_level, __ATOMIC_RELAXED) >= 2 ? 2 : 0;
+}
 static unsigned long movement_mask_value(void) {
     const char* value = getenv("SNX_ARCEUS_MOVEMENT_SITES");
     if (!value) return 0x5fcul;
@@ -426,8 +432,9 @@ static void event_camera_update(CPU* c, u64 entry) {
     event_camera_original(c, entry);
     gw32(object + 0x4b4, nominal_bits);
     u64 count = __atomic_add_fetch(&event_camera_count, 1, __ATOMIC_RELAXED);
-    if (count <= 8 || count % 120 == 0)
-        LOG("arceus-event-camera: count=%llu step_ns=%llu nominal=%g adjusted=%g\n",
+    const int level = cadence_level(count <= 8, count % 120 == 0);
+    if (level)
+        logf_(level, "arceus-event-camera: count=%llu step_ns=%llu nominal=%g adjusted=%g\n",
             (unsigned long long)count, (unsigned long long)ns, (double)nominal, (double)adjusted);
 }
 
@@ -482,8 +489,9 @@ static void blink_update(CPU* c, u64 entry, unsigned kind) {
         __atomic_add_fetch(&blink_updates[kind], 1, __ATOMIC_RELAXED);
         if (c->pc != return_pc) break;
     }
-    if (count <= 4 || count % 12000 == 0)
-        LOG("arceus-blink: kind=%u calls=%llu updates=%llu ticks=%u\n", kind,
+    const int level = cadence_level(count <= 4, count % 12000 == 0);
+    if (level)
+        logf_(level, "arceus-blink: kind=%u calls=%llu updates=%llu ticks=%u\n", kind,
             (unsigned long long)count,
             (unsigned long long)__atomic_load_n(&blink_updates[kind], __ATOMIC_RELAXED), ticks);
 }
@@ -601,8 +609,9 @@ static void camera_input_update(CPU* c, u64 entry) {
         remaining -= 1.0;
     } while (remaining > 0.0);
     u64 count = __atomic_add_fetch(&camera_input_calls, 1, __ATOMIC_RELAXED);
-    if (count <= 8 || count % 60 == 0)
-        LOG("arceus-camera-input: count=%llu step_ns=%llu yaw=%g pitch=%g ns=%llu object=%llx caller=main+%llx raw=%g,%g deadzone=%g accel=%g,%g decel=%g,%g\n",
+    const int level = cadence_level(count <= 8 || (camera_trace_only && count % 60 == 0), count % 60 == 0);
+    if (level)
+        logf_(level, "arceus-camera-input: count=%llu step_ns=%llu yaw=%g pitch=%g ns=%llu object=%llx caller=main+%llx raw=%g,%g deadzone=%g accel=%g,%g decel=%g,%g\n",
             (unsigned long long)count, (unsigned long long)ns,
             (double)guest_float(object + 0x434), (double)guest_float(object + 0x438),
             (unsigned long long)plat_ns(), (unsigned long long)object,
@@ -646,13 +655,15 @@ static void camera_rate_update(CPU* c, u64 entry) {
     u64 count = __atomic_add_fetch(&camera_rate_calls, 1, __ATOMIC_RELAXED);
     int changed = authored != camera_last_authored;
     camera_last_authored = authored;
-    if (changed || count <= 8 || count % 60 == 0) {
-        LOG("arceus-camera-rate: count=%llu step_ns=%llu authored=%g scaled=%g ns=%llu caller=main+%llx speed=%g\n",
+    const int level = cadence_level(changed || count <= 8 || (camera_trace_only && count % 60 == 0), count % 60 == 0);
+    if (level) {
+        logf_(level,
+            "arceus-camera-rate: count=%llu step_ns=%llu authored=%g scaled=%g ns=%llu caller=main+%llx speed=%g\n",
             (unsigned long long)count, (unsigned long long)ns,
             (double)authored, (double)c->v[0].f[0], (unsigned long long)plat_ns(),
             (unsigned long long)(return_pc - main_base), (double)camera_speed);
         if (return_pc == main_base + 0x193d270 && readable(camera_object, 0x70c))
-            LOG("arceus-camera-field: object=%llx yaw=%g yaw_step=%g pitch_step=%g\n",
+            logf_(level, "arceus-camera-field: object=%llx yaw=%g yaw_step=%g pitch_step=%g\n",
                 (unsigned long long)camera_object, (double)guest_float(camera_object + 0x360),
                 (double)guest_float(camera_object + 0x420), (double)guest_float(camera_object + 0x708));
     }
@@ -702,8 +713,9 @@ static void pad_repeat_update(CPU* c, u64 entry) {
     }
     /* At most one repeat per render even after a stall: no catch-up burst. */
     u64 count = __atomic_add_fetch(&pad_repeat_calls, 1, __ATOMIC_RELAXED);
-    if (count <= 8 || count % 600 == 0)
-        LOG("arceus-pad-repeat: count=%llu ticks=%u object=%llx initial=%u interval=%u counter=%u pressed=%llx repeat_before=%llx repeat_after=%llx\n",
+    const int level = cadence_level(count <= 8, count % 600 == 0);
+    if (level)
+        logf_(level, "arceus-pad-repeat: count=%llu ticks=%u object=%llx initial=%u interval=%u counter=%u pressed=%llx repeat_before=%llx repeat_after=%llx\n",
             (unsigned long long)count, ticks, (unsigned long long)object,
             gr32(object+0x10), gr32(object+0x14), gr32(object+0x18),
             (unsigned long long)gr64(object+0xa8), (unsigned long long)repeat,
@@ -1089,8 +1101,10 @@ static void fade_after(const FadeStage* st) {
         }
     }
     pm_unlock(&fade_lock);
-    if (calls <= 4 || calls % 1200 == 0)
-        LOG("arceus-fade: calls=%llu staged=%llu full=%llu object=%llx frame=%d duration=%d state=%u progress=%g\n",
+    const int level = cadence_level(calls <= 4, calls % 1200 == 0);
+    if (level)
+        logf_(level,
+            "arceus-fade: calls=%llu staged=%llu full=%llu object=%llx frame=%d duration=%d state=%u progress=%g\n",
             (unsigned long long)calls, (unsigned long long)__atomic_load_n(&fade_staged, __ATOMIC_RELAXED),
             (unsigned long long)fade_full, (unsigned long long)object, (int)frame, (int)duration, state,
             (double)st->progress);
@@ -1408,7 +1422,8 @@ static void battle_sequence_update(CPU* c, u64 entry) {
                     battle_sequence_even ? 2 : 1, (double)speed, (unsigned long long)count);
         }
     }
-    if (count <= 4 || count % 2000 == 0 || (research_observing && count % 250 == 0)) {
+    const int level = cadence_level(count <= 4 || (research_observing && count % 250 == 0), count % 2000 == 0);
+    if (level) {
         char speeds[256];
         int n = 0;
         speeds[0] = 0;
@@ -1418,7 +1433,7 @@ static void battle_sequence_update(CPU* c, u64 entry) {
                           (unsigned long long)sequence_speeds[s].calls);
         const u64 other = sequence_speed_other;
         pm_unlock(&battle_sequence_lock);
-        LOG("arceus-battle-sequence: calls=%llu partial=%llu skipped=%llu speeds=[%s ] other=%llu\n",
+        logf_(level, "arceus-battle-sequence: calls=%llu partial=%llu skipped=%llu speeds=[%s ] other=%llu\n",
             (unsigned long long)count,
             (unsigned long long)__atomic_load_n(&battle_sequence_partial, __ATOMIC_RELAXED),
             (unsigned long long)__atomic_load_n(&battle_sequence_skips, __ATOMIC_RELAXED),
@@ -1519,8 +1534,9 @@ static void map_cursor_update(CPU* c, u64 entry, unsigned kind) {
         if (gr32(object + s->held) == held_a + 1) gw32(object + s->held, held_a);
         if (gr32(object + s->held + 4) == held_b + 1) gw32(object + s->held + 4, held_b);
     }
-    if (count <= 2 || count % 6000 == 0)
-        LOG("arceus-map-cursor: %s calls=%llu speed=%g scaled=%g\n", s->label, (unsigned long long)count,
+    const int level = cadence_level(count <= 2, count % 6000 == 0);
+    if (level)
+        logf_(level, "arceus-map-cursor: %s calls=%llu speed=%g scaled=%g\n", s->label, (unsigned long long)count,
             (double)speed, (double)scaled);
 }
 static void field_map_cursor_update(CPU* c, u64 e) { map_cursor_update(c, e, 0); }
@@ -2044,8 +2060,9 @@ static void capped_fall_update(CPU* c, u64 entry) {
     if (steering && capped_fall_class(object) && writable(object, 0xbec) &&
         air_steering_scale(object, steering_queued, steering_previous, seconds)) {
         const u64 adjusted = __atomic_add_fetch(&air_steering_adjusted, 1, __ATOMIC_RELAXED);
-        if (adjusted <= 4 || adjusted % 1000 == 0)
-            LOG("arceus-air-steering-fix: adjusted=%llu object=%llx table=main+%llx xz=%g,%g step=%g\n",
+        const int level = cadence_level(adjusted <= 4, adjusted % 1000 == 0);
+        if (level)
+            logf_(level, "arceus-air-steering-fix: adjusted=%llu object=%llx table=main+%llx xz=%g,%g step=%g\n",
                 (unsigned long long)adjusted, (unsigned long long)object,
                 (unsigned long long)(gr64(object) - main_base), (double)guest_float(object + 0x6f0),
                 (double)guest_float(object + 0x6f8), (double)seconds);
@@ -2061,14 +2078,17 @@ static void capped_fall_update(CPU* c, u64 entry) {
             seconds > 0.0f && seconds <= NOMINAL_STEP_SECONDS) {
             guest_float_write(object + 0x6b4, y + (g * factor) * (NOMINAL_STEP_SECONDS - seconds));
             const u64 adjusted = __atomic_add_fetch(&capped_fall_adjusted, 1, __ATOMIC_RELAXED);
-            if (adjusted <= 4 || adjusted % 1000 == 0)
-                LOG("arceus-capped-fall: adjusted=%llu object=%llx table=main+%llx factor=%g queued_y=%g step=%g\n",
+            const int level = cadence_level(adjusted <= 4, adjusted % 1000 == 0);
+            if (level)
+                logf_(level,
+                    "arceus-capped-fall: adjusted=%llu object=%llx table=main+%llx factor=%g queued_y=%g step=%g\n",
                     (unsigned long long)adjusted, (unsigned long long)object,
                     (unsigned long long)(gr64(object) - main_base), (double)factor, (double)y, (double)seconds);
         }
     }
-    if (calls <= 4 || calls % 1000 == 0)
-        LOG("arceus-capped-fall: calls=%llu adjusted=%llu object=%llx eligible=%d step=%g\n",
+    const int level = cadence_level(calls <= 4, calls % 1000 == 0);
+    if (level)
+        logf_(level, "arceus-capped-fall: calls=%llu adjusted=%llu object=%llx eligible=%d step=%g\n",
             (unsigned long long)calls,
             (unsigned long long)__atomic_load_n(&capped_fall_adjusted, __ATOMIC_RELAXED),
             (unsigned long long)object, eligible, (double)seconds);
@@ -2191,12 +2211,13 @@ static void ai_tick_update(CPU* c, u64 entry) {
     c->v[9].s[1] = saved[1];
     const u64 ticks = __atomic_add_fetch(&ai_tick_ticks, n, __ATOMIC_RELAXED);
     const u64 calls = __atomic_add_fetch(&ai_tick_calls, 1, __ATOMIC_RELAXED);
-    if (calls <= 4 || calls % 1800 == 0) {
+    const int level = cadence_level(calls <= 4, calls % 1800 == 0);
+    if (level) {
         unsigned schedulers = 0;
         pm_lock(&ai_tick_lock);
         for (unsigned k = 0; k < AI_TICK_SLOTS; k++) schedulers += ai_tick_slots[k].scheduler != 0;
         pm_unlock(&ai_tick_lock);
-        LOG("arceus-ai-tick: calls=%llu ticks=%llu ns=%llu schedulers=%u overlaps=%llu turn_holds=%llu turnkey_holds=%llu turn_runs=%llu turnkey_runs=%llu\n",
+        logf_(level, "arceus-ai-tick: calls=%llu ticks=%llu ns=%llu schedulers=%u overlaps=%llu turn_holds=%llu turnkey_holds=%llu turn_runs=%llu turnkey_runs=%llu\n",
             (unsigned long long)calls, (unsigned long long)ticks, (unsigned long long)plat_ns(), schedulers,
             (unsigned long long)__atomic_load_n(&ai_tick_overlaps, __ATOMIC_RELAXED),
             (unsigned long long)__atomic_load_n(&ai_turn_holds[0], __ATOMIC_RELAXED),
@@ -2351,8 +2372,9 @@ static void turn_update(CPU* c, u64 entry) {
     if (passed != authored) __atomic_add_fetch(&turn_scaled, 1, __ATOMIC_RELAXED);
     turn_original(c, entry);
     const u64 calls = __atomic_add_fetch(&turn_calls, 1, __ATOMIC_RELAXED);
-    if (calls <= 4 || calls % 6000 == 0)
-        LOG("arceus-turn: calls=%llu scaled=%llu object=%llx caller=main+%llx rate=%g duration=%g passed=%g\n",
+    const int level = cadence_level(calls <= 4, calls % 6000 == 0);
+    if (level)
+        logf_(level, "arceus-turn: calls=%llu scaled=%llu object=%llx caller=main+%llx rate=%g duration=%g passed=%g\n",
             (unsigned long long)calls, (unsigned long long)__atomic_load_n(&turn_scaled, __ATOMIC_RELAXED),
             (unsigned long long)object, (unsigned long long)(c->x[30] - main_base),
             readable(object, 0x26c) ? (double)guest_float(object + 0x268) : -1.0, (double)authored, (double)passed);
@@ -2399,8 +2421,10 @@ static void list_scroll_update(CPU* c, u64 entry) {
     const u64 calls = __atomic_add_fetch(&list_scroll_calls, 1, __ATOMIC_RELAXED);
     if (!ticks) {
         const u64 held = __atomic_add_fetch(&list_scroll_held, 1, __ATOMIC_RELAXED);
-        if (held <= 2 || held % 6000 == 0)
-            LOG("arceus-list-scroll: calls=%llu held=%llu\n", (unsigned long long)calls, (unsigned long long)held);
+        const int level = cadence_level(held <= 2, held % 6000 == 0);
+        if (level)
+            logf_(level, "arceus-list-scroll: calls=%llu held=%llu\n", (unsigned long long)calls,
+                  (unsigned long long)held);
         c->pc = c->x[30];
         return;
     }
@@ -2577,7 +2601,7 @@ static void fade_fix_init(void) {
    drag uses 1-(1-d)^r, exact for S = 1. Each field is restored only if the call
    left our value in place. Without the timestep fix the wrapper only logs. */
 static GuestFn ball_flight_original;
-static int ball_flight_correct;
+static int ball_flight_correct, ball_flight_observe;
 static u64 ball_flight_calls, ball_flight_logs;
 static u32 float_bits(float value) { u32 bits; memcpy(&bits, &value, sizeof bits); return bits; }
 static void ball_flight_update(CPU* c, u64 entry) {
@@ -2633,9 +2657,12 @@ static void ball_flight_update(CPU* c, u64 entry) {
     /* Every launch and end, the first 600 in-flight calls, then 1 in 30. */
     const u64 logs = __atomic_add_fetch(&ball_flight_logs, 1, __ATOMIC_RELAXED);
     if (!transition && logs > 600 && count % 30) return;
+    /* past those 600, the 1 in 30 (and a landed ball's 1 in 600) only at log=2 */
+    const int level = cadence_level(transition || logs <= 600 || ball_flight_observe, 1);
+    if (!level) return;
     u32 input_bits = __atomic_load_n(&physics_input_bits, __ATOMIC_RELAXED);
     float input; memcpy(&input, &input_bits, sizeof input);
-    LOG("arceus-ball-flight: count=%llu ns=%llu object=%llx state=%u->%u step_ns=%llu r=%g corrected=%d physics_input=%g elapsed=%g->%g planned=%g implied_s=%g drag=%g->%g lift=%g->%g\n",
+    logf_(level, "arceus-ball-flight: count=%llu ns=%llu object=%llx state=%u->%u step_ns=%llu r=%g corrected=%d physics_input=%g elapsed=%g->%g planned=%g implied_s=%g drag=%g->%g lift=%g->%g\n",
         (unsigned long long)count, (unsigned long long)now, (unsigned long long)object, state, state_after,
         (unsigned long long)ns, (double)r, correct, (double)input, (double)elapsed0, (double)elapsed1,
         (double)guest_float(object + 0x61c), (double)implied_s, (double)drag, (double)drag_seen,
@@ -2644,7 +2671,7 @@ static void ball_flight_update(CPU* c, u64 entry) {
 
 static void ball_flight_init(void) {
     const char* research = getenv("SNX_ARCEUS_TIMING_RESEARCH");
-    const int observe = research && !strcmp(research, "1");
+    const int observe = research && !strcmp(research, "1"); ball_flight_observe = observe;
     if (!main_base || (!physics_timestep_active && !observe)) return;
     const u64 pc = main_base + 0x1a7191c;
     int covered = 0;
