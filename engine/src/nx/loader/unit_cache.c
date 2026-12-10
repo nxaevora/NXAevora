@@ -298,24 +298,6 @@ static void hold(SnxUnitCache* cache, const char* key) {
 #endif
 }
 
-unsigned char* snx_unit_cache_read(const SnxUnitCache* cache, const char* key, size_t* size, char* error,
-                                   size_t error_size) {
-    char *name = snx_format("%s.o", key), *path = snx_path_join(snx_unit_cache_folder(cache), name), why[512];
-    size_t file_size = 0, object_size = 0;
-    unsigned char* file = snx_read_file(path, &file_size);
-    if (!file)
-        snprintf(error, error_size, "cannot read %s: %s", path, snx_os_error(why, sizeof why));
-    else if (whole(file, file_size, key, &object_size, why, sizeof why)) {
-        snprintf(error, error_size, "%s is not a whole object (%s)", path, why);
-        free(file);
-        file = NULL;
-    } else
-        *size = object_size;
-    free(path);
-    free(name);
-    return file;
-}
-
 int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, unsigned char** data, size_t* size, int* reused, char* kept,
                           char* error, size_t error_size) {
     char key[65], why[512], reason[256], *triple, *cpu, *features, *name, *path;

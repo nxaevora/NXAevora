@@ -95,11 +95,6 @@ typedef struct {
     int (*read)(void* source, const char* name, unsigned char** data, size_t* size);
     void* source;
 } SnxExefsReader;
-/* snx_load_program for the program of exefs: entry, the dump, is its entry_path and names it in messages, and nacp
-   (NULL for none) becomes its control.nacp, taken by the program even when it fails. No exefs_path, root_path or
-   romfs_path */
-int snx_load_program_from(const SnxExefsReader* exefs, const char* entry, unsigned char* nacp, size_t nacp_size,
-                          SnxProgram* program, char* error, size_t error_size);
 /* exefs with mods' files over it (common/utilities/mods.h): its file names[i] read from paths[i] instead, count of
    them, any other from under. reader reads it; the arrays are the caller's, kept while it is read */
 typedef struct {

@@ -57,13 +57,9 @@ int snx_unit_cache_keep(const SnxUnitCache* cache, const char* key, const unsign
    not cached, objects removed for room, reused ones whose time could not be renewed) at snx_unit_cache_close. Units
    of one cache may run on several threads. key, when not NULL, gets the unit's key when its object is whole in the
    cache on return, else an empty string; the cache then holds that object until snx_unit_cache_close, and makes no
-   room by removing it, so that snx_unit_cache_read has it again. 0, or -1 with why in error (snx_ir_object's) */
+   room by removing it, so that the caller can read it back. 0, or -1 with why in error (snx_ir_object's) */
 int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, unsigned char** data, size_t* size, int* reused, char* key,
                           char* error, size_t error_size);
-/* The object kept under key, malloc'd, its size in *size; NULL with why in error: the file and the system's reason
-   when it cannot be read, or why it is not whole */
-unsigned char* snx_unit_cache_read(const SnxUnitCache* cache, const char* key, size_t* size, char* error,
-                                   size_t error_size);
 /* The cache's files in folder (its .o, and the .tmp a write left) held to limit bytes, the oldest by their time (the
    last write or reuse) removed first, then by name; 0 for no limit. Each file it cannot remove is said on stderr. 0, or
    -1 with why in error when the folder cannot be listed */

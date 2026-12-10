@@ -74,8 +74,6 @@ NvnNameRead nvn_guest_name_read(u64 ptr, char name[128]) {
 
 static int read_name(u64 ptr, char name[128]) { return nvn_guest_name_read(ptr, name) == NVN_NAME_OK; }
 
-int nvn_guest_name(u64 ptr, char name[128]) { return read_name(ptr, name); }
-
 static u32 slot_hash(u64 addr) { return (u32)((addr >> 2) * 2654435761u) & (NVN_PROC_SLOTS - 1); }
 /* the slot of addr, or NULL; never loops on a full table */
 static NvProc* proc_find(u64 addr) {

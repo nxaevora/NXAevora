@@ -395,7 +395,6 @@ u64 gpu_ticks(void); /* the GPU's timestamp: 614.4 MHz ticks of the guest clock 
 /* draws that differ only in their instance are merged into one instanced draw while they come in. The merged draw
    is sent before anything that could see it is missing (another method, another channel, the stream's end) */
 void r3d_pending_flush(void);
-int r3d_pending_on(void);
 /* mme.c: a macro a wait stopped (ch->mme.running) goes on, until it ends or waits again */
 void mme_resume(GpuChannel* ch);
 

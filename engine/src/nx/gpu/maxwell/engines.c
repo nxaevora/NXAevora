@@ -241,7 +241,6 @@ static void render_enable_update(GpuChannel* ch) {
 }
 
 /* ------------------------------------------------------------ draws */
-int r3d_pending_on(void) { return g_engines.deferred.ch != NULL; }
 /* the held draw, drawn (Eden's DrawDeferred) */
 void r3d_pending_flush(void) {
     DeferredDraw* p = &g_engines.deferred;

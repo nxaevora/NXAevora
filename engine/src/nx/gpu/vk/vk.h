@@ -905,7 +905,6 @@ void vk_query_pred_drop(u32 slot);
 VkBuffer vk_query_pred_buffer(void); /* a predicate's word is at slot * 4 */
 void vk_buf_mem_need_map(u64 gva, u64 len);
 void vk_buf_before_write(u64 gva, u64 len);
-void vk_buf_land(void);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);
 int vk_buf_frame_land_one(u64 frame); /* one result of frame into guest memory: 1 landed, 0 none left (vk_lock) */
