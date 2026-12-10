@@ -125,7 +125,6 @@ void spv_emit_shader_clock_extension(SpvEmitter* e) {
 }
 void spv_emit_float64_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_FLOAT64); }
 
-void spv_emit_draw_parameters_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_DRAW_PARAMETERS); }
 
 void spv_emit_layer_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_SHADER_LAYER); }
 
@@ -1309,15 +1308,6 @@ uint32_t spv_emit_fnegate(SpvEmitter* e, uint32_t f32_type, uint32_t value) {
     return id;
 }
 
-uint32_t spv_emit_derivative(SpvEmitter* e, uint32_t f32_type, uint32_t value, int y_axis) {
-    uint32_t id = spv_emit_id(e);
-    instruction(&e->functions, y_axis ? SPV_OP_DPDY : SPV_OP_DPDX, 4);
-    put(&e->functions, f32_type);
-    put(&e->functions, id);
-    put(&e->functions, value);
-    return id;
-}
-
 uint32_t spv_emit_glsl_unary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t value) {
     uint32_t id = spv_emit_id(e);
     instruction(&e->functions, SPV_OP_EXT_INST, 6);
@@ -1811,11 +1801,6 @@ uint32_t spv_emit_type_vector(SpvEmitter* e, uint32_t component, uint32_t count)
     uint32_t operands[2] = {component, count};
     return known(e, SPV_OP_TYPE_VECTOR, 1, operands, 2);
 }
-uint32_t spv_emit_type_array(SpvEmitter* e, uint32_t element, uint32_t length) {
-    assert(length);
-    uint32_t operands[2] = {element, spv_emit_const_u32(e, length)};
-    return known(e, SPV_OP_TYPE_ARRAY, 1, operands, 2);
-}
 uint32_t spv_emit_type_pointer(SpvEmitter* e, uint32_t storage, uint32_t type) {
     uint32_t operands[2] = {storage, type};
     return known(e, SPV_OP_TYPE_POINTER, 1, operands, 2);
@@ -1836,40 +1821,10 @@ uint32_t spv_emit_type_image(SpvEmitter* e, uint32_t sampled_type, uint32_t dim,
 uint32_t spv_emit_type_sampled_image(SpvEmitter* e, uint32_t image) {
     return known(e, SPV_OP_TYPE_SAMPLED_IMAGE, 1, &image, 1);
 }
-uint32_t spv_emit_type_struct(SpvEmitter* e, const uint32_t* members, const uint32_t* offsets, size_t count) {
-    uint32_t id = spv_emit_id(e);
-    assert(count <= UINT16_MAX - 2);
-    instruction(&e->types, SPV_OP_TYPE_STRUCT, (uint32_t)(count + 2));
-    put(&e->types, id);
-    for (size_t i = 0; i < count; i++) put(&e->types, members[i]);
-    for (size_t i = 0; i < count; i++)
-        spv_emit_member_decorate(e, id, (uint32_t)i, SPV_DECORATION_OFFSET, &offsets[i], 1);
-    return id;
-}
 
 uint32_t spv_emit_const_u32(SpvEmitter* e, uint32_t value) {
     uint32_t operands[2] = {spv_emit_type_int(e, 32, 0), value};
     return known(e, SPV_OP_CONSTANT, 2, operands, 2);
-}
-uint32_t spv_emit_const_i32(SpvEmitter* e, int32_t value) {
-    uint32_t operands[2] = {spv_emit_type_int(e, 32, 1), (uint32_t)value};
-    return known(e, SPV_OP_CONSTANT, 2, operands, 2);
-}
-uint32_t spv_emit_const_f32(SpvEmitter* e, float value) {
-    uint32_t operands[2] = {spv_emit_type_float(e, 32), 0};
-    memcpy(&operands[1], &value, sizeof value);
-    return known(e, SPV_OP_CONSTANT, 2, operands, 2);
-}
-uint32_t spv_emit_const_bool(SpvEmitter* e, int value) {
-    uint32_t type = spv_emit_type_bool(e);
-    return known(e, value ? SPV_OP_CONSTANT_TRUE : SPV_OP_CONSTANT_FALSE, 2, &type, 1);
-}
-uint32_t spv_emit_const_composite(SpvEmitter* e, uint32_t type, const uint32_t* parts, size_t count) {
-    uint32_t operands[17];
-    assert(count <= 16);
-    operands[0] = type;
-    for (size_t i = 0; i < count; i++) operands[i + 1] = parts[i];
-    return known(e, SPV_OP_CONSTANT_COMPOSITE, 2, operands, count + 1);
 }
 
 void spv_emit_decorate(SpvEmitter* e, uint32_t id, uint32_t decoration, const uint32_t* operands, size_t count) {
@@ -1888,14 +1843,13 @@ void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uin
     put(&e->decorations, decoration);
     for (size_t i = 0; i < count; i++) put(&e->decorations, operands[i]);
 }
-static uint32_t variable(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t initializer) {
+uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) {
     uint32_t pointer = spv_emit_type_pointer(e, storage, type), id = spv_emit_id(e);
     assert(storage != SPV_STORAGE_FUNCTION);
-    instruction(&e->types, SPV_OP_VARIABLE, initializer ? 5 : 4);
+    instruction(&e->types, SPV_OP_VARIABLE, 4);
     put(&e->types, pointer);
     put(&e->types, id);
     put(&e->types, storage);
-    if (initializer) put(&e->types, initializer);
     if (storage == SPV_STORAGE_INPUT || storage == SPV_STORAGE_OUTPUT) {
         if (e->interface_count == e->interface_capacity) {
             size_t capacity = e->interface_capacity ? e->interface_capacity * 2 : 16;
@@ -1906,30 +1860,6 @@ static uint32_t variable(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_
         }
         e->interface[e->interface_count++] = id;
     }
-    return id;
-}
-uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) { return variable(e, storage, type, 0); }
-uint32_t spv_emit_variable_zeroed(SpvEmitter* e, uint32_t storage, uint32_t type) {
-    uint32_t zero = spv_emit_id(e);
-    instruction(&e->types, SPV_OP_CONSTANT_NULL, 3);
-    put(&e->types, type);
-    put(&e->types, zero);
-    return variable(e, storage, type, zero);
-}
-uint32_t spv_emit_resource(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t set, uint32_t binding) {
-    uint32_t id = spv_emit_variable(e, storage, type);
-    spv_emit_decorate(e, id, SPV_DECORATION_DESCRIPTOR_SET, &set, 1);
-    spv_emit_decorate(e, id, SPV_DECORATION_BINDING, &binding, 1);
-    return id;
-}
-uint32_t spv_emit_location(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t location) {
-    uint32_t id = spv_emit_variable(e, storage, type);
-    spv_emit_decorate(e, id, SPV_DECORATION_LOCATION, &location, 1);
-    return id;
-}
-uint32_t spv_emit_builtin(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t builtin) {
-    uint32_t id = spv_emit_variable(e, storage, type);
-    spv_emit_decorate(e, id, SPV_DECORATION_BUILT_IN, &builtin, 1);
     return id;
 }
 
