@@ -94,9 +94,7 @@ int snx_socket_pair(SnxSocket* out[2], int domain, int type, int protocol);
 int snx_socket_eventfd(SnxSocket** out, uint64_t initial, int semaphore);
 SnxSocket* snx_socket_ref(SnxSocket* s);
 void snx_socket_unref(SnxSocket* s); /* the last reference closes the socket */
-int snx_socket_domain(const SnxSocket* s);
 int snx_socket_type(const SnxSocket* s);
-int snx_socket_protocol(const SnxSocket* s);
 int snx_socket_emulated(const SnxSocket* s); /* 1 for the ICMP and eventfd emulations */
 int snx_socket_nonblocking(const SnxSocket* s);
 int snx_socket_set_nonblocking(SnxSocket* s, int on);

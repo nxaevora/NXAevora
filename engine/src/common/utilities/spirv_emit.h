@@ -45,8 +45,6 @@ typedef struct {
     uint32_t glsl;    /* the GLSL.std.450 import, 0 until it is made */
     SpvKnown* known;
     size_t known_count, known_capacity;
-    uint32_t* interface; /* the Input and Output variables spv_emit_variable made, for the entry point */
-    size_t interface_count, interface_capacity;
     uint32_t* nonuniform; /* ids decorated NonUniform: texture array elements and what is made from them */
     size_t nonuniform_count, nonuniform_capacity;
     uint32_t block; /* the OpLabels emitted so far: values an emitter's user keeps are good within one block */
@@ -620,11 +618,6 @@ uint32_t spv_emit_type_sampled_image(SpvEmitter* e, uint32_t image);
 uint32_t spv_emit_const_u32(SpvEmitter* e, uint32_t value);
 
 void spv_emit_decorate(SpvEmitter* e, uint32_t id, uint32_t decoration, const uint32_t* operands, size_t count);
-void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uint32_t decoration,
-                              const uint32_t* operands, size_t count);
-/* a module-scope variable of type (the pointer is made here); an Input or Output one is kept in interface, the
-   entry point's */
-uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type);
 
 /* a function: its id (made beforehand to call it before it is written, or 0 for a new one), its result and parameter
    types. Parameters come back in params; the first block's label is placed. spv_emit_function_end ends it */

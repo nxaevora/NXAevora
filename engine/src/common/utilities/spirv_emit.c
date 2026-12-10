@@ -94,7 +94,6 @@ void spv_emit_destroy(SpvEmitter* e) {
                             &e->debug,        &e->decorations, &e->types,   &e->functions, &e->locals};
     for (size_t i = 0; i < sizeof sections / sizeof sections[0]; i++) free(sections[i]->words);
     free(e->known);
-    free(e->interface);
     free(e->nonuniform);
     free(e->constants);
     free(e->constant_ids);
@@ -1833,34 +1832,6 @@ void spv_emit_decorate(SpvEmitter* e, uint32_t id, uint32_t decoration, const ui
     put(&e->decorations, id);
     put(&e->decorations, decoration);
     for (size_t i = 0; i < count; i++) put(&e->decorations, operands[i]);
-}
-void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uint32_t decoration,
-                              const uint32_t* operands, size_t count) {
-    assert(count <= UINT16_MAX - 4);
-    instruction(&e->decorations, SPV_OP_MEMBER_DECORATE, (uint32_t)(count + 4));
-    put(&e->decorations, type);
-    put(&e->decorations, member);
-    put(&e->decorations, decoration);
-    for (size_t i = 0; i < count; i++) put(&e->decorations, operands[i]);
-}
-uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) {
-    uint32_t pointer = spv_emit_type_pointer(e, storage, type), id = spv_emit_id(e);
-    assert(storage != SPV_STORAGE_FUNCTION);
-    instruction(&e->types, SPV_OP_VARIABLE, 4);
-    put(&e->types, pointer);
-    put(&e->types, id);
-    put(&e->types, storage);
-    if (storage == SPV_STORAGE_INPUT || storage == SPV_STORAGE_OUTPUT) {
-        if (e->interface_count == e->interface_capacity) {
-            size_t capacity = e->interface_capacity ? e->interface_capacity * 2 : 16;
-            uint32_t* grown = realloc(e->interface, capacity * sizeof *grown);
-            if (!grown) abort();
-            e->interface = grown;
-            e->interface_capacity = capacity;
-        }
-        e->interface[e->interface_count++] = id;
-    }
-    return id;
 }
 
 uint32_t spv_emit_function(SpvEmitter* e, uint32_t id, uint32_t result, const uint32_t* param_types, size_t count,
