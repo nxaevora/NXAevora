@@ -65,17 +65,19 @@ target_compile_options(scarletnx-filesystem PRIVATE -Wall -Wextra -Werror=missin
 target_link_libraries(scarletnx-filesystem PUBLIC Threads::Threads)
 
 # The emulated network stack (network/net.h), shared by nx's bsd and sfdnsres. A library of its own so the C99 tools
-# don't link Winsock
-add_library(scarletnx-net STATIC network/net.c network/net_icmp.c network/net_event.c network/net_dns.c
-    network/net_iface.c)
-target_compile_options(scarletnx-net PRIVATE -Wall -Wextra -Werror=missing-prototypes)
-target_link_libraries(scarletnx-net PUBLIC Threads::Threads)
-if(WIN32)
-    target_link_libraries(scarletnx-net PUBLIC ws2_32 iphlpapi)
+# don't link Winsock. Not in a tools-only build without tests (snx_runtime_libs, cmake/dependencies.cmake)
+if(snx_runtime_libs)
+    add_library(scarletnx-net STATIC network/net.c network/net_icmp.c network/net_event.c network/net_dns.c
+        network/net_iface.c)
+    target_compile_options(scarletnx-net PRIVATE -Wall -Wextra -Werror=missing-prototypes)
+    target_link_libraries(scarletnx-net PUBLIC Threads::Threads)
+    if(WIN32)
+        target_link_libraries(scarletnx-net PUBLIC ws2_32 iphlpapi)
+    endif()
 endif()
 
 # Local wireless for nx's ldn and bsd (network/net_ldn.h): over the LAN, or through an Eden room (network/net_room.h),
-# which is ENet and zstd, fetched for the NX build and the tests
+# which is ENet and zstd, fetched for the runtime's build and the tests
 if(TARGET snx_enet)
     add_library(scarletnx-ldn STATIC network/net_ldn.c network/net_room.c)
     target_compile_options(scarletnx-ldn PRIVATE -Wall -Wextra -Werror=missing-prototypes)
