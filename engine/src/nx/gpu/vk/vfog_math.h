@@ -5,6 +5,7 @@
    call, no global and no allocation; a refused call returns 0 and changes nothing. */
 #ifndef SNX_VK_VFOG_MATH_H
 #define SNX_VK_VFOG_MATH_H
+#include "nx/gpu/vk/fog_math.h"
 #include "nx/gpu/vk/grade_math.h"
 #include <math.h>
 #include <stdint.h>
@@ -99,22 +100,12 @@ static inline int vfog_mute_alpha(uint8_t* bytes, uint32_t size) {
     return 1;
 }
 
-/* The game lit draw's fog factor: two linear saturating ramps (distance and height), their sum clamped to 1, times the
-   fog alpha. Each ramp's normaliser is the game's max(range, floor). A zero normaliser (no range and no floor) leaves
-   its ramp at 0. The height is the absolute world height difference, so the caller passes |world.y - e19.y|.
-   The shader copies are the k block in vfog_apply.frag and fog_k in vfog_inject.comp. */
+/* The game lit draw's fog factor, ao_fog_k (ao_math.h): two linear saturating ramps (distance and height), their sum
+   clamped to 1, times the fog alpha. The height is the absolute world height difference, so the caller passes
+   |world.y - e19.y|. The shader copies are the k block in vfog_apply.frag and fog_k in vfog_inject.comp. */
 static inline float vfog_fog_k(float dist, float height, float e64x, float e64y, float e64z, float e64w,
                                float floor_value, float alpha) {
-    const float span_d = e64y - e64x;
-    const float span_h = e64w - e64z;
-    const float denom_d = span_d > floor_value ? span_d : floor_value;
-    const float denom_h = span_h > floor_value ? span_h : floor_value;
-    const float d = denom_d > 0.0f ? (dist - e64x) / denom_d : 0.0f;
-    const float h = denom_h > 0.0f ? (height - e64z) / denom_h : 0.0f;
-    const float ramp_d = d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
-    const float ramp_h = h < 0.0f ? 0.0f : (h > 1.0f ? 1.0f : h);
-    const float sum = ramp_d + ramp_h;
-    return (sum < 1.0f ? sum : 1.0f) * alpha;
+    return vk_fog_k(dist, height, e64x, e64y, e64z, e64w, floor_value, alpha);
 }
 
 /* The optical depth of the game's fog factor k: -ln(1 - min(k, VFOG_K_MAX)). k <= 0 gives 0.

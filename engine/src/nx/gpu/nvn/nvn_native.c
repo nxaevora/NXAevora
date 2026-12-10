@@ -1578,11 +1578,6 @@ static float native_float_arg(const CPU* c, unsigned index) {
     memcpy(&value, &bits, sizeof value);
     return value;
 }
-static uint32_t native_float_bits(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    return bits;
-}
 #define RESOURCE_BUILDER_HANDLER(name, type, get, statements) \
     static void h_##name(CPU* c, u64 entry) {                 \
         (void)entry;                                         \
@@ -1680,13 +1675,13 @@ static void h_texture_builder_set_packaged_texture_layout(CPU* c, u64 entry) {
 RESOURCE_BUILDER_HANDLER(sampler_builder_get_device, NvnSampler, sampler_builder,
     c->x[0] = b->device)
 RESOURCE_BUILDER_HANDLER(sampler_builder_get_lod_bias, NvnSampler, sampler_builder,
-    SNX_VSET_S(c->v[0], 0, native_float_bits(b->lod_bias)))
+    SNX_VSET_S(c->v[0], 0, nvn_float_bits(b->lod_bias)))
 RESOURCE_BUILDER_HANDLER(sampler_builder_get_max_anisotropy, NvnSampler, sampler_builder,
-    SNX_VSET_S(c->v[0], 0, native_float_bits(b->anisotropy)))
+    SNX_VSET_S(c->v[0], 0, nvn_float_bits(b->anisotropy)))
 RESOURCE_BUILDER_HANDLER(sampler_builder_get_reduction_filter, NvnSampler, sampler_builder,
     c->x[0] = b->reduction)
 RESOURCE_BUILDER_HANDLER(sampler_builder_get_lod_snap, NvnSampler, sampler_builder,
-    SNX_VSET_S(c->v[0], 0, native_float_bits(b->lod_snap)))
+    SNX_VSET_S(c->v[0], 0, nvn_float_bits(b->lod_snap)))
 
 RESOURCE_BUILDER_HANDLER(texture_builder_get_depth, NvnTextureBuilder, texture_builder,
     c->x[0] = b->depth)
@@ -1760,11 +1755,11 @@ static const NvnSampler* sampler_getter_record(CPU* c, const char* name, NvnObjK
     }
 SAMPLER_OUT2(sampler_builder_get_min_mag_filter, NVN_OBJ_SAMPLER_BUILDER, b->min_filter, b->mag_filter)
 SAMPLER_OUT2(sampler_builder_get_lod_clamp, NVN_OBJ_SAMPLER_BUILDER,
-             native_float_bits(b->min_lod), native_float_bits(b->max_lod))
+             nvn_float_bits(b->min_lod), nvn_float_bits(b->max_lod))
 SAMPLER_OUT2(sampler_builder_get_compare, NVN_OBJ_SAMPLER_BUILDER, b->compare_enable, b->compare)
 SAMPLER_OUT3(sampler_builder_get_wrap_mode, NVN_OBJ_SAMPLER_BUILDER, b->wrap[0], b->wrap[1], b->wrap[2])
 SAMPLER_OUT2(sampler_get_min_mag_filter, NVN_OBJ_SAMPLER, b->min_filter, b->mag_filter)
-SAMPLER_OUT2(sampler_get_lod_clamp, NVN_OBJ_SAMPLER, native_float_bits(b->min_lod), native_float_bits(b->max_lod))
+SAMPLER_OUT2(sampler_get_lod_clamp, NVN_OBJ_SAMPLER, nvn_float_bits(b->min_lod), nvn_float_bits(b->max_lod))
 SAMPLER_OUT2(sampler_get_compare, NVN_OBJ_SAMPLER, b->compare_enable, b->compare)
 SAMPLER_OUT3(sampler_get_wrap_mode, NVN_OBJ_SAMPLER, b->wrap[0], b->wrap[1], b->wrap[2])
 #undef SAMPLER_OUT2
@@ -1811,7 +1806,7 @@ static void h_sampler_get_border_color(CPU* c, u64 entry) {
         objs_lock_take();                                                       \
         const NvnSampler* s = known_record(c->x[0], NVN_OBJ_SAMPLER);              \
         if (!s) LOG("nvn-native: " #name " unknown sampler=%llx\n", (unsigned long long)c->x[0]); \
-        SNX_VSET_S(c->v[0], 0, s ? native_float_bits(s->field) : 0);               \
+        SNX_VSET_S(c->v[0], 0, s ? nvn_float_bits(s->field) : 0);               \
         pm_unlock(&objs_lock);                                                     \
     }
 SAMPLER_OBJECT_GET_SCALAR(sampler_get_reduction_filter, s->reduction)

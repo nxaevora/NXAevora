@@ -288,14 +288,6 @@ static void ao_images_drop(void) {
     g_ao.active = 0;
 }
 
-/* A 32-bit word of the guest's constant banks as a float. */
-static float ao_fog_f32(u64 gva) {
-    const u32 word = gmem_r32(gva);
-    float value;
-    memcpy(&value, &word, sizeof value);
-    return value;
-}
-
 /* The lit draw's fog constants from its fragment banks 3, 1 and 4. Each byte range must fit its bank. A missing or short
    bank leaves the factor unknown, so the apply keeps the AO as now; one line says why. */
 static void ao_fog_capture(const GpuChannel* ch) {
@@ -317,14 +309,14 @@ static void ao_fog_capture(const GpuChannel* ch) {
         return;
     }
     for (int i = 0; i < 4; ++i) {
-        fog->c[i] = ao_fog_f32(bank3 + 1008u + 4u * (u64)i);
-        fog->e64[i] = ao_fog_f32(bank3 + 1024u + 4u * (u64)i);
-        fog->e19[i] = ao_fog_f32(bank4 + 304u + 4u * (u64)i);
+        fog->c[i] = vk_gmem_f32(bank3 + 1008u + 4u * (u64)i);
+        fog->e64[i] = vk_gmem_f32(bank3 + 1024u + 4u * (u64)i);
+        fog->e19[i] = vk_gmem_f32(bank4 + 304u + 4u * (u64)i);
     }
-    fog->b1 = ao_fog_f32(bank1 + 32u);
+    fog->b1 = vk_gmem_f32(bank1 + 32u);
     for (int col = 0; col < 4; ++col)
         for (int row = 0; row < 4; ++row)
-            fog->m[col][row] = ao_fog_f32(bank4 + 192u + 16u * (u64)col + 4u * (u64)row);
+            fog->m[col][row] = vk_gmem_f32(bank4 + 192u + 16u * (u64)col + 4u * (u64)row);
     fog->valid = 1;
 }
 
@@ -370,13 +362,13 @@ static void ao_normal_capture(GpuChannel* ch, const VkSh* fs0) {
         why = "no 0x2C surface in the fragment's slots";
     } else {
         for (int i = 0; i < 16; i++) {
-            vp[i] = ao_fog_f32(bank4 + 4u * (u64)i);
-            p[i] = ao_fog_f32(bank4 + 0x80u + 4u * (u64)i);
+            vp[i] = vk_gmem_f32(bank4 + 4u * (u64)i);
+            p[i] = vk_gmem_f32(bank4 + 0x80u + 4u * (u64)i);
         }
         if (!ao_normal_view_matrix(vp, p, normal->view)) {
             why = "the projection's 3x3 is singular";
         } else {
-            scale = ao_fog_f32(bank1);
+            scale = vk_gmem_f32(bank1);
             if (!isfinite(scale) || scale == 0.0f) why = "the scale is not finite or zero";
         }
     }
@@ -409,18 +401,6 @@ static void ao_normal_ubo_fill(AoNormalUbo* out) {
         out->info[2] = (float)g_ao.normal.h;
         out->info[3] = 1.0f;
     }
-}
-
-/* Writes a uniform buffer range at an offset into a fresh set, for the frame's staging ring. */
-static void ao_set_write_ubo_off(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
-    VkDescriptorBufferInfo bi = {buf, offset, size};
-    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                               .dstSet = set,
-                               .dstBinding = binding,
-                               .descriptorCount = 1,
-                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                               .pBufferInfo = &bi};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 
 static VkDescriptorSetLayout ao_dsl_make(const VkDescriptorType* types, u32 n) {
@@ -542,11 +522,6 @@ static void ao_pipe_set_drop(AoPipeSet* set) {
 
 /* A pipeline that a recorded frame may still use: destroyed after the frames in flight, as the renderer defers its
    images. */
-static void ao_pipeline_destroy(void* arg) {
-    VkPipeline pipe = *(const VkPipeline*)arg;
-    free(arg);
-    if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
-}
 static void ao_pipeline_retire(VkPipeline pipe) {
     if (!pipe) return;
     VkPipeline* hold = malloc(sizeof *hold);
@@ -556,7 +531,7 @@ static void ao_pipeline_retire(VkPipeline pipe) {
         return;
     }
     *hold = pipe;
-    vk_defer_call(ao_pipeline_destroy, hold);
+    vk_defer_call(vk_defer_pipeline_destroy, hold);
 }
 
 /* The sampler, the set layouts and the pipeline layouts a recorded frame may still use: destroyed after the frames
@@ -847,7 +822,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         return 0;
     }
     ao_normal_ubo_fill((AoNormalUbo*)normal_bytes);
-    ao_set_write_ubo_off(set, 4, normal_buf, normal_off, sizeof(AoNormalUbo));
+    vk_set_write_ubo(set, 4, normal_buf, normal_off, sizeof(AoNormalUbo));
     ao_dispatch(cb, g_ao.main_pass, g_ao.pl_main, set, &push, sizeof push, aw, ah);
     /* 3. the denoise: ping-pong between the AO and denoised images, the last pass writes denoised */
     ao_use_sampled(cb, &g_ao.edges, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -926,7 +901,7 @@ static int ao_record(const VkAoProbe* probe, int aw, int ah, int half, const AoC
         return 0;
     }
     ao_fog_fill(probe, (AoApplyFog*)fog_bytes);
-    ao_set_write_ubo_off(set, 3, fog_buf, fog_off, sizeof(AoApplyFog));
+    vk_set_write_ubo(set, 3, fog_buf, fog_off, sizeof(AoApplyFog));
     VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                     .imageView = scene->att,
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,

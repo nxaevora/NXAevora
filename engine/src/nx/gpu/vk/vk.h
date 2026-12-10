@@ -38,6 +38,7 @@
 #include "volk.h"
 #include "vk_mem_alloc.h"
 #include "nx/gpu/shader/shader.h"
+#include <string.h>
 
 #define VK_FRAMES 2  /* frames in flight */
 #define VK_SC_MAX 16 /* swapchain images */
@@ -212,6 +213,9 @@ void vk_defer_buffer_view(VkBufferView v);
 void vk_defer_bytes(u64 bytes);
 u64 vk_deferred_bytes(void);
 void vk_defer_call(void (*fn)(void*), void* arg); /* fn(arg) then */
+/* a vk_defer_call fn for a pipeline a recorded frame may still use: arg is a malloc'd VkPipeline, destroyed (when not
+   VK_NULL_HANDLE) and freed */
+void vk_defer_pipeline_destroy(void* arg);
 /* the submission being recorded (a number that grows at every submit: what a submit may have changed, results landed,
    is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + VK_FRAMES started) */
 u64 vk_submit_number(void);
@@ -252,6 +256,17 @@ void vk_barrier_layers(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspec
 /* a descriptor set from the current frame's pools, freed when the frame is reused */
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
 VkDescriptorPool vk_desc_pool_new(void); /* a pool for 1024 sets of the stage layouts */
+/* writes a uniform buffer range at an offset into binding of a fresh set (the post passes' staging ring ranges) */
+static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
+    VkDescriptorBufferInfo bi = {buf, offset, size};
+    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                               .dstSet = set,
+                               .dstBinding = binding,
+                               .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                               .pBufferInfo = &bi};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+}
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
 /* a descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` sets of the stage layouts (gpu/vk/pipeline.c) */
 #define VK_POOL_TYPES 5 /* descriptor types in a set: uniform, storage buffers, textures, images, texel buffers */
@@ -773,6 +788,13 @@ int vk_blit_mem(const GpuBlit* b);
 static inline void vk_gmem_words(u64 gva, u32* w, u32 n) {
     gmem_read(gva, w, (u64)n * 4);
     snx_le32_array(w, n);
+}
+/* the 32-bit word of guest memory at gva (a constant bank's word) as a float */
+static inline float vk_gmem_f32(u64 gva) {
+    const u32 word = gmem_r32(gva);
+    float value;
+    memcpy(&value, &word, sizeof value);
+    return value;
 }
 
 /* texture.c */

@@ -3,6 +3,14 @@
 #ifndef SNX_NVN_PARAMS_H
 #define SNX_NVN_PARAMS_H
 #include <stdint.h>
+#include <string.h>
+
+/* The IEEE-754 bits of a float, as a method or register word holds it. */
+static inline uint32_t nvn_float_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
 
 #define NVN_WINDOW_MAX_TEXTURES 4u
 #define NVN_WINDOW_NO_IMAGE (-1)

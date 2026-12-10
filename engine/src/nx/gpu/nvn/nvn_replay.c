@@ -80,12 +80,6 @@ static int payload_matches(const NvnOpHeader* header, size_t struct_bytes) {
     return header->bytes == padded_payload(struct_bytes);
 }
 
-static uint32_t float_bits(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    return bits;
-}
-
 static void replay_fault(const NvnReplayEnv* env, NvnReplayStats* stats, const char* what, uint64_t value) {
     stats->faults++;
     env->fault(env->ctx, what, value);
@@ -171,13 +165,13 @@ static int replay_viewport(const NvnReplayEnv* env, NvnReplayStats* stats, const
     float half_height = op->height * 0.5f;
     float scale_y = env->window_origin_flip ? -half_height : half_height;
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_SCALE_X + NVN_REPLAY_VIEWPORT_METHOD_STRIDE * i,
-                  float_bits(half_width));
+                  nvn_float_bits(half_width));
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_SCALE_Y + NVN_REPLAY_VIEWPORT_METHOD_STRIDE * i,
-                  float_bits(scale_y));
+                  nvn_float_bits(scale_y));
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_TRANSLATE_X + NVN_REPLAY_VIEWPORT_METHOD_STRIDE * i,
-                  float_bits(op->x + half_width));
+                  nvn_float_bits(op->x + half_width));
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_TRANSLATE_Y + NVN_REPLAY_VIEWPORT_METHOD_STRIDE * i,
-                  float_bits(op->y + half_height));
+                  nvn_float_bits(op->y + half_height));
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_CLIP_X + NVN_REPLAY_VIEWPORT_CLIP_STRIDE * i,
                   viewport_clip_word(op->x, op->width));
     replay_method(env, stats, NVN_REPLAY_VIEWPORT_CLIP_Y + NVN_REPLAY_VIEWPORT_CLIP_STRIDE * i,

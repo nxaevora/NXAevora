@@ -15,6 +15,7 @@
 
 #include "nx/gpu/vk/debug_overlays_layout.h"
 #include "nx/gpu/vk/engine_menu.h"
+#include "nx/gpu/vk/imgui_text.h"
 #include "nx/gpu/vk/md3/md3_motion.h"
 #include "nx/gpu/vk/md3/md3_theme.h"
 #include "nx/gpu/vk/md3/md3_widgets.h"
@@ -127,28 +128,6 @@ int g_perf_last_level;
 bool g_fades_started;
 char g_hud_text[kHudTextMax];
 int g_hud_lines;
-
-void EncodeUtf8(uint32_t codepoint, char out[5]) {
-    if (codepoint < 0x80u) {
-        out[0] = static_cast<char>(codepoint);
-        out[1] = 0;
-    } else if (codepoint < 0x800u) {
-        out[0] = static_cast<char>(0xC0u | (codepoint >> 6));
-        out[1] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[2] = 0;
-    } else if (codepoint < 0x10000u) {
-        out[0] = static_cast<char>(0xE0u | (codepoint >> 12));
-        out[1] = static_cast<char>(0x80u | ((codepoint >> 6) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[3] = 0;
-    } else {
-        out[0] = static_cast<char>(0xF0u | (codepoint >> 18));
-        out[1] = static_cast<char>(0x80u | ((codepoint >> 12) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | ((codepoint >> 6) & 0x3Fu));
-        out[3] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[4] = 0;
-    }
-}
 
 float TextWidth(const char* text, float px) {
     ImFont* font = ImGui::GetFont();
@@ -613,7 +592,7 @@ ImDrawList* DrawHudWindow(const OverlayRect& rect, const ImVec2& viewport_pos, f
         const float icon = md3::kIconSizePx * s;
         const float line_height = std::max(theme.label_large, icon) + kHudLineGapPx * s;
         char glyph[5];
-        EncodeUtf8(md3::icon::kDebug, glyph);
+        imgui_text_utf8_encode(md3::icon::kDebug, glyph);
         const ImU32 color = md3::ToImU32(theme.scheme.on_tertiary_container);
         TextAt(draw, glyph, ImVec2(origin.x + pad, origin.y + pad + (line_height - icon) * 0.5f), icon, color, alpha);
 
