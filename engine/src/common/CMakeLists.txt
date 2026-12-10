@@ -3,7 +3,7 @@
 add_library(scarletnx-common STATIC
     utilities/common.c utilities/process.c utilities/font.c utilities/ini_lines.c utilities/game_ini.c utilities/pad_map.c
     utilities/progress.c
-    utilities/pad_screen.c utilities/users.c utilities/logscan.c utilities/logzip.c utilities/language_tag.c utilities/mods.c utilities/patches.c utilities/cheat_list.c utilities/state_header.c
+    utilities/users.c utilities/logscan.c utilities/logzip.c utilities/language_tag.c utilities/mods.c utilities/patches.c utilities/cheat_list.c utilities/state_header.c
     utilities/spirv_emit.c
     cpu/aarch64/a64_decoder.c cpu/recompiler/codegen.c cpu/recompiler/variants.c runtime/cas128.c)
 target_compile_definitions(scarletnx-common PRIVATE _CRT_SECURE_NO_WARNINGS
@@ -16,15 +16,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set_source_files_properties(runtime/cas128.c PROPERTIES COMPILE_OPTIONS -mcx16)
 endif()
 target_link_libraries(scarletnx-common PUBLIC Threads::Threads ${CMAKE_DL_LIBS} snx_miniz)
-# the menus' icons, beside the VGA font (utilities/font.c): the launcher's font and the game menu's atlas draw them
-include("${PROJECT_SOURCE_DIR}/cmake/gui_icons.cmake")
-target_sources(scarletnx-common PRIVATE "${snx_gui_icons_c}")
+# the VGA font's notice (utilities/font.c)
 install(FILES "${PROJECT_SOURCE_DIR}/src/gui/FONT-NOTICE.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx)
-# cmake/gui_icons.cmake compiles icons.hex, and refuses a glyph missing, blank or out of its place by its icon
-if(BUILD_TESTING)
-    add_test(NAME gui_icons COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${PROJECT_SOURCE_DIR}"
-             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/gui-icons-test" -P "${PROJECT_SOURCE_DIR}/tests/gui_icons.cmake")
-endif()
 # the A64 decoder (cpu/aarch64/a64_decoder.c) tools/a64dec generates from cpu/aarch64/decode/
 include("${PROJECT_SOURCE_DIR}/cmake/a64dec.cmake")
 snx_a64dec(scarletnx-common)

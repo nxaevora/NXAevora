@@ -1,9 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/platform/prepare_screen.h"
-#include "common/utilities/run_theme.h"
 #include <stdio.h>
 #include <string.h>
+
+/* the seconds a step has left at its pace so far: spent_ms on done of total, rounded up. -1 before a second of it or
+   before any of it is done */
+static int64_t seconds_left(uint64_t spent_ms, uint64_t done, uint64_t total) {
+    if (!done || spent_ms < 1000 || done > total) return -1;
+    return (int64_t)((spent_ms * (total - done) / done + 999) / 1000);
+}
 
 /* a step as kept: its own copy of the label */
 typedef struct {
@@ -102,7 +108,7 @@ void prepare_screen_model(const SnxPrepareCopy* copy, SnxPrepareModel* out) {
         out->fraction = fraction;
         done = r->value < r->total ? r->value : r->total;
         spent = copy->now_ms > r->started_ms ? copy->now_ms - r->started_ms : 0;
-        left = snx_run_seconds_left(spent, done, r->total);
+        left = seconds_left(spent, done, r->total);
         if (left >= 0)
             snprintf(out->left_text, sizeof out->left_text, "about %u:%02u left", (unsigned)(left / 60),
                      (unsigned)(left % 60));

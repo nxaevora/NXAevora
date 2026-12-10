@@ -9,14 +9,8 @@
 #include "nx/runtime/platform/touch.h"
 #include "nx/runtime/platform/stats.h"
 #include "nx/runtime/platform/vpad.h"
-#include "nx/runtime/platform/controls_atlas.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/font.h"
-#include "gui/icons.h"
-#include "gui_theme_colors.h"
-#include "common/utilities/users.h"
-#include "common/utilities/picture.h"
-#include "common/utilities/endian.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -43,7 +37,7 @@ void pm_unlock(PMutex* m) { (void)m; }
 
 enum { SW = 2424, SH = 1080 };
 static int px, py, s, C; /* C: the dialog's columns, overlay_cols' */
-/* ui.c's warning for a picture that does not draw */
+/* the settings' warnings (vpad.c, stats.c), unseen */
 void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;
@@ -60,7 +54,7 @@ static int glyph_at(int col, int row, u8 c) {
     int i;
     for (i = 0; i < list.n; ++i)
         if (list.q[i].x == (float)(px + col * 8 * s) && list.q[i].y == (float)(py + row * 16 * s) &&
-            list.q[i].u == SNX_CONTROLS_FONT_X + c % 16 * 8 && list.q[i].v == SNX_CONTROLS_FONT_Y + c / 16 * 16)
+            list.q[i].u == SNX_UI_FONT_X + c % 16 * 8 && list.q[i].v == SNX_UI_FONT_Y + c / 16 * 16)
             return i;
     return -1;
 }
@@ -232,41 +226,52 @@ int main(void) {
         assert(!t.shown && !t.text[0]);
     }
 
-    /* ui.c: the atlas with the font's glyphs, white where a glyph's bit is, and sprites' alpha premultiplied */
+    /* ui.c: the atlas made in code, the font's glyphs white where a glyph's bit is and the white block under them,
+       the rest transparent; a fill draws the block's inner texels and a glyph its cell */
     {
-        u32* sprites = calloc((size_t)SNX_CONTROLS_ATLAS_WIDTH * SNX_CONTROLS_ATLAS_HEIGHT, 4);
         const u32* a;
-        int w, h;
+        int w, h, white = 0;
         u32 version;
-        assert(sprites);
-        sprites[0] = snx_le32(0x80FF8040u); /* half alpha, in the bytes R G B A as SDL's RGBA32 has them */
         assert(!ui_atlas(&w, &h, &version) && !version);
-        ui_atlas_set(sprites, 4, 4); /* not the atlas the header is for */
-        assert(!ui_atlas(&w, &h, &version));
-        ui_atlas_set(sprites, SNX_CONTROLS_ATLAS_WIDTH, SNX_CONTROLS_ATLAS_HEIGHT);
+        ui_atlas_make();
         a = ui_atlas(&w, &h, &version);
-        assert(a && version == 1 && w == SNX_CONTROLS_ATLAS_WIDTH && h == SNX_CONTROLS_ATLAS_HEIGHT + SNX_UI_PICTURE);
-        /* no user read yet: the picture's rows are transparent */
-        for (y = 0; y < SNX_UI_PICTURE; ++y)
-            for (x = 0; x < SNX_UI_PICTURE; ++x) assert(!a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]);
-        assert(snx_le32(a[0]) == 0x80804020u); /* the texels are the GPU's bytes */
+        assert(a && version == 1 && w == SNX_UI_ATLAS_WIDTH && h == SNX_UI_ATLAS_HEIGHT);
+        assert(w == 128 && h == 260); /* 130 KiB: the font's 16x16 cells of 8x16 and four rows for the block */
         /* every glyph, white where its bit is: 'A' has both */
         for (sc = 0; sc < 256; ++sc)
             for (y = 0; y < 16; ++y)
                 for (x = 0; x < 8; ++x)
-                    assert(a[(SNX_CONTROLS_FONT_Y + sc / 16 * 16 + y) * w + SNX_CONTROLS_FONT_X + sc % 16 * 8 + x] ==
+                    assert(a[(SNX_UI_FONT_Y + sc / 16 * 16 + y) * w + SNX_UI_FONT_X + sc % 16 * 8 + x] ==
                            (gui_vga_font[sc * 16 + y] & (0x80 >> x) ? 0xFFFFFFFFu : 0));
         assert(gui_vga_font['A' * 16 + 5] && gui_vga_font['A' * 16 + 5] != 0xFF);
-        assert(a[(SNX_CONTROLS_WHITE_Y + 1) * w + SNX_CONTROLS_WHITE_X + 1] == 0xFFFFFFFFu);
-        /* each icon beside the picture, white where its glyph's bit is (gui_icon_font: its halves, left then right) */
-        for (sc = 0; sc < GUI_ICON_COUNT; ++sc)
-            for (y = 0; y < 16; ++y)
-                for (x = 0; x < 16; ++x)
-                    assert(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + SNX_UI_ICONS_X + sc * 16 + x] ==
-                           (gui_icon_font[(sc * 2 + x / 8) * 16 + y] & (0x80 >> x % 8) ? 0xFFFFFFFFu : 0));
+        for (y = 0; y < 4; ++y)
+            for (x = 0; x < 4; ++x) assert(a[(SNX_UI_WHITE_Y + y) * w + SNX_UI_WHITE_X + x] == 0xFFFFFFFFu);
+        /* nothing else is drawn: every texel is 0 or opaque white, and the white ones are the glyphs' bits and the
+           block */
+        for (y = 0; y < h; ++y)
+            for (x = 0; x < w; ++x) {
+                assert(!a[y * w + x] || a[y * w + x] == 0xFFFFFFFFu);
+                white += !!a[y * w + x];
+            }
+        {
+            int bits = 0, b;
+            for (sc = 0; sc < 256 * 16; ++sc)
+                for (b = 0; b < 8; ++b) bits += gui_vga_font[sc] >> b & 1;
+            assert(white == bits + 16);
+        }
+        reset_list();
+        ui_fill(&list, 10, 20, 30, 40, 0x11223344u);
+        assert(list.n == 1 && list.q[0].u == SNX_UI_WHITE_X + 1 && list.q[0].v == SNX_UI_WHITE_Y + 1 &&
+               list.q[0].uw == 2 && list.q[0].vh == 2 && list.q[0].rgba == 0x11223344u);
+        assert(ui_text(&list, 0, 0, 2, "A B", 0xFFu) == 3 * 16.0f && list.n == 3); /* a space draws no quad */
+        assert(list.q[1].u == SNX_UI_FONT_X + 'A' % 16 * 8 && list.q[1].v == SNX_UI_FONT_Y + 'A' / 16 * 16 &&
+               list.q[1].uw == 8 && list.q[1].vh == 16 && list.q[1].w == 16.0f && list.q[1].h == 32.0f);
+        assert(list.q[2].x == 2 * 16.0f && list.q[2].u == SNX_UI_FONT_X + 'B' % 16 * 8);
+        reset_list();
+        ui_atlas_make(); /* made again: the old one freed, the version counted */
+        assert(ui_atlas(&w, &h, &version) && version == 2);
         ui_atlas_done();
-        assert(!ui_atlas(&w, &h, &version) && version == 1);
-        free(sprites);
+        assert(!ui_atlas(&w, &h, &version) && version == 2);
     }
     /* a fatal error's panel: a dialog centred on its own rows; the head, the game's name, the error in the failure's
        colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's bytes, and
@@ -427,45 +432,6 @@ int main(void) {
         assert(!fatal_log_url(NULL, url, sizeof url) && !*url);
         assert(!fatal_log_url("", url, sizeof url) && !*url);
         assert(!fatal_log_url("/tmp/a.log", NULL, 0));
-    }
-    /* the user playing's picture in the atlas under the sprites: Player, without users.ini, and Wimsy, as the YoRHa
-       theme has it (square) */
-    {
-        char why[256];
-        u32* sprites = calloc((size_t)SNX_CONTROLS_ATLAS_WIDTH * SNX_CONTROLS_ATLAS_HEIGHT, 4);
-        const u32* a;
-        int w, h, white = 0;
-        u32 version;
-        assert(sprites && !snx_users_load("/nonexistent/users", 1, why, sizeof why));
-        assert(g_user_count == 1 && !strcmp(snx_users_selected()->nickname, "Player"));
-        assert(SNX_GUI_THEME_YORHA_PICTURE == 1);
-        ui_atlas_set(sprites, SNX_CONTROLS_ATLAS_WIDTH, SNX_CONTROLS_ATLAS_HEIGHT);
-        a = ui_atlas(&w, &h, &version);
-        assert(a && h == SNX_CONTROLS_ATLAS_HEIGHT + SNX_UI_PICTURE);
-        for (y = 0; y < SNX_UI_PICTURE; ++y)
-            for (x = 0; x < SNX_UI_PICTURE; ++x) {
-                u32 p = snx_le32(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]); /* the GPU's bytes R G B A */
-                assert(p >> 24 == 0xFF);                                      /* square: every texel opaque */
-                white += p == 0xFFFFFFFFu;
-            }
-        assert(a[SNX_CONTROLS_ATLAS_HEIGHT * w] == 0xFFFFFFFFu && white < SNX_UI_PICTURE * SNX_UI_PICTURE * 9 / 10);
-        { /* texel for texel the picture drawn ARGB, R G B A from the low byte: Wimsy has texels whose red and blue
-             differ, which the order would swap */
-            static u32 argb[SNX_UI_PICTURE * SNX_UI_PICTURE];
-            int unlike = 0;
-            assert(!snx_splash_picture(NULL, 0, SNX_UI_PICTURE, SNX_GUI_THEME_YORHA_PICTURE == 2, argb,
-                                       SNX_UI_PICTURE * 4));
-            for (y = 0; y < SNX_UI_PICTURE; ++y)
-                for (x = 0; x < SNX_UI_PICTURE; ++x) {
-                    u32 p = argb[y * SNX_UI_PICTURE + x];
-                    unlike += (p >> 16 & 0xFFu) != (p & 0xFFu);
-                    assert(snx_le32(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]) ==
-                           ((p & 0xFF00FF00u) | (p >> 16 & 0xFFu) | (p & 0xFFu) << 16));
-                }
-            assert(unlike > 0);
-        }
-        ui_atlas_done();
-        free(sprites);
     }
     keyboard_box();
     puts("overlay: placing, the toast, the error's panel, the atlas and the keyboard's box passed");
