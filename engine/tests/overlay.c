@@ -13,7 +13,6 @@
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/font.h"
 #include "gui/icons.h"
-#include "gui_theme_colors.h"
 #include "common/utilities/users.h"
 #include "common/utilities/picture.h"
 #include "common/utilities/endian.h"
@@ -438,7 +437,7 @@ int main(void) {
         u32 version;
         assert(sprites && !snx_users_load("/nonexistent/users", 1, why, sizeof why));
         assert(g_user_count == 1 && !strcmp(snx_users_selected()->nickname, "Player"));
-        assert(SNX_GUI_THEME_YORHA_PICTURE == 1);
+        assert(SNX_UI_PICTURE_SHAPE == 1);
         ui_atlas_set(sprites, SNX_CONTROLS_ATLAS_WIDTH, SNX_CONTROLS_ATLAS_HEIGHT);
         a = ui_atlas(&w, &h, &version);
         assert(a && h == SNX_CONTROLS_ATLAS_HEIGHT + SNX_UI_PICTURE);
@@ -453,7 +452,7 @@ int main(void) {
              differ, which the order would swap */
             static u32 argb[SNX_UI_PICTURE * SNX_UI_PICTURE];
             int unlike = 0;
-            assert(!snx_splash_picture(NULL, 0, SNX_UI_PICTURE, SNX_GUI_THEME_YORHA_PICTURE == 2, argb,
+            assert(!snx_splash_picture(NULL, 0, SNX_UI_PICTURE, SNX_UI_PICTURE_SHAPE == 2, argb,
                                        SNX_UI_PICTURE * 4));
             for (y = 0; y < SNX_UI_PICTURE; ++y)
                 for (x = 0; x < SNX_UI_PICTURE; ++x) {

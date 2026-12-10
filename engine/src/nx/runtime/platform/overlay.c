@@ -3,7 +3,6 @@
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/fatal_screen.h"
 #include "nx/runtime/platform/log.h"
-#include "gui_theme_colors.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,12 +10,16 @@
 enum { VISIBLE = OVERLAY_ROWS - 4 }; /* the items of a dialog that show at once */
 static char toast[OVERLAY_COLS_MAX + 1];
 static u64 toast_until;
-/* the YoRHa theme's colours, from its theme.ini (gui_theme_colors.h), as R G B A bytes */
+/* the fatal dialog's YoRHa colours, 0xRRGGBB, and as R G B A bytes */
+#define YORHA_INK                0x45413Au
+#define YORHA_SOFT               0x8A8676u
+#define YORHA_PAGE               0xDAD6BEu
+#define YORHA_FAILURE            0xA5473Cu
 #define SNX_OVERLAY_RGBA(rgb, a) ((u32)(a) << 24 | ((rgb) & 0xFFu) << 16 | ((rgb) & 0xFF00u) | ((rgb) >> 16 & 0xFFu))
-#define INK                      SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_INK, 0xFFu)
-#define SOFT                     SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_SOFT, 0xFFu)
-#define LIGHT                    SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_PAGE, 0xFFu)
-#define FAILURE                  SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_FAILURE, 0xFFu)
+#define INK                      SNX_OVERLAY_RGBA(YORHA_INK, 0xFFu)
+#define SOFT                     SNX_OVERLAY_RGBA(YORHA_SOFT, 0xFFu)
+#define LIGHT                    SNX_OVERLAY_RGBA(YORHA_PAGE, 0xFFu)
+#define FAILURE                  SNX_OVERLAY_RGBA(YORHA_FAILURE, 0xFFu)
 
 void overlay_toast(const char* text, u64 now_ns) {
     snprintf(toast, sizeof toast, "%s", text);

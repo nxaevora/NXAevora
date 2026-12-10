@@ -27,9 +27,10 @@ void ui_sprite(SnxUiList* l, int sprite, float x, float y, float w, float h, u32
 /* a plain rectangle */
 void ui_fill(SnxUiList* l, float x, float y, float w, float h, u32 rgba);
 /* the picture of the user playing (common/utilities/users.h), side pixels square at x, y: drawn SNX_UI_PICTURE texels
-   square in the YoRHa theme's [head] picture shape, square or round (the rest transparent); 0 when the theme shows
-   none, which draws nothing */
+   square in the SNX_UI_PICTURE_SHAPE shape, square or round (the rest transparent); 0 when the shape is none, which
+   draws nothing */
 #define SNX_UI_PICTURE 96
+#define SNX_UI_PICTURE_SHAPE 1 /* the YoRHa look's: 0 none, 1 square, 2 round */
 int ui_picture(SnxUiList* l, float x, float y, float side);
 /* ASCII text, 0xFE the font's square, in 8x16 glyphs at a whole scale; returns the width drawn */
 float ui_text(SnxUiList* l, float x, float y, int scale, const char* s, u32 rgba);

@@ -9,7 +9,6 @@
 #include "common/utilities/users.h"
 #include "gui/icons.h"
 #include "common/utilities/picture.h"
-#include "gui_theme_colors.h"
 #include <stdlib.h>
 
 static PMutex g_lock = PMUTEX_INIT;
@@ -17,10 +16,6 @@ static u32* g_atlas;
 static u32 g_version;
 #define UI_PICTURE_Y SNX_CONTROLS_ATLAS_HEIGHT /* the picture's first row, under the sprites' */
 _Static_assert(SNX_UI_ICONS_X + 16 * GUI_ICON_COUNT <= SNX_CONTROLS_ATLAS_WIDTH, "the icons fit beside the picture");
-/* the menu's look's shape for it, GuiPicture's: 0 none, 1 square, 2 round */
-#ifndef SNX_GUI_THEME_YORHA_PICTURE
-#error "the YoRHa theme names no [head] picture"
-#endif
 
 void ui_lock(void) { pm_lock(&g_lock); }
 void ui_unlock(void) { pm_unlock(&g_lock); }
@@ -47,7 +42,7 @@ void ui_sprite(SnxUiList* l, int sprite, float x, float y, float w, float h, u32
     if (alpha) quad(l, x, y, w, h, s[0], s[1], s[2], s[3], 0x00FFFFFFu | alpha << 24, turn, UI_BLEND);
 }
 int ui_picture(SnxUiList* l, float x, float y, float side) {
-    if (!SNX_GUI_THEME_YORHA_PICTURE) return 0;
+    if (!SNX_UI_PICTURE_SHAPE) return 0;
     quad(l, x, y, side, side, 0, UI_PICTURE_Y, SNX_UI_PICTURE, SNX_UI_PICTURE, 0xFFFFFFFFu, 0, UI_BLEND);
     return 1;
 }
@@ -57,9 +52,9 @@ static void user_picture(u32* a, int w) {
     const SnxUser* u = g_user_count ? snx_users_selected() : NULL;
     const unsigned char* jpeg;
     uint32_t size = 0;
-    int round = SNX_GUI_THEME_YORHA_PICTURE == 2, i, y;
+    int round = SNX_UI_PICTURE_SHAPE == 2, i, y;
     u32* at = a + (size_t)UI_PICTURE_Y * (size_t)w;
-    if (!u || !SNX_GUI_THEME_YORHA_PICTURE) return;
+    if (!u || !SNX_UI_PICTURE_SHAPE) return;
     jpeg = snx_users_picture(u, &size);
     if (snx_splash_picture(jpeg, size, SNX_UI_PICTURE, round, at, w * 4)) {
         WARN("ui: %s's picture could not be drawn, Wimsy shows in the menu\n", u->nickname);
