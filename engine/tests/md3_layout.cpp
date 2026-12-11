@@ -91,6 +91,32 @@ const ScrollCase kScrollCases[] = {
     {"bottom above top", {200.0f, 150.0f, 100.0f, 0.0f, 500.0f, false, false}, 100.0},
 };
 
+struct ContentCase {
+    const char* name;
+    md3::ScreenRectInput in;
+    md3::ContentRect expected;
+};
+
+const ContentCase kContentCases[] = {
+    // Inside the view at scroll 40: 300 - 100 + 40 = 240, 340 - 100 + 40 = 280.
+    {"rect inside the view", {300.0f, 340.0f, 100.0f, 40.0f}, {240.0f, 280.0f}},
+    // Above the view at scroll 200: 50 - 100 + 200 = 150, 90 - 100 + 200 = 190.
+    {"rect above the view", {50.0f, 90.0f, 100.0f, 200.0f}, {150.0f, 190.0f}},
+    // Below the view at scroll 0: 500 - 100 + 0 = 400, 540 - 100 + 0 = 440.
+    {"rect below the view", {500.0f, 540.0f, 100.0f, 0.0f}, {400.0f, 440.0f}},
+    // With a non-zero scroll: 300 - 80 + 60 = 280, 340 - 80 + 60 = 320.
+    {"rect with a non-zero scroll", {300.0f, 340.0f, 80.0f, 60.0f}, {280.0f, 320.0f}},
+};
+
+// The fallback rect of a nav item below the view: its content bottom 640 goes
+// to the view bottom at 540, and the maximum of 500 clamps it.
+bool ConvertedScrollCase() {
+    const md3::ContentRect rect = md3::ScreenRectToContent({660.0f, 700.0f, 100.0f, 40.0f});
+    const float target =
+        md3::PageScrollTarget({rect.top, rect.bottom, 100.0f, 40.0f, 500.0f, false, false});
+    return Near("converted row below view", target, 500.0);
+}
+
 // The field edit state of the number and text fields. The expected values come
 // from decisions 1 to 4 of the Debug page brief.
 bool FieldEditCases() {
@@ -361,6 +387,12 @@ int main() {
     for (const ScrollCase& test : kScrollCases) {
         if (!Near(test.name, md3::PageScrollTarget(test.in), test.expected)) return 1;
     }
+    for (const ContentCase& test : kContentCases) {
+        const md3::ContentRect got = md3::ScreenRectToContent(test.in);
+        if (!Near(test.name, got.top, test.expected.top)) return 1;
+        if (!Near(test.name, got.bottom, test.expected.bottom)) return 1;
+    }
+    if (!ConvertedScrollCase()) return 1;
     if (!FieldEditCases()) return 1;
     if (!FieldLeaveCases()) return 1;
     if (!ProgressCases()) return 1;

@@ -995,6 +995,62 @@ static void overlay_actions_apply(void) {
     }
     while (toggles-- > 0) pause_key();
 }
+/* The About page's requests, from its frame on the renderer's thread (overlay.h): video_poll (the frontend's thread)
+   copies the text to the clipboard or opens the folder's URL, where SDL3 puts them. A new request replaces the old */
+static char g_about_copy[OVERLAY_ABOUT_COPY_TEXT];
+static char g_about_open[OVERLAY_ABOUT_OPEN_TEXT];
+static int g_about_copy_request, g_about_open_request;
+void overlay_about_request(int kind, const char* text) {
+    char* to;
+    size_t size;
+    int* request;
+    size_t n;
+    if (text == NULL) return;
+    if (kind == OVERLAY_ABOUT_COPY) {
+        to = g_about_copy;
+        size = sizeof g_about_copy;
+        request = &g_about_copy_request;
+    } else if (kind == OVERLAY_ABOUT_OPEN) {
+        to = g_about_open;
+        size = sizeof g_about_open;
+        request = &g_about_open_request;
+    } else {
+        return;
+    }
+    n = strlen(text);
+    if (n >= size) {
+        LOG("engine menu: the About page's text is too long for its request\n");
+        return;
+    }
+    ui_lock();
+    memcpy(to, text, n + 1);
+    *request = 1;
+    ui_unlock();
+}
+static void overlay_about_apply(void) {
+    char copy[OVERLAY_ABOUT_COPY_TEXT];
+    char open[OVERLAY_ABOUT_OPEN_TEXT];
+    int do_copy, do_open;
+    ui_lock();
+    do_copy = g_about_copy_request;
+    do_open = g_about_open_request;
+    g_about_copy_request = 0;
+    g_about_open_request = 0;
+    if (do_copy) memcpy(copy, g_about_copy, sizeof copy);
+    if (do_open) memcpy(open, g_about_open, sizeof open);
+    ui_unlock();
+    if (do_copy) {
+        if (SDL_SetClipboardText(copy)) {
+            ui_lock();
+            overlay_toast("Build info copied", plat_ns());
+            ui_unlock();
+        } else {
+            LOG("engine menu: the build info could not be copied: %s\n", SDL_GetError());
+        }
+    }
+    if (do_open && !SDL_OpenURL(open))
+        LOG("engine menu: the log folder could not be opened: %s\n", SDL_GetError());
+}
 /* The Game page's C surface (engine_menu_game.h): the runtime's calls that the C++ page cannot make through
    their own headers, whose cpu.h is C only */
 void EngineMenuGameCardLoad(EngineMenuGameCard* out) {
@@ -1565,6 +1621,7 @@ void video_poll(void) {
        the first gate of this poll */
     if (g_settings.input_mode != g_input_mode_setting) input_mode_refresh();
     overlay_actions_apply();
+    overlay_about_apply();
     while (!g_opt_headless && SDL_PollEvent(&e)) {
         alt_track(&e);
         /* SDL3 puts the clipboard on the main thread: read a Ctrl+V of the software keyboard's ImGui dialog here and

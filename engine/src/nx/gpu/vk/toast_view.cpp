@@ -35,7 +35,7 @@ void toast_view_draw(ImguiFrame* frame) {
 
     const md3::Theme& theme = md3::CurrentTheme();
     const float alpha = md3::ToastAlpha(frame->toast.since_ms, frame->toast.left_ms, md3::ReduceMotion());
-    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     if (alpha > 0.0f && draw != nullptr && font != nullptr) {
         const float s = theme.scale;

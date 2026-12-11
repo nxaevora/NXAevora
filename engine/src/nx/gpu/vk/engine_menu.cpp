@@ -127,6 +127,7 @@ extern "C" EngineMenuPointer engine_menu_pointer(int phase, uint64_t id, float f
 
 #include "imgui_internal.h"
 #include "nx/gpu/vk/debug_stats.h"
+#include "nx/gpu/vk/engine_menu_about.h"
 #include "nx/gpu/vk/engine_menu_controls.h"
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
@@ -161,6 +162,7 @@ constexpr int kPageKeyboard = 6;
 constexpr int kPageControllers = 7;
 constexpr int kPageOnScreenControls = 8;
 constexpr int kPageDebug = 9;
+constexpr int kPageAbout = 10;
 
 constexpr float kTopBarHeightPx = 64.0f;
 constexpr float kRailWidthPx = 112.0f;
@@ -279,8 +281,6 @@ float g_panel_alpha; /* the compositor's alpha of the last frame, on the GPU thr
 bool g_debug_page_shown; /* the Debug page drew in the last frame: the hardware poll needs it */
 MenuState g_ui{};
 
-constexpr const char* PAGE_PLACEHOLDER = "This page moves here in a later change.";
-
 ImVec2 HintTextSize(const char* text, float px) {
     ImFont* font = ImGui::GetFont();
     if (font == nullptr || text == nullptr) return ImVec2(0.0f, px);
@@ -382,6 +382,31 @@ float PageScrollMax(ImGuiWindow* window, float content_growth) {
     const float max_scroll =
         content_height + content_growth + window->WindowPadding.y * 2.0f - window->InnerRect.GetHeight();
     return max_scroll > 0.0f ? max_scroll : 0.0f;
+}
+
+// True when nav_window is the page or a child of it, so the nav item is in the
+// page's content. Other windows keep their own scroll.
+bool NavWindowIsPageOrChild(ImGuiWindow* nav_window, ImGuiWindow* page) {
+    for (ImGuiWindow* window = nav_window; window != nullptr; window = window->ParentWindow)
+        if (window == page) return true;
+    return false;
+}
+
+// The fallback rect of a nav item that is not an md3 row (a Selectable, a
+// header): its screen rect from ImGui turned into the page's content
+// coordinates. False for another nav window or a missing item rect.
+bool NavItemContentRect(const ImGuiContext& context, ImGuiWindow* page, ImGuiID nav_id,
+                        md3::ContentRect* out) {
+    if (page == nullptr || out == nullptr || context.NavId != nav_id) return false;
+    ImGuiWindow* nav_window = context.NavWindow;
+    if (nav_window == nullptr || !NavWindowIsPageOrChild(nav_window, page)) return false;
+    const ImRect nav_rel = nav_window->NavRectRel[context.NavLayer];
+    if (nav_rel.IsInverted()) return false;
+    const ImRect nav_abs = ImGui::WindowRectRelToAbs(nav_window, nav_rel);
+    const float scroll = page->Scroll.y;
+    *out = md3::ScreenRectToContent(
+        {nav_abs.Min.y, nav_abs.Max.y, page->DC.CursorStartPos.y + scroll, scroll});
+    return true;
 }
 
 void DrawTopBar() {
@@ -537,7 +562,10 @@ void DrawFloatSliderRow(const ImguiSettingRow& row, float width) {
     const float hi = static_cast<float>(row.hi);
     ImGui::SetNextItemWidth(width);
     const bool changed = ImGui::SliderFloat("##value", &value, lo, hi, "%.2f");
-    md3::CaptureNavAnchor(ImGui::GetID("##value"), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+    const bool focused = ImGui::IsItemFocused();
+    const ImGuiID slider_id = ImGui::GetID("##value");
+    md3::CaptureNavAnchor(slider_id, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+    md3::MarkFocusedItemRow(slider_id, focused);
     if (!changed) return;
     if (value < lo) value = lo;
     if (value > hi) value = hi;
@@ -832,6 +860,10 @@ bool DrawPage(int page, bool menu_open, const ImguiFrame* frame) {
         EngineMenuDrawControllersPage(kControllersPageName, menu_open);
         return false;
     }
+    if (page == kPageAbout) {
+        EngineMenuDrawAboutPage();
+        return false;
+    }
     md3::SectionTitle(kRailLabels[page]);
     if (page == kPageVisuals) {
         DrawSettingsPageCards(kVisualsPageName);
@@ -852,8 +884,6 @@ bool DrawPage(int page, bool menu_open, const ImguiFrame* frame) {
             md3::RowEnd();
         } else if (page == kPageKeyboard) {
             EngineMenuDrawKeyboardPage(menu_open);
-        } else {
-            md3::BodyText(PAGE_PLACEHOLDER);
         }
         md3::CardEnd();
     }
@@ -959,12 +989,32 @@ bool DrawPanel(bool menu_open, const ImguiFrame* frame) {
     const md3::FocusedRow focused = md3::LastFocusedRow();
     ImGuiContext* context = ImGui::GetCurrentContext();
     const ImGuiID nav_moved = context != nullptr ? context->NavJustMovedToId : 0;
+    float row_top = 0.0f;
+    float row_bottom = 0.0f;
+    bool first_row = false;
+    bool last_row = false;
+    bool have_row = false;
     if (focused.valid && focused.count > 0 && nav_moved != 0 && nav_moved == focused.nav_id) {
+        row_top = focused.top;
+        row_bottom = focused.bottom;
+        first_row = focused.index == 0;
+        last_row = focused.index == focused.count - 1;
+        have_row = true;
+    } else if (nav_moved != 0 && context != nullptr) {
+        // A nav item that no md3 row tracks (a Selectable, a header) still scrolls
+        // the page by its own rect, so the focus never leaves the visible area.
+        md3::ContentRect nav_row{};
+        if (NavItemContentRect(*context, page_window, nav_moved, &nav_row)) {
+            row_top = nav_row.top;
+            row_bottom = nav_row.bottom;
+            have_row = true;
+        }
+    }
+    if (have_row) {
         const float scroll = ImGui::GetScrollY();
         md3::ResetTween(kPageScrollTweenId, scroll);
         g_ui.page_scroll_target = md3::PageScrollTarget(
-            {focused.top, focused.bottom, page_window->InnerRect.GetHeight(), scroll, max_scroll,
-             focused.index == 0, focused.index == focused.count - 1});
+            {row_top, row_bottom, page_window->InnerRect.GetHeight(), scroll, max_scroll, first_row, last_row});
         g_ui.page_scroll_animating = true;
     } else {
         g_ui.page_scroll_target = ImClamp(g_ui.page_scroll_target, 0.0f, max_scroll);
@@ -1023,6 +1073,7 @@ void ResetUiState() {
     g_ui.page_scroll_animating = false;
     g_ui.rail_page = -1;
     g_custom_key = nullptr;
+    EngineMenuAboutReset();
 }
 
 } // namespace

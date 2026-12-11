@@ -64,6 +64,11 @@ float PageScrollTarget(const PageScrollInput& in) {
     return std::clamp(target, 0.0f, max_scroll);
 }
 
+ContentRect ScreenRectToContent(const ScreenRectInput& in) {
+    const float offset = in.current_scroll - in.page_content_top;
+    return {in.screen_top + offset, in.screen_bottom + offset};
+}
+
 bool FieldEditBegin(FieldEdit& state, unsigned int id, int frame) {
     if (state.editing && state.frame < frame - 1) state.editing = false;
     if (state.leave.id != 0 && state.leave.frame < frame - 1) state.leave = FieldLeave{};

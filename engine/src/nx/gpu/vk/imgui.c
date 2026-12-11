@@ -3,13 +3,18 @@
 /* Dear ImGui's windows over the presented image (docs/records/ui/imgui-plan.md). ImGui's backend calls Vulkan directly, so the
    recording ring is drained first (vk_rec_sync, under vk_lock), and ImGui records into the frame's command buffer in
    order with the commands queued after it. A frame is drawn only while a window shows. */
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/engine_menu.h"
+#include "nx/gpu/vk/engine_menu_about.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/imgui_glue.h"
+#include "common/utilities/common.h"
+#include "common/utilities/window_icon.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
@@ -501,10 +506,184 @@ static void thumbs_gone(void) {
     g_thumb_failed = 0;
 }
 
+/* ---- the About page's logo: the program's window icon, converted to RGBA8 and uploaded once into one texture, in the
+   same way as the thumbnails' atlas. imgui.c owns it; the page draws it with AddImageRounded and no placeholder ---- */
+static VkImage g_logo_img;
+static VmaAllocation g_logo_mem;
+static VkImageView g_logo_view;
+static VkDescriptorSet g_logo_set;
+static unsigned char* g_logo_pixels;
+static VkDeviceSize g_logo_bytes;
+static int g_logo_width, g_logo_height;
+static int g_logo_dirty;    /* the pixels wait for the frame's copy */
+static int g_logo_uploaded; /* the image has been in SHADER_READ_ONLY at least once */
+static int g_logo_failed;   /* the logo cannot be made: the page draws the header without it */
+
+/* frees the logo's state and writes the failure, for every path that cannot make it */
+static void logo_fail(const char* fmt, ...) {
+    char why[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, sizeof why, fmt, ap);
+    va_end(ap);
+    free(g_logo_pixels);
+    g_logo_pixels = NULL;
+    g_logo_img = VK_NULL_HANDLE;
+    g_logo_mem = VK_NULL_HANDLE;
+    g_logo_view = VK_NULL_HANDLE;
+    g_logo_width = g_logo_height = 0;
+    g_logo_bytes = 0;
+    g_logo_failed = 1;
+    LOG("%s\n", why);
+}
+
+/* the image, its view and its descriptor set, made at the page's first draw */
+static int logo_ready(void) {
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM,
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                 .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                 .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    SDL_Surface* icon;
+    SDL_Surface* rgba;
+    int y;
+    int w, h;
+    if (g_logo_img) return 1;
+    if (g_logo_failed) return 0;
+    icon = snx_window_icon_surface();
+    if (!icon) {
+        logo_fail("engine menu: the About page's logo could not be decoded: %s", SDL_GetError());
+        return 0;
+    }
+    rgba = SDL_ConvertSurface(icon, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(icon);
+    if (!rgba) {
+        logo_fail("engine menu: the About page's logo could not be converted: %s", SDL_GetError());
+        return 0;
+    }
+    w = rgba->w;
+    h = rgba->h;
+    if (w <= 0 || h <= 0) {
+        SDL_DestroySurface(rgba);
+        logo_fail("engine menu: the About page's logo has an empty size");
+        return 0;
+    }
+    g_logo_width = w;
+    g_logo_height = h;
+    g_logo_bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4;
+    g_logo_pixels = malloc((size_t)g_logo_bytes);
+    if (!g_logo_pixels) {
+        SDL_DestroySurface(rgba);
+        logo_fail("engine menu: the About page's logo has no memory");
+        return 0;
+    }
+    for (y = 0; y < rgba->h; ++y)
+        memcpy(g_logo_pixels + (size_t)y * (size_t)rgba->w * 4,
+               (const unsigned char*)rgba->pixels + (size_t)y * (size_t)rgba->pitch, (size_t)rgba->w * 4);
+    SDL_DestroySurface(rgba);
+    ii.extent = (VkExtent3D){(uint32_t)g_logo_width, (uint32_t)g_logo_height, 1};
+    if (!vk_image_create(&ii, &g_logo_img, &g_logo_mem)) {
+        logo_fail("engine menu: the About page's logo image could not be made");
+        return 0;
+    }
+    vci.image = g_logo_img;
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vci, NULL, &g_logo_view))) {
+        vk_image_destroy(g_logo_img, g_logo_mem);
+        logo_fail("engine menu: the About page's logo view could not be made");
+        return 0;
+    }
+    g_logo_set = imgui_glue_thumb_register(g_logo_view);
+    if (!g_logo_set) {
+        vkDestroyImageView(g_vk.dev, g_logo_view, NULL);
+        vk_image_destroy(g_logo_img, g_logo_mem);
+        logo_fail("engine menu: the About page's logo texture could not be registered");
+        return 0;
+    }
+    g_logo_dirty = 1;
+    return 1;
+}
+
+unsigned long long imgui_about_logo_texture(void) {
+    if (!logo_ready()) return 0;
+    if (!g_logo_uploaded) return 0;
+    return (unsigned long long)(uintptr_t)g_logo_set;
+}
+
+/* the logo's copy into the frame, before the draw data samples it; a frame whose staging is full waits */
+static void logo_upload(VkCommandBuffer cb) {
+    const VkImageLayout from = g_logo_uploaded ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    const VkAccessFlags2 from_access = g_logo_uploaded ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0;
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageOffset = {0, 0, 0},
+                              .imageExtent = {(uint32_t)g_logo_width, (uint32_t)g_logo_height, 1}};
+    VkBuffer buf;
+    u64 off;
+    u8* to;
+    if (!g_logo_img || !g_logo_dirty) return;
+    to = vk_stage(g_logo_bytes, 4, &buf, &off);
+    if (!to) return;
+    memcpy(to, g_logo_pixels, (size_t)g_logo_bytes);
+    vk_barrier(cb, g_logo_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, from_access, from,
+               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    copy.bufferOffset = off;
+    rec_CmdCopyBufferToImage(cb, buf, g_logo_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    vk_barrier(cb, g_logo_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+               VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_logo_uploaded = 1;
+    g_logo_dirty = 0;
+}
+
+/* the logo removed before the backend's descriptor pool goes, as the thumbnails' atlas */
+static void logo_gone(void) {
+    if (g_logo_set) {
+        imgui_glue_thumb_unregister(g_logo_set);
+        g_logo_set = VK_NULL_HANDLE;
+    }
+    if (g_logo_img) vk_defer_image(g_logo_img, g_logo_mem, g_logo_view, VK_NULL_HANDLE);
+    free(g_logo_pixels);
+    g_logo_pixels = NULL;
+    g_logo_img = VK_NULL_HANDLE;
+    g_logo_mem = VK_NULL_HANDLE;
+    g_logo_view = VK_NULL_HANDLE;
+    g_logo_bytes = 0;
+    g_logo_width = g_logo_height = 0;
+    g_logo_dirty = 0;
+    g_logo_uploaded = 0;
+    g_logo_failed = 0;
+}
+
+/* the log's absolute path (the state folder's <game>.log), 1 when the file is there */
+int imgui_about_log_path(char* out, size_t size) {
+    char path[1400];
+    char* full;
+    if (!out || size == 0) return 0;
+    out[0] = 0;
+    snprintf(path, sizeof path, "%s%s.log", g_statedir, g_exename);
+    full = snx_absolute(path);
+    if (full) {
+        if (strlen(full) < size) memcpy(out, full, strlen(full) + 1);
+        free(full);
+    }
+    if (!out[0]) return 0;
+    return snx_is_file(out) ? 1 : 0;
+}
+
 void vk_imgui_swapchain_gone(void) {
     ImguiWants none = {0};
     menu_image_gone();
     thumbs_gone();
+    logo_gone();
     imgui_input_running_set(0);
     imgui_input_publish(&none);
     imgui_glue_shutdown();
@@ -569,9 +748,10 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     }
     keyboard_answer(&frame.kb);
     if (!drawn) return; /* nothing shows: no drain, no pass */
-    /* the thumbnails' copies go through the recording ring: before the drain, so they are recorded ahead of ImGui's
-       direct commands */
+    /* the thumbnails' and the logo's copies go through the recording ring: before the drain, so they are recorded ahead
+       of ImGui's direct commands */
     thumb_upload(cb);
+    logo_upload(cb);
     vk_rec_sync();
     if (engine_menu_active() && menu_image_ready()) { /* the panel fades as one picture through the offscreen layer */
         if (imgui_glue_overlay_count() > 0) {

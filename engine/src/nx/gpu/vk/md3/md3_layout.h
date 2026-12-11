@@ -51,6 +51,25 @@ struct PageScrollInput {
 // already visible keeps the scroll. The result is clamped to 0..max_scroll.
 float PageScrollTarget(const PageScrollInput& in);
 
+// The screen vertical span of a nav item, the screen top of the page content and
+// the current scroll, for a nav item that is not an md3 row.
+struct ScreenRectInput {
+    float screen_top;
+    float screen_bottom;
+    float page_content_top; // the screen y of the page content top, before the scroll
+    float current_scroll;
+};
+
+// A vertical span of the page's content.
+struct ContentRect {
+    float top;
+    float bottom;
+};
+
+// Converts a screen span into the page's content coordinates: the screen value
+// minus the page content top, plus the current scroll.
+ContentRect ScreenRectToContent(const ScreenRectInput& in);
+
 // The most text that a text field keeps, and the size of its stored line.
 inline constexpr size_t kTextFieldMax = 1024;
 

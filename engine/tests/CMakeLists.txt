@@ -612,9 +612,11 @@ snx_test_target(snx-test-debug-overlays-layout 11)
 add_test(NAME debug_overlays_layout COMMAND snx-test-debug-overlays-layout)
 
 # The engine menu's pure rules: the choice of the menu of a run, the gamepad mapping, the key capture rule, the
-# Debug page's table, the Game page's text formats and the On-screen controls page's "All" row (src/nx/gpu/vk/
-# engine_menu.cpp, engine_menu_controls.cpp, engine_menu_debug.cpp, engine_menu_game.cpp and engine_menu_input.cpp).
+# Debug page's table, the Game page's text formats, the About page's texts and the On-screen controls page's "All" row
+# (src/nx/gpu/vk/engine_menu.cpp, engine_menu_about.cpp, engine_menu_controls.cpp, engine_menu_debug.cpp,
+# engine_menu_game.cpp and engine_menu_input.cpp).
 add_executable(snx-test-engine-menu engine_menu_pure.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu.cpp"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_about.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_controls.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_debug.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/engine_menu_game.cpp"
