@@ -22,8 +22,9 @@ bool g_vk_failed; /* the backend got an error result: set on the frame's thread,
 ImGuiContext* g_ctx;
 debug_overlay::OverlayDrawLists g_overlays{};
 
-/* The background draw list carries the on-screen controls and the toast. It is not an overlay list, and it draws under
-   every window: it goes first in the direct part and stays out of the rest part, which the menu image renders. */
+/* The background draw list carries the on-screen controls. It is not an overlay list, and it draws under every
+   window: it goes first in the direct part and stays out of the rest part, which the menu image renders. The toast
+   is on the foreground list (toast_view.cpp) and goes into the rest part. */
 ImDrawList* background_list() { return ImGui::GetBackgroundDrawList(); }
 bool has_background_list() { return background_list()->VtxBuffer.Size > 0; }
 int direct_part_list_count() { return g_overlays.count + (has_background_list() ? 1 : 0); }

@@ -26,6 +26,13 @@ enum { OVERLAY_NONE, OVERLAY_KEYBOARD };
    the menu's other actions. Two presses of Pause are two toggles */
 enum { OVERLAY_ACTION_PAUSE, OVERLAY_ACTION_EXIT };
 void overlay_action_request(int action);
+/* The About page's clipboard text and log folder URL, which SDL3 lets the main thread only do: its frame runs on the
+   renderer's thread. overlay_about_request copies the text into the kind's buffer, under ui_lock, and video_poll does
+   it. A new request replaces the old one; a text that does not fit is refused with one log line */
+enum { OVERLAY_ABOUT_COPY, OVERLAY_ABOUT_OPEN };
+#define OVERLAY_ABOUT_COPY_TEXT 1024 /* the clipboard text's bytes, a 0 after them */
+#define OVERLAY_ABOUT_OPEN_TEXT 3608 /* the folder URL's bytes, a 0 after them */
+void overlay_about_request(int kind, const char* text);
 /* the menu of the run closed on the frontend's thread: a load from the Game page goes back to the game it restores */
 void overlay_menu_close(void);
 

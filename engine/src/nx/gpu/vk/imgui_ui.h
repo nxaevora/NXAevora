@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* The windows of the game: a menu bar that shows when the cursor is at the top of the picture, the game's keyboard box,
-   the engine menu's panel and the debug overlays. Called between NewFrame and Render */
+/* The windows of the game: the game's keyboard box, the engine menu's panel and the debug overlays. Called between
+   NewFrame and Render */
 #ifndef SNX_IMGUI_UI_H
 #define SNX_IMGUI_UI_H
 #include "nx/gpu/vk/debug_overlays.h"

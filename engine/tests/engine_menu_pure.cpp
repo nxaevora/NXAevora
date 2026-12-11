@@ -20,6 +20,7 @@
 
 #include "imgui.h"
 #include "nx/gpu/vk/engine_menu.h"
+#include "nx/gpu/vk/engine_menu_about.h"
 #include "nx/gpu/vk/engine_menu_controls.h"
 #include "nx/gpu/vk/engine_menu_debug.h"
 #include "nx/gpu/vk/engine_menu_game.h"
@@ -468,6 +469,69 @@ void CheckControllersPage() {
     EngineMenuPlayerMapEdit(nullptr, nullptr, nullptr, 0, 0, 0);
 }
 
+// The About page's pure rules (src/nx/gpu/vk/engine_menu_about.cpp): the clipboard text of "Copy build info", the
+// folder URI of "Open log folder" and the third-party notices' table.
+void CheckAboutBuildInfo() {
+    char text[256];
+    const char* const build = "NXAevora Engine main 9d070f88 (clang 21.1.0, Windows x86_64)";
+    const size_t written = EngineMenuAboutBuildInfo(build, "Scarlet", "1.1.1", "01001F5010DFA000", text, sizeof text);
+    Check(std::strcmp(text, "NXAevora Engine main 9d070f88 (clang 21.1.0, Windows x86_64)\nTitle: Scarlet\n"
+                             "Version: 1.1.1\nTitle ID: 01001F5010DFA000") == 0,
+          "the clipboard text has the build line and the three game values");
+    Check(written == std::strlen(text), "the written count is the text's length");
+
+    EngineMenuAboutBuildInfo(build, "", nullptr, "0100", text, sizeof text);
+    Check(std::strcmp(text, "NXAevora Engine main 9d070f88 (clang 21.1.0, Windows x86_64)\nTitle: Unknown\n"
+                             "Version: Unknown\nTitle ID: 0100") == 0,
+          "a missing value is Unknown");
+    Check(EngineMenuAboutBuildInfo(build, "Scarlet", "1.1.1", "0100", nullptr, sizeof text) == 0,
+          "a null buffer writes nothing");
+    Check(EngineMenuAboutBuildInfo(build, "Scarlet", "1.1.1", "0100", text, 0) == 0, "a size of 0 writes nothing");
+}
+
+void CheckAboutLogUri() {
+    char uri[256];
+    Check(EngineMenuAboutLogFolderUri("C:\\Games\\state\\game.log", uri, sizeof uri) == 1,
+          "a Windows drive path makes a folder URI");
+    Check(std::strcmp(uri, "file:///C:/Games/state/") == 0, "the Windows folder URI keeps the drive and the slash");
+    Check(EngineMenuAboutLogFolderUri("/home/me/.local/share/nxaevora/game.log", uri, sizeof uri) == 1,
+          "a POSIX path makes a folder URI");
+    Check(std::strcmp(uri, "file:///home/me/.local/share/nxaevora/") == 0, "the POSIX folder URI is file:///");
+    Check(EngineMenuAboutLogFolderUri("C:\\Users\\me\\My Games\\game.log", uri, sizeof uri) == 1,
+          "a space in the path makes a folder URI");
+    Check(std::strcmp(uri, "file:///C:/Users/me/My%20Games/") == 0, "a reserved byte is percent encoded");
+
+    uri[0] = 'x';
+    Check(EngineMenuAboutLogFolderUri("", uri, sizeof uri) == 0, "an empty path is the disabled state");
+    Check(uri[0] == '\0', "the refused empty path leaves an empty URI");
+    Check(EngineMenuAboutLogFolderUri(nullptr, uri, sizeof uri) == 0, "a null path is the disabled state");
+    Check(EngineMenuAboutLogFolderUri("relative/game.log", uri, sizeof uri) == 0, "a relative path is refused");
+    Check(EngineMenuAboutLogFolderUri("C:\\Games\\state\\game.log", uri, 8) == 0, "a short buffer refuses the URI");
+    Check(uri[0] == '\0', "a refused URI is empty");
+}
+
+void CheckAboutNotices() {
+    const int count = EngineMenuAboutNoticeCount();
+    bool has_scarletnx = false;
+    bool has_dearimgui = false;
+    Check(count > 0, "the notices' table is not empty");
+    for (int row = 0; row < count; ++row) {
+        const char* name = nullptr;
+        const char* license = nullptr;
+        Check(EngineMenuAboutNotice(row, &name, &license) == 1, "a row of the table reads");
+        Check(name != nullptr && name[0] != '\0', "a notice has a name");
+        Check(license != nullptr && license[0] != '\0', "a notice has a license");
+        if (name != nullptr && std::strcmp(name, "ScarletNX") == 0) has_scarletnx = true;
+        if (name != nullptr && std::strcmp(name, "Dear ImGui") == 0) has_dearimgui = true;
+    }
+    Check(has_scarletnx && has_dearimgui, "the notices' table has the ScarletNX and Dear ImGui rows");
+    const char* name = nullptr;
+    const char* license = nullptr;
+    Check(EngineMenuAboutNotice(-1, &name, &license) == 0, "a row below the table is outside it");
+    Check(EngineMenuAboutNotice(count, &name, &license) == 0, "a row past the table is outside it");
+    Check(EngineMenuAboutNotice(0, nullptr, nullptr) == 1, "a null output reads the row");
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +611,9 @@ int main() {
     CheckSaveStates();
     CheckOnScreenControls();
     CheckControllersPage();
+    CheckAboutBuildInfo();
+    CheckAboutLogUri();
+    CheckAboutNotices();
 
     std::puts("engine_menu: ok");
     return 0;

@@ -1447,16 +1447,7 @@ bool TextField(const char* id, char* value, size_t size, const TextFieldOptions*
 
     // The nav scroll of the page needs the row box, which RunItem registers for
     // the widgets of its own; a text field is an ImGui item of its own.
-    if (focused && g_row.active && ImGui::GetCurrentWindow() == g_row.window) {
-        ImGuiWindow* page = PageWindow();
-        if (page != nullptr) {
-            g_focused_row.valid = true;
-            g_focused_row.nav_id = item_id;
-            g_focused_row.top = g_row.min.y - page->DC.CursorStartPos.y;
-            g_focused_row.bottom = g_row.max.y - page->DC.CursorStartPos.y;
-            g_focused_row.index = g_row.index;
-        }
-    }
+    MarkFocusedItemRow(item_id, focused);
     DrawFocusRing(box, kDropdownCornerPx * s, theme, focused && NavCursorVisible());
 
     // A field that a take-over replaced before it could commit still writes its
@@ -1633,6 +1624,11 @@ void CaptureNavAnchor(ImGuiID id, const ImRect& box) {
     g_nav_anchor.max = box.Max;
     g_nav_anchor.window = ImGui::GetCurrentWindow();
     g_capture_nav_anchor = false;
+}
+
+void MarkFocusedItemRow(ImGuiID id, bool focused) {
+    if (!focused || !g_row.active || ImGui::GetCurrentWindow() != g_row.window) return;
+    MarkFocusedRow(ImRect(g_row.min, g_row.max), id, g_row.index);
 }
 
 FocusedRow LastFocusedRow() {

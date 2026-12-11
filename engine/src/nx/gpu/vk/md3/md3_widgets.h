@@ -280,6 +280,9 @@ void BeginNavAnchorCapture();
 NavAnchor EndNavAnchorCapture();
 // Captures the nav anchor of an item that md3_widgets.cpp does not draw itself (the float slider).
 void CaptureNavAnchor(ImGuiID id, const ImRect& box);
+// Marks the focused row of the page for an item that md3_widgets.cpp does not draw through RunItem, such as
+// ImGui's float slider or text field. The item takes the row box and index of the RowBegin that holds it.
+void MarkFocusedItemRow(ImGuiID id, bool focused);
 
 // The row of a settings page that holds the nav item the keyboard or the gamepad
 // moved to in the frame just drawn. top and bottom are in the page's content
