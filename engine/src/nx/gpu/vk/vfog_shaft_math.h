@@ -216,13 +216,11 @@ static inline float vfog_shaft_inv_weight_sum(int n, float decay) {
     return sum > 0.0f ? 1.0f / sum : 0.0f;
 }
 
-/* The additive composite: out = scene + shafts * sun * strength * fade, per channel. 0 and no change when a pointer is
-   NULL. */
-static inline int vfog_shaft_composite(const float scene[3], const float shafts[3], const float sun[3], float strength,
-                                       float fade, float out[3]) {
-    if (!scene || !shafts || !sun || !out) return 0;
-    for (int i = 0; i < 3; ++i) out[i] = scene[i] + shafts[i] * sun[i] * strength * fade;
-    return 1;
+/* 1 when the shaft passes run: the shafts setting and the light are on, and the shaft strength, the sun scale and the
+   fade are above 0. A NaN input is not above 0, so it stops the pass. */
+static inline int vfog_shaft_should_run(int shafts_setting, int light_on, float shaft_strength, float sun_scale,
+                                        float fade) {
+    return shafts_setting && light_on && shaft_strength > 0.0f && sun_scale > 0.0f && fade > 0.0f;
 }
 
 #endif

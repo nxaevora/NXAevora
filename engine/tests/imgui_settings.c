@@ -46,7 +46,7 @@ static float g_volumetric_fog_brightness = 1.0f, g_volumetric_light_strength = 1
 static int g_volumetric_light, g_volumetric_light_debug_view, g_volumetric_light_shadow = 1;
 static float g_volumetric_light_anisotropy = 0.6f;
 static float g_volumetric_light_haze = 0.1f;
-static float g_volumetric_light_shaft_density = 0.012f;
+static float g_volumetric_light_shaft_density = 0.0f;
 static float g_volumetric_light_shaft_saturation = 1.0f;
 static int g_volumetric_light_shafts = 1;
 static float g_volumetric_light_shaft_strength = 1.0f;
@@ -123,7 +123,7 @@ static const IniOpt VISUALS[] = {
      "Volumetric light on.",
      INI_FLOAT, 0, &g_volumetric_light_haze, 0.0, 0.5, NULL, "Volumetric light haze", NULL, 0, 0, 0,
      "Volumetric fog"},
-    {"volumetric_light_shaft_density", "0.012",
+    {"volumetric_light_shaft_density", "0",
      "The shaft medium scatters the sun light and shows the shafts. 0 turns it off. It needs Volumetric light on.",
      INI_FLOAT, 0, &g_volumetric_light_shaft_density, 0.0, 0.03, NULL, "Volumetric light shaft density", NULL, 0, 0, 0,
      "Volumetric fog"},
@@ -132,9 +132,10 @@ static const IniOpt VISUALS[] = {
      "light on.",
      INI_FLOAT, 0, &g_volumetric_light_shaft_saturation, 0.0, 2.0, NULL, "Volumetric light shaft saturation", NULL, 0,
      0, 0, "Volumetric fog"},
-    {"volumetric_light_shafts", "1", "The screen-space sun shafts over the lit scene.", INI_INT, 0,
-     &g_volumetric_light_shafts, 0, 1, NULL, "Volumetric light shafts", "Off|On", 0, 0, 0, "Volumetric fog"},
-    {"volumetric_light_shaft_strength", "1", "The brightness of the screen-space sun shafts.", INI_FLOAT, 0,
+    {"volumetric_light_shafts", "1", "The screen-space sun shafts over the lit scene. It needs Volumetric light on.",
+     INI_INT, 0, &g_volumetric_light_shafts, 0, 1, NULL, "Volumetric light shafts", "Off|On", 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_shaft_strength", "1",
+     "The brightness of the screen-space sun shafts. It needs Volumetric light on.", INI_FLOAT, 0,
      &g_volumetric_light_shaft_strength, 0.0, 4.0, NULL, "Volumetric light shaft strength", NULL, 0, 0, 0,
      "Volumetric fog"},
     {"volumetric_light", "0", "the volumetric light", INI_INT, 0, &g_volumetric_light, 0, 1, NULL, "Volumetric light",
@@ -286,7 +287,7 @@ int main(void) {
               r.lo == 0.0 && r.hi == 0.5 && r.group != NULL && !strcmp(r.group, "Volumetric fog"),
           "the volumetric light haze row");
     check(row_of("Visuals", "volumetric_light_shaft_density", &r) && r.type == IMGUI_SETTING_FLOAT &&
-              r.fvalue == 0.012f && r.lo == 0.0 && r.hi == 0.03 && r.group != NULL &&
+              r.fvalue == 0.0f && r.lo == 0.0 && r.hi == 0.03 && r.group != NULL &&
               !strcmp(r.group, "Volumetric fog"),
           "the volumetric light shaft density row");
     check(row_of("Visuals", "volumetric_light_shaft_saturation", &r) && r.type == IMGUI_SETTING_FLOAT &&
@@ -312,11 +313,11 @@ int main(void) {
           "the volumetric light shaft strength row");
     check(row_of("Visuals", "volumetric_light_shafts", &r) &&
               !strcmp(ini_help(VISUALS, ini_find(VISUALS, "volumetric_light_shafts")),
-                      "The screen-space sun shafts over the lit scene."),
+                      "The screen-space sun shafts over the lit scene. It needs Volumetric light on."),
           "the help of the shaft row");
     check(row_of("Visuals", "volumetric_light_shaft_strength", &r) &&
               !strcmp(ini_help(VISUALS, ini_find(VISUALS, "volumetric_light_shaft_strength")),
-                      "The brightness of the screen-space sun shafts."),
+                      "The brightness of the screen-space sun shafts. It needs Volumetric light on."),
           "the help of the shaft strength row");
     check(row_of("Visuals", "volumetric_light", &r) && r.type == IMGUI_SETTING_INT && r.has_words && r.ivalue == 0 &&
               r.lo == 0 && r.hi == 1,

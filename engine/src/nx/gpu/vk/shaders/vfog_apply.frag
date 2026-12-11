@@ -17,7 +17,7 @@ layout(set = 0, binding = 1) uniform Vfog {
     vec4 e19;       // bank 4 element 19: xyz the reference point
     mat4 m;         // bank 4 elements 12-15: the four columns of M
     vec4 viewport;  // scene viewport x, y, width, height (height may be negative)
-    vec4 floorv;    // x: the floor of both normalisers; y: 1 when the values are valid; z: the haze sigma
+    vec4 floorv;    // x: the floor of both normalisers; y: 1 when the values are valid; z: the haze and shaft sigma
 } fog;
 layout(push_constant) uniform VfogPush {
     uvec4 mode; // x: the debug view, 1 Replica, 2 Flat colour, 3 Density or 4 Fog only
@@ -86,7 +86,7 @@ void main() {
         // as vfog_slice_index in vfog_math.h
         if (far > NEAR && dist > 0.0) index = clamp(float(SLICES) * log(dist / NEAR) / log(far / NEAR), 0.0, float(SLICES));
         vec2 t = (gl_FragCoord.xy - fog.viewport.xy) / fog.viewport.zw;
-        // the game fog only: the stored sigma holds the haze too
+        // the game fog only: the stored sigma holds the haze and the shaft medium too
         float sigma = max(0.0, texture(u_volume, vec3(t, index / float(SLICES))).a - fog.floorv.z);
         float g = 1.0 - exp(-sigma * DEBUG_SIGMA_DISTANCE); // as vfog_debug_grey in vfog_math.h
         o_fog = vec4(g, g, g, 0.0);

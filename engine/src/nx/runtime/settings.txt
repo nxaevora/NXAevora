@@ -348,13 +348,13 @@ setting Volumetric light shafts
     int 0 1
     default 1
     words Off|On
-    help The screen-space sun shafts over the lit scene.
+    help The screen-space sun shafts over the lit scene. It needs Volumetric light on.
 setting Volumetric light shaft strength
     key volumetric_light_shaft_strength
     group Volumetric fog
     float 0.0 4.0
     default 1.0
-    help The brightness of the screen-space sun shafts.
+    help The brightness of the screen-space sun shafts. It needs Volumetric light on.
 setting Volumetric light
     key volumetric_light
     group Volumetric fog

@@ -288,6 +288,16 @@ static void test_sun_scale(void) {
     assert(close_to(vfog_sun_scale(1, 1.5f, 2.0f, dir), 3.0f));
 }
 
+/* The sun medium is off for the light off, a sun scale of 0, negative or NaN, and on for the light on with a sun scale
+   of 0.5. */
+static void test_sun_medium_on(void) {
+    assert(vfog_sun_medium_on(0, 0.5f) == 0);
+    assert(vfog_sun_medium_on(1, 0.0f) == 0);
+    assert(vfog_sun_medium_on(1, -0.5f) == 0);
+    assert(vfog_sun_medium_on(1, NAN) == 0);
+    assert(vfog_sun_medium_on(1, 0.5f) == 1);
+}
+
 /* The voxel colour sum: with sun scale 0 the stage-1 colour is unchanged exactly; with scale 2 and phase 0.125 the sun
    colour (1, 0.5, 0.25) adds (0.25, 0.125, 0.0625). */
 static void test_light_voxel(void) {
@@ -820,6 +830,17 @@ static void test_history_cut(void) {
     assert(vfog_history_cut(origin, origin, dir, dir20) == 0);
 }
 
+/* The history drops on a light-on change in both directions, on a light debug view change, and in each Sun shadow frame
+   with the light on; it stays for no change with the view Off. */
+static void test_history_drop(void) {
+    assert(vfog_history_drop(0, 1, VFOG_LIGHT_DEBUG_OFF, VFOG_LIGHT_DEBUG_OFF) == 1);
+    assert(vfog_history_drop(1, 0, VFOG_LIGHT_DEBUG_OFF, VFOG_LIGHT_DEBUG_OFF) == 1);
+    assert(vfog_history_drop(1, 1, VFOG_LIGHT_DEBUG_OFF, VFOG_LIGHT_DEBUG_SUN_ONLY) == 1);
+    assert(vfog_history_drop(1, 1, VFOG_LIGHT_DEBUG_SUN_SHADOW, VFOG_LIGHT_DEBUG_SUN_SHADOW) == 1);
+    assert(vfog_history_drop(1, 1, VFOG_LIGHT_DEBUG_OFF, VFOG_LIGHT_DEBUG_OFF) == 0);
+    assert(vfog_history_drop(0, 0, VFOG_LIGHT_DEBUG_OFF, VFOG_LIGHT_DEBUG_OFF) == 0);
+}
+
 /* The tint: the neutral (1, 0, 1) returns C, saturation 0 gives the Rec. 709 luma in all three channels, and
    brightness 2 gives 2 * C. Temperature 1 gives the gains (1.1, 1, 0.9) / 1.01404, and saturation 2 with edge
    (0, 1, 1) makes r = -(0.7152 + 0.0722) clamp to 0. */
@@ -861,6 +882,7 @@ int main(void) {
     test_phase2();
     test_sun_cos();
     test_sun_scale();
+    test_sun_medium_on();
     test_light_voxel();
     test_haze_sigma();
     test_shaft_sigma();
@@ -884,6 +906,7 @@ int main(void) {
     test_reproject();
     test_history_weight_blend();
     test_history_cut();
+    test_history_drop();
     test_tint();
     test_debug_grey();
     test_froxel_world();

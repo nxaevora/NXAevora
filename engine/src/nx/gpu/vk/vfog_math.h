@@ -420,6 +420,10 @@ static inline float vfog_sun_scale(int on, float strength, float intensity, cons
     return scale;
 }
 
+/* 1 when the sun medium (the haze and the shaft medium) is on: the light is on and the sun scale is above 0. A NaN
+   scale is off. */
+static inline int vfog_sun_medium_on(int light_on, float sun_scale) { return light_on && sun_scale > 0.0f; }
+
 /* The haze's extinction from its setting, the fraction the haze removes over VFOG_HAZE_REFERENCE metres:
    -ln(1 - haze) / VFOG_HAZE_REFERENCE. The setting is clamped to [0, VFOG_HAZE_MAX], so 0 or less gives 0; the caller
    gives 0 while the light is off. The inject reads the result from its uniform haze sigma. */
@@ -686,6 +690,14 @@ static inline int vfog_history_cut(const float prev_e19[3], const float e19[3], 
     dot = dot < -1.0f ? -1.0f : (dot > 1.0f ? 1.0f : dot);
     const float angle = acosf(dot) * (180.0f / 3.14159265358979323846f);
     return angle > VFOG_CUT_ANGLE_DEG;
+}
+
+/* 1 when the density history must be dropped: the light-on flag changed, the light debug view changed, or the Sun
+   shadow view runs with the light on, which writes debug values into the volume. */
+static inline int vfog_history_drop(int prev_light_on, int light_on, int prev_debug, int debug) {
+    if (light_on != prev_light_on) return 1;
+    if (debug != prev_debug) return 1;
+    return light_on && debug == VFOG_LIGHT_DEBUG_SUN_SHADOW;
 }
 
 /* The fog colour c corrected by the grade U of vfog_math's grade_correction with a neutral contrast: the offset is 0, so

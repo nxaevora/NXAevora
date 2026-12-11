@@ -235,16 +235,15 @@ static void test_weight_normalise(void) {
     }
 }
 
-/* scene (0.1, 0.2, 0.3), shafts (1, 1, 1), sun (1, 0.5, 0), strength 2, fade 0.5 gives (1.1, 0.7, 0.3). */
-static void test_composite(void) {
-    const float scene[3] = {0.1f, 0.2f, 0.3f};
-    const float shafts[3] = {1.0f, 1.0f, 1.0f};
-    const float sun[3] = {1.0f, 0.5f, 0.0f};
-    float out[3] = {0.0f, 0.0f, 0.0f};
-    assert(vfog_shaft_composite(scene, shafts, sun, 2.0f, 0.5f, out) == 1);
-    assert(close_to(out[0], 1.1f) && close_to(out[1], 0.7f) && close_to(out[2], 0.3f));
-    assert(vfog_shaft_composite(NULL, shafts, sun, 2.0f, 0.5f, out) == 0);
-    assert(vfog_shaft_composite(scene, shafts, sun, 2.0f, 0.5f, NULL) == 0);
+/* The run gate is off when the shafts setting or the light is off or the shaft strength, the sun scale or the fade is
+   0; it is on when all are on and above 0. */
+static void test_should_run(void) {
+    assert(vfog_shaft_should_run(0, 1, 1.0f, 1.0f, 1.0f) == 0);
+    assert(vfog_shaft_should_run(1, 0, 1.0f, 1.0f, 1.0f) == 0);
+    assert(vfog_shaft_should_run(1, 1, 0.0f, 1.0f, 1.0f) == 0);
+    assert(vfog_shaft_should_run(1, 1, 1.0f, 0.0f, 1.0f) == 0);
+    assert(vfog_shaft_should_run(1, 1, 1.0f, 1.0f, 0.0f) == 0);
+    assert(vfog_shaft_should_run(1, 1, 1.0f, 1.0f, 1.0f) == 1);
 }
 
 int main(void) {
@@ -263,7 +262,7 @@ int main(void) {
     test_sky_age_ok();
     test_weight_sum();
     test_weight_normalise();
-    test_composite();
+    test_should_run();
     puts("vfog_shaft_math: ok");
     return 0;
 }

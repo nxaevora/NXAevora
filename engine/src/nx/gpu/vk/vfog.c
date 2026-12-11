@@ -41,9 +41,8 @@ u64 plat_ns(void);
 #define VFOG_INTEGRATE_BINDINGS 2u
 #define VFOG_INTEGRATE_DENSITY_BINDING 0u
 #define VFOG_INTEGRATE_VOLUME_BINDING 1u
-/* The shaft compute set: the scene colour and the depth as sampled images and the half-res shafts as a storage image. */
-#define VFOG_SHAFT_BINDINGS 3u
-#define VFOG_SHAFT_SCENE_BINDING 0u
+/* The shaft compute set: the depth as a sampled image and the half-res shafts as a storage image. */
+#define VFOG_SHAFT_BINDINGS 2u
 #define VFOG_SHAFT_DEPTH_BINDING 1u
 #define VFOG_SHAFT_OUT_BINDING 2u
 /* The shaft composite set: the half-res shafts as a sampled image. */
@@ -288,6 +287,7 @@ static struct {
     int light_debug;       /* volumetric_light_debug_view of this frame, held to [0, 3]: 0 Off, 1 Sun only, 2 Sun shadow,
                               3 Shafts */
     float haze_sigma;      /* the haze's extinction of this frame, 0 while the light is off */
+    float shaft_sigma;     /* the shaft medium's density of this frame, 0 while the light is off */
     int cut_valid;
     uint32_t cut_frame;
     VkDescriptorSetLayout dsl_inject;
@@ -1135,11 +1135,9 @@ static void vfog_shaft_tint(float saturation, float out[3]) {
     vfog_tint(g_vfog.lit.sun_colour, saturation, 0.0f, 1.0f, out);
 }
 
-/* The shaft compute set layout: the scene colour and the depth as sampled images and the half-res shafts as a storage
-   image. */
+/* The shaft compute set layout: the depth as a sampled image and the half-res shafts as a storage image. */
 static VkDescriptorSetLayout vfog_shaft_dsl_make(void) {
     const VkDescriptorSetLayoutBinding b[VFOG_SHAFT_BINDINGS] = {
-        {VFOG_SHAFT_SCENE_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {VFOG_SHAFT_DEPTH_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {VFOG_SHAFT_OUT_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
     VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1345,7 +1343,7 @@ static void vfog_shaft_record(Surf* scene, Surf* depth, VkImageView depth_view, 
     float fade = 0.0f;
     const int sun_ndc_ok = vp_ok && to_sun_ok && vfog_shaft_sun_ndc(vp, to_sun, ndc, &w);
     if (sun_ndc_ok) fade = vfog_shaft_behind_fade(w) * vfog_shaft_offscreen_fade(ndc[0], ndc[1]);
-    int run = shafts_setting && g_vfog.light_on && strength > 0.0f && fade > 0.0f;
+    int run = vfog_shaft_should_run(shafts_setting, g_vfog.light_on, strength, sun_scale, fade);
     float sun_uv[2] = {0.5f, 0.5f};
     float scene_sun_uv[2] = {0.5f, 0.5f};
     float scene_sun_raw[2] = {0.5f, 0.5f};
@@ -1382,17 +1380,12 @@ static void vfog_shaft_record(Surf* scene, Surf* depth, VkImageView depth_view, 
 
     VkCommandBuffer cb = vk_cmd();
     VkDescriptorSet compute_set = VK_NULL_HANDLE;
-    VkImageView scene_view = VK_NULL_HANDLE;
     if (run) {
-        const VkComponentMapping identity = {0};
-        scene_view = vk_tex_view(scene, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
         compute_set = vk_desc_alloc(g_vfog.dsl_shaft);
-        if (!scene_view || !compute_set) {
-            vfog_say(!scene_view ? VFOG_SAY_VIEW : VFOG_SAY_SET);
+        if (!compute_set) {
+            vfog_say(VFOG_SAY_SET);
             return;
         }
-        vfog_set_write_sampled(compute_set, VFOG_SHAFT_SCENE_BINDING, g_vfog.shaft_sampler, scene_view,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vfog_set_write_sampled(compute_set, VFOG_SHAFT_DEPTH_BINDING, g_vfog.sampler, depth_view,
                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vfog_set_write_storage(compute_set, VFOG_SHAFT_OUT_BINDING, g_vfog.shaft.view);
@@ -1413,8 +1406,6 @@ static void vfog_shaft_record(Surf* scene, Surf* depth, VkImageView depth_view, 
         push.p[3] = (float)scene->sw / (float)scene->sh;
         push.sun[0] = scene_sun_raw[0];
         push.sun[1] = scene_sun_raw[1];
-        vk_surf_use(cb, scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         vk_surf_use(cb, depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         vfog_shaft_use_general(cb);
@@ -1598,8 +1589,11 @@ static int vfog_inject_record(void) {
     int shadow_setting, shadows_setting;
     __atomic_load((const int*)&g_settings.volumetric_light_shadow, &shadow_setting, __ATOMIC_RELAXED);
     __atomic_load((const int*)&g_settings.shadows, &shadows_setting, __ATOMIC_RELAXED);
-    const int shadow_on = g_vfog.light_on && shadow_setting && shadows_setting && g_vfog.captured &&
-                          g_vfog.lit.cascade_ok && !g_vfog.cascade_bad;
+    const float sun_scale = vfog_sun_scale(g_vfog.light_on, light, g_vfog.lit.sun_intensity, g_vfog.lit.sun_dir);
+    const int sun_medium_on = vfog_sun_medium_on(g_vfog.light_on, sun_scale);
+    const int shadow_on = g_vfog.light_on &&
+                          (sun_medium_on || g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_SHADOW) && shadow_setting &&
+                          shadows_setting && g_vfog.captured && g_vfog.lit.cascade_ok && !g_vfog.cascade_bad;
     const VkComponentMapping identity = {0};
     VkImageView cascade_view[VFOG_CASCADE_MAX] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     Surf* cascade_surf[VFOG_CASCADE_MAX] = {NULL, NULL};
@@ -1637,12 +1631,13 @@ static int vfog_inject_record(void) {
     /* The sun-only view drops the fog colour; the game fog keeps its sigma, so its sun in-scatter and extinction
        stay, with the haze and the shaft medium. */
     const int sun_only = g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY;
-    const float sun_scale = vfog_sun_scale(g_vfog.light_on, light, g_vfog.lit.sun_intensity, g_vfog.lit.sun_dir);
-    /* The haze scatters only the sun light and is off with the light; it is constant over the whole volume. */
-    const float haze_sigma = vfog_haze_sigma(g_vfog.light_on ? haze : 0.0f);
+    /* The haze scatters only the sun light and is off when the sun medium is off; it is constant over the whole
+       volume. */
+    const float haze_sigma = vfog_haze_sigma(sun_medium_on ? haze : 0.0f);
     g_vfog.haze_sigma = haze_sigma;
-    /* The shaft medium scatters only the sun light with its own tinted colour and density, off with the light. */
-    const float shaft_sigma = vfog_shaft_sigma(g_vfog.light_on ? shaft_density : 0.0f);
+    /* The shaft medium scatters only the sun light with its own tinted colour and density, off with the sun medium. */
+    const float shaft_sigma = vfog_shaft_sigma(sun_medium_on ? shaft_density : 0.0f);
+    g_vfog.shaft_sigma = shaft_sigma;
     /* The Sun shadow view makes the shader write the cascade visibility and the phase in the volume. The Shafts view
        does not change the volume, so it sends the Off value. */
     const int inject_debug = g_vfog.light_debug <= VFOG_LIGHT_DEBUG_SUN_SHADOW ? g_vfog.light_debug : 0;
@@ -1747,7 +1742,10 @@ static int vfog_inject_record(void) {
     if (dir_ok) {
         for (int i = 0; i < 3; ++i) g_vfog.prev_dir[i] = dir[i];
     }
-    g_vfog.have_history = dir_ok;
+    /* The Sun shadow view writes debug values, so its frame keeps no history. */
+    const int history_drop =
+        vfog_history_drop(g_vfog.light_on, g_vfog.light_on, g_vfog.light_debug, g_vfog.light_debug);
+    g_vfog.have_history = dir_ok && !history_drop;
     g_vfog.inject_frames++;
     return 1;
 }
@@ -1819,8 +1817,8 @@ static int vfog_record(Surf* scene, Surf* depth, int debug) {
     memcpy(uniform.viewport, g_vfog.lit.viewport, sizeof uniform.viewport);
     uniform.floorv[0] = g_vfog.lit.floor_value;
     uniform.floorv[1] = 1.0f;
-    /* the Density view removes the haze to show the game fog only */
-    uniform.floorv[2] = g_vfog.haze_sigma;
+    /* the Density view removes the haze and the shaft medium to show the game fog only */
+    uniform.floorv[2] = g_vfog.haze_sigma + g_vfog.shaft_sigma;
     memcpy(scene_bytes, &uniform, sizeof uniform);
     vfog_set_write_sampled(set, VFOG_SAMPLER_BINDING, g_vfog.sampler, depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     vfog_set_write_ubo(set, VFOG_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
@@ -1888,6 +1886,7 @@ void vk_vfog_free(void) {
     vfog_image_drop(&g_vfog.density[1]);
     vfog_image_drop(&g_vfog.integrated);
     vfog_shaft_free();
+    memset(&g_vfog.sky, 0, sizeof g_vfog.sky);
     g_vfog.have_history = 0;
     g_vfog.new_images = 0;
     g_vfog.inject_frames = 0;
@@ -1968,12 +1967,14 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
         g_vfog.last_pass = (AoPassKey){0};
         g_vfog.pass_count = 0;
         vfog_maps_end_frame();
+        const int prev_light_on = g_vfog.light_on;
+        const int prev_light_debug = g_vfog.light_debug;
         g_vfog.light_on = __atomic_load_n(&g_settings.volumetric_light, __ATOMIC_RELAXED) != 0;
         const int light_debug =
             vfog_light_debug(__atomic_load_n(&g_settings.volumetric_light_debug_view, __ATOMIC_RELAXED));
-        /* A change of the light debug view drops the history so its values are not blended into the volume. The fog
-           debug view changes only the apply, not the density volume, so it does not drop the history. */
-        if (light_debug != g_vfog.light_debug) g_vfog.have_history = 0;
+        /* A light change, a light debug change or a Sun shadow frame with the light on drops the history so its
+           values are not blended into the volume. The fog debug view does not touch the density volume. */
+        if (vfog_history_drop(prev_light_on, g_vfog.light_on, prev_light_debug, light_debug)) g_vfog.have_history = 0;
         g_vfog.light_debug = light_debug;
     }
     const int pass = vfog_pass(rt, n, zt);
