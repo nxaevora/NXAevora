@@ -9,7 +9,7 @@ The base of the menu is Dear ImGui 1.93.0 with its own Material Design 3 (MD3) w
 
 ## 1. Scope
 
-The engine menu holds all current ImGui screens and the functions of the legacy overlay menu:
+The engine menu holds all the screens of the in-game UI:
 - the settings of the game, the display, the graphics, the performance, the mouse and the keyboard,
 - the controller map,
 - the on-screen controls setup,
@@ -17,17 +17,15 @@ The engine menu holds all current ImGui screens and the functions of the legacy 
 - the stats and the showcase on and off,
 - the exit, on the Game page.
 
-The legacy overlay menu is deleted. The menu has one shell for all these functions.
+The engine menu is the only in-game menu. It has one shell for all these functions.
 
-These parts stay as they are for now, and the user decides them later:
-- the toasts,
-- the shader prepare screen,
-- the fatal screen,
-- the on-screen controls drawing.
+The toasts, the shader prepare screen, the on-screen controls drawing and the fatal screen are not parts of the menu. The engine ImGui frame draws them with the MD3 widgets. The fatal screen (the C2 error page) uses a second Dear ImGui context of its own, so it draws apart from the engine UI.
 
 The performance overlay (the setting `stats`), the input display (the setting `showcase`) and the HUD are not parts of the menu. They are ImGui windows in the MD3 style of the menu, and `engine/src/nx/gpu/vk/debug_overlays.cpp` draws them. They take no input, and they fade out while the menu is open.
 
-The start GUI in `engine/src/gui/` is out of scope. The menu has no UI sounds.
+NXAevora Engine has no start GUI. The CLI is the only start path until the launcher (phase 11). The menu has no UI sounds.
+
+Mods and cheats are not in the menu. Until the launcher, they are set with the CLI and in the settings file. There is no in-game toggle for them.
 
 ## 2. Open and close
 
@@ -296,7 +294,7 @@ The Debug page shows its cards in this order:
 
 The labels of the rows come from the table in `engine/src/nx/gpu/vk/engine_menu_debug.cpp`. The table gives each row its card, and the page shows its label in place of the name in `settings.txt`. The rows of a card follow the order of the table.
 
-The settings `imgui` and `legacy_menu` have no row, because the engine menu reads them at the start of the run. The showcase and the stats overlay rows are on this page and not on the Display page.
+The setting `imgui` has no row on this page. The showcase and the stats overlay rows are on this page and not on the Display page.
 
 The Tracy rows (`tracy_profiler`, `tracy_sampling`, `tracy_port`, `tracy_capture_tool` and `tracy_open_trace`) show only in a build with `SNX_TRACY`. In another build the page skips them and logs nothing.
 
@@ -451,13 +449,12 @@ The mockup depends on these ImGui rules. A note gives the flag or the function n
 These parts of the old overlay share data or input with the engine menu. Check each one before a delete. The names are file and function names.
 
 - The keyboard box: `overlay_keyboard_*` in `overlay.c`. The software keyboard dialog reads its request, and the box's own taps and gamepad buttons stay idle while the windows run.
-- The open rule of the old menu: `overlay_menu_opens` in `overlay.c` and `overlay.h`, with the `legacy_menu` setting in `settings.txt`.
-- `gamepad_map` and the `gamepad_pN_*` keys: the Controllers page changes them, and the `.ini` file keeps them (`gamepad.c`, `imgui_settings.c`, `sdl3.c`, `engine_menu_input.cpp`, `settings.txt`). The legacy overlay no longer changes them.
-- `stats` and `showcase`: the F12 and F6 hotkeys in `sdl3.c`, the legacy menu and the rows of the Debug page set them.
+- `gamepad_map` and the `gamepad_pN_*` keys: the Controllers page changes them, and the `.ini` file keeps them (`gamepad.c`, `imgui_settings.c`, `sdl3.c`, `engine_menu_input.cpp`, `settings.txt`).
+- `stats` and `showcase`: the F12 and F6 hotkeys in `sdl3.c` and the rows of the Debug page set them.
 - The input gate `owned`: `imgui_sdl_event` in `imgui_sdl.c` and `imgui_sdl.h`.
-- The `imgui` setting in `settings.txt`: no menu is left with `imgui=0`. This is an open decision.
+- The `imgui` setting in `settings.txt`: `imgui=0` switches the debug windows off. The engine menu and its software keyboard still draw.
 
-The legacy menu's controls pages are deleted, and so are its per-player gamepad pages. Their functions are on the Controllers page, in section 4.
+The per-player gamepad settings are on the Controllers page, in section 4.
 
 ## 13. Migration
 
@@ -467,7 +464,7 @@ The base and the move of the functions are units 4 to 6 of phase 7.5 in `ROADMAP
 2. Unit 5, the move of the functions: one screen or one group per pull request. The old screen is deleted in the same pull request. The game never switches between the old and the new UI.
 3. Unit 6, the removal of the rest of the old UI, and the finish of the docs.
 
-The first move of unit 5 moves the Display and Performance pages to the engine menu. These two pages leave the old Display window in the same pull request, so the old window keeps only its Graphics tab. The second move of unit 5 moves the Graphics page to the engine menu, and the old Display window is deleted in the same pull request. The third move of unit 5 moves the Mouse, Keyboard and Controllers pages to the engine menu, and the old Controller&Keyboard window and its Settings menu are deleted in the same pull request. The fourth move of unit 5 moves the Debug window to the Debug page of the engine menu, and the old Debug window, the Test window and the Debug menu of the menu bar are deleted in the same pull request.
+Each move deleted its old screen in the same pull request, so the game never had two screens for one function. The first move moved the Display and Performance pages, the second the Graphics page, the third the Mouse, Keyboard and Controllers pages, and the fourth the Debug page. The old ImGui menu bar is gone too, and About is a page of the engine menu.
 
 The On-screen controls page is group 6 of unit 5. The software keyboard dialog is group 7 of unit 5, and it is done. The per-player gamepad pages (issue #195) are group 8 of unit 5. Their functions are on the Controllers page, in section 4.
 

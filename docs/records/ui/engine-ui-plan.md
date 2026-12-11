@@ -478,6 +478,8 @@ The old UI stays usable until the new UI has its function. Each step is one pull
 
 ## Unit 5: Removal of the old UI and Dear ImGui
 
+Note: the Dear ImGui items of this list are stale. Dear ImGui stays as the base and is not removed, as `ROADMAP.md` says in phase 7.5 ("Dear ImGui stays as the base and is not removed").
+
 Remove, after each function has moved:
 
 - Dear ImGui: the sources, the pin in `cmake/dependencies.cmake`, the SDL and Vulkan glue (`imgui*.c*`,

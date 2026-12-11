@@ -199,8 +199,9 @@ and a test mod replaces one file without a change to the decrypted files.
 
 ## Phase 7.5: NXAevora Engine, a CLI first runtime and a new UI
 
-Now: the runtime is the vendored ScarletNX in `engine/`. With no argument it opens the start GUI of
-ScarletNX, and in the game it has two UIs: the old menu of ScarletNX and the windows made with Dear ImGui.
+Now: the runtime is the vendored ScarletNX in `engine/`. The start GUI and the old menu of ScarletNX are
+removed. The CLI is the only start path until the launcher. In the game, the engine menu, made with Dear ImGui, is
+the only in-game UI.
 
 Goal: the base derived from ScarletNX becomes the NXAevora Engine in `engine/`. The Engine starts from its CLI, which
 recompiles the game and runs it, and the game window stays. SDL stays for the window and the input. The in-game UI
