@@ -16,6 +16,7 @@
 #include "nx/gpu/vk/post_spv.h"
 #include "nx/gpu/vk/vfog.h"
 #include "nx/gpu/vk/vfog_math.h"
+#include "nx/gpu/vk/vfog_shaft_math.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 
@@ -40,10 +41,22 @@ u64 plat_ns(void);
 #define VFOG_INTEGRATE_BINDINGS 2u
 #define VFOG_INTEGRATE_DENSITY_BINDING 0u
 #define VFOG_INTEGRATE_VOLUME_BINDING 1u
+/* The shaft compute set: the scene colour and the depth as sampled images and the half-res shafts as a storage image. */
+#define VFOG_SHAFT_BINDINGS 3u
+#define VFOG_SHAFT_SCENE_BINDING 0u
+#define VFOG_SHAFT_DEPTH_BINDING 1u
+#define VFOG_SHAFT_OUT_BINDING 2u
+/* The shaft composite set: the half-res shafts as a sampled image. */
+#define VFOG_SHAFT_APPLY_BINDINGS 1u
+#define VFOG_SHAFT_APPLY_BINDING 0u
+/* The shaft compute dispatch: 8 x 8 texels a workgroup. */
+#define VFOG_SHAFT_GROUP 8u
 /* The compute dispatch: 8 x 8 columns, one invocation per column with a loop over the slices. */
 #define VFOG_INJECT_GROUP 8u
 /* The volume images' format. */
 #define VFOG_VOLUME_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+/* The half-res screen-space shaft image's format. */
+#define VFOG_SHAFT_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 /* The injected frames between two sun shadow stats lines, as the foliage stats period. */
 #define VFOG_STAT_FRAMES 300u
 
@@ -67,6 +80,22 @@ typedef struct {
     float range[4];
 } VfogRange;
 _Static_assert(sizeof(VfogRange) == 16, "the volumetric fog integrate push is 16 bytes");
+
+/* The shaft compute push: the sun's scene UV and inverse weight sum, the aspect ratio, and the unclamped sun UV for the
+   ray pattern. */
+typedef struct {
+    float p[4];   /* x, y the sun's scene UV; z the inverse weight sum; w the aspect ratio width/height */
+    float sun[4]; /* x, y the unclamped sun scene UV for the ray pattern */
+} VfogShaftPush;
+_Static_assert(sizeof(VfogShaftPush) == 32, "the volumetric fog shaft push is 32 bytes");
+
+/* The shaft composite push: rgb the shaft tint and a the keep; x of flags 1 when the compute ran this frame, y the
+   gain and z the largest added value. */
+typedef struct {
+    float colour[4];
+    float flags[4];
+} VfogShaftApplyPush;
+_Static_assert(sizeof(VfogShaftApplyPush) == 32, "the volumetric fog shaft apply push is 32 bytes");
 
 /* The inject's uniform: the lit draw's values, the two density settings, the noise offset, the previous pose and the
    history state. */
@@ -92,7 +121,7 @@ typedef struct {
 } VfogInject;
 _Static_assert(sizeof(VfogInject) == 496, "the volumetric fog inject uniform is 496 bytes");
 
-/* One density volume: one host 3D image, its view and whether it has been moved to GENERAL. */
+/* One host image and its view: a density volume or the 2D shaft image. init marks a density volume moved to GENERAL. */
 typedef struct {
     VkImage img;
     VmaAllocation mem;
@@ -140,6 +169,13 @@ typedef struct {
     int cascade_ok; /* bank 5 was read this frame */
 } VfogLit;
 
+/* The sky draw's inputs for the capture frame: the disc direction from its vertex bank 3 +0x4E0. */
+typedef struct {
+    int valid;        /* 1 when the direction is finite and not zero length */
+    uint32_t frame;   /* the frame of the capture */
+    float sun_dir[3]; /* vertex bank 3 +0x4E0: the disc direction, points from the sun */
+} VfogSky;
+
 /* The values of one probe line. */
 typedef struct {
     float c[4];
@@ -180,6 +216,8 @@ enum {
     VFOG_SAY_BANK5,
     VFOG_SAY_CASCADE_DUP,
     VFOG_SAY_CASCADE_THIRD,
+    VFOG_SAY_SKY_ADDR,
+    VFOG_SAY_SKY_SIZE,
     VFOG_SAY_COUNT
 };
 
@@ -191,6 +229,7 @@ static struct {
     int have_lit;   /* the capture may still draw the apply this frame */
     int ran_frame;  /* the apply was recorded this frame */
     VfogLit lit;
+    VfogSky sky;
     AoPassKey last_pass;
     int pass_count;
     int disabled;   /* a make step failed: the pass is off for the run */
@@ -219,6 +258,22 @@ static struct {
     VkFormat format;
     VfogImage density[2];
     VfogImage integrated;
+    VfogImage shaft;           /* the half-res screen-space shafts, the value in r */
+    VkImageLayout shaft_layout; /* the shaft image's current layout */
+    uint32_t shaft_scene_w;    /* the scene colour size the shaft image was made for */
+    uint32_t shaft_scene_h;
+    uint32_t shaft_w;          /* the shaft image's size */
+    uint32_t shaft_h;
+    VkSampler shaft_sampler;
+    VkDescriptorSetLayout dsl_shaft;
+    VkPipelineLayout pl_shaft;
+    VkPipeline pipe_shaft;
+    VkDescriptorSetLayout dsl_shaft_apply;
+    VkPipelineLayout pl_shaft_apply;
+    VkPipeline pipe_shaft_apply;
+    VkFormat shaft_apply_format;
+    int shaft_disabled;        /* a shaft make step failed: the shafts are off for the run */
+    int shaft_logged;          /* the lit colour format line was written */
     uint32_t cur;          /* the density image this frame writes and reads, frame & 1 */
     uint32_t inject_frames; /* the count of frames that ran the inject */
     int have_history;      /* the current density image holds a previous frame */
@@ -230,7 +285,8 @@ static struct {
     float prev_far;
     float prev_dir[3];
     int light_on;          /* volumetric_light of this frame */
-    int light_debug;       /* volumetric_light_debug_view of this frame, held to [0, 2]: 0 Off, 1 Sun only, 2 Sun shadow */
+    int light_debug;       /* volumetric_light_debug_view of this frame, held to [0, 3]: 0 Off, 1 Sun only, 2 Sun shadow,
+                              3 Shafts */
     float haze_sigma;      /* the haze's extinction of this frame, 0 while the light is off */
     int cut_valid;
     uint32_t cut_frame;
@@ -273,6 +329,9 @@ static const char* vfog_say_text(int cause) {
         case VFOG_SAY_CASCADE_DUP:
             return "one sun shadow depth map came with two viewports or depth rules; the sun shadow is off this frame";
         case VFOG_SAY_CASCADE_THIRD: return "a third sun shadow depth map came; the sun shadow is off this frame";
+        case VFOG_SAY_SKY_ADDR: return "the sky draw's vertex bank 3 address is 0; the sky direction is not kept";
+        case VFOG_SAY_SKY_SIZE:
+            return "the sky draw's vertex bank 3 is shorter than 0x4EC bytes; the sky direction is not kept";
         default: return "the cause is not known";
     }
 }
@@ -566,6 +625,28 @@ static void vfog_compare_draw(GpuChannel* ch, uint64_t hash) {
     LOG("vfog: lighting draws of one frame have different fog constants\n");
 }
 
+/* Captures the sky draw's disc direction from its vertex bank 3 +0x4E0. A missing or short bank writes its reason,
+   once for each cause, and keeps no value. */
+static void vfog_sky_capture(GpuChannel* ch) {
+    if (!ch) {
+        g_vfog.sky.valid = 0;
+        return;
+    }
+    const u64 bank3 = ch->cbind[ST_VS][3];
+    const u32 size3 = ch->cbind_size[ST_VS][3];
+    if (!bank3 || size3 < VFOG_SKY_BANK3_MIN) {
+        vfog_say(!bank3 ? VFOG_SAY_SKY_ADDR : VFOG_SAY_SKY_SIZE);
+        memset(&g_vfog.sky, 0, sizeof g_vfog.sky);
+        return;
+    }
+    VfogSky sky;
+    memset(&sky, 0, sizeof sky);
+    for (int i = 0; i < 3; ++i) sky.sun_dir[i] = vfog_f32(bank3 + VFOG_SKY_DISC_DIR_OFFSET + 4u * (u64)i);
+    sky.valid = vfog_shaft_dir_valid(sky.sun_dir);
+    sky.frame = g_vk_present;
+    g_vfog.sky = sky;
+}
+
 /* Captures the lit draw's inputs from its fragment banks 3, 4 and 1. A missing or short bank keeps the pass out of
    this frame and writes its reason, once for each cause. */
 static void vfog_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Surf* zt, int pass) {
@@ -771,8 +852,10 @@ static VkPipelineLayout vfog_inject_pl_make(VkDescriptorSetLayout dsl) {
     return pl;
 }
 
-static VkPipeline vfog_inject_pipe_make(VkPipelineLayout pl) {
-    VkShaderModule module = vk_module_spv(vfog_inject_spv, (size_t)(vfog_inject_spv_size / 4));
+/* A compute pipeline from one generated program on a pipeline layout. NULL when the module or the pipeline cannot be
+   made. */
+static VkPipeline vfog_compute_pipe_make(const u32* spv, u64 spv_size, VkPipelineLayout pl) {
+    VkShaderModule module = vk_module_spv(spv, (size_t)(spv_size / 4));
     if (!module) return VK_NULL_HANDLE;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -784,6 +867,10 @@ static VkPipeline vfog_inject_pipe_make(VkPipelineLayout pl) {
     if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe))) pipe = VK_NULL_HANDLE;
     vkDestroyShaderModule(g_vk.dev, module, NULL);
     return pipe;
+}
+
+static VkPipeline vfog_inject_pipe_make(VkPipelineLayout pl) {
+    return vfog_compute_pipe_make(vfog_inject_spv, vfog_inject_spv_size, pl);
 }
 
 /* The inject's set layout, pipeline layout and pipeline, made on demand. 0 when one cannot be made, with one line and
@@ -831,18 +918,7 @@ static VkPipelineLayout vfog_integrate_pl_make(VkDescriptorSetLayout dsl) {
 }
 
 static VkPipeline vfog_integrate_pipe_make(VkPipelineLayout pl) {
-    VkShaderModule module = vk_module_spv(vfog_integrate_spv, (size_t)(vfog_integrate_spv_size / 4));
-    if (!module) return VK_NULL_HANDLE;
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                .module = module,
-                                                .pName = "main"},
-                                      .layout = pl};
-    VkPipeline pipe = VK_NULL_HANDLE;
-    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe))) pipe = VK_NULL_HANDLE;
-    vkDestroyShaderModule(g_vk.dev, module, NULL);
-    return pipe;
+    return vfog_compute_pipe_make(vfog_integrate_spv, vfog_integrate_spv_size, pl);
 }
 
 /* The integrate's set layout, pipeline layout and pipeline, made on demand. 0 when one cannot be made, with one line
@@ -864,10 +940,10 @@ static int vfog_integrate_objects(void) {
     return 1;
 }
 
-/* The apply's fragment pass into the scene colour. The shader outputs (S, T): the blend writes S + scene * T (source
+/* A full-screen fragment pass into the scene colour. The shader outputs (S, T): the blend writes S + scene * T (source
    ONE, destination SRC_ALPHA), so the sky's S = 0 and T = 1 keep the scene and the alpha stays (source ZERO,
-   destination ONE). */
-static VkPipeline vfog_pipe_make(VkFormat fmt) {
+   destination ONE). NULL when a module or the pipeline cannot be made. */
+static VkPipeline vfog_pipe_make(VkFormat fmt, const u32* fs_spv, u64 fs_spv_size, VkPipelineLayout pl) {
     VkPipelineShaderStageCreateInfo st[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                               .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                               .pName = "main"},
@@ -913,9 +989,9 @@ static VkPipeline vfog_pipe_make(VkFormat fmt) {
                                        .pMultisampleState = &ms,
                                        .pColorBlendState = &cb,
                                        .pDynamicState = &ds,
-                                       .layout = g_vfog.pl};
+                                       .layout = pl};
     VkShaderModule vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
-    VkShaderModule fs = vk_module_spv(vfog_apply_spv, (size_t)(vfog_apply_spv_size / 4));
+    VkShaderModule fs = vk_module_spv(fs_spv, (size_t)(fs_spv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -981,7 +1057,7 @@ static int vfog_objects(VkFormat fmt) {
         return 0;
     }
     if (g_vfog.pipe && g_vfog.format == fmt) return 1;
-    VkPipeline pipe = vfog_pipe_make(fmt);
+    VkPipeline pipe = vfog_pipe_make(fmt, vfog_apply_spv, vfog_apply_spv_size, g_vfog.pl);
     if (!pipe) {
         vfog_make_fail("the pipeline could not be made");
         return 0;
@@ -1027,6 +1103,370 @@ static void vfog_set_write_storage(VkDescriptorSet set, u32 binding, VkImageView
                                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                .pImageInfo = &di};
     vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+}
+
+/* Drops the screen-space shaft pipelines and the half-res image with its view. The set layouts, the pipeline layouts
+   and the sampler do not depend on the scene and stay. */
+static void vfog_shaft_free(void) {
+    vfog_pipeline_retire(g_vfog.pipe_shaft);
+    vfog_pipeline_retire(g_vfog.pipe_shaft_apply);
+    g_vfog.pipe_shaft = VK_NULL_HANDLE;
+    g_vfog.pipe_shaft_apply = VK_NULL_HANDLE;
+    g_vfog.shaft_apply_format = VK_FORMAT_UNDEFINED;
+    vfog_image_drop(&g_vfog.shaft);
+    g_vfog.shaft_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_vfog.shaft_scene_w = 0;
+    g_vfog.shaft_scene_h = 0;
+    g_vfog.shaft_w = 0;
+    g_vfog.shaft_h = 0;
+}
+
+/* A shaft make step failed: one line with the step, and the shafts are off for the run. */
+static void vfog_shaft_fail(const char* step) {
+    if (g_vfog.shaft_disabled) return;
+    g_vfog.shaft_disabled = 1;
+    LOG("vfog: shafts: %s; the screen-space shafts are off for this run\n", step);
+    vfog_shaft_free();
+}
+
+/* The tinted sun colour used by the P1 shaft medium and by the screen-space shafts: vfog_tint of the sun colour with the
+   shaft saturation and a neutral contrast. */
+static void vfog_shaft_tint(float saturation, float out[3]) {
+    vfog_tint(g_vfog.lit.sun_colour, saturation, 0.0f, 1.0f, out);
+}
+
+/* The shaft compute set layout: the scene colour and the depth as sampled images and the half-res shafts as a storage
+   image. */
+static VkDescriptorSetLayout vfog_shaft_dsl_make(void) {
+    const VkDescriptorSetLayoutBinding b[VFOG_SHAFT_BINDINGS] = {
+        {VFOG_SHAFT_SCENE_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {VFOG_SHAFT_DEPTH_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {VFOG_SHAFT_OUT_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = VFOG_SHAFT_BINDINGS,
+                                          .pBindings = b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &dsl))) return VK_NULL_HANDLE;
+    return dsl;
+}
+
+static VkPipelineLayout vfog_shaft_pl_make(VkDescriptorSetLayout dsl) {
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VfogShaftPush)};
+    VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 1,
+                                     .pSetLayouts = &dsl,
+                                     .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &range};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &pl))) return VK_NULL_HANDLE;
+    return pl;
+}
+
+/* The shaft composite set layout: the half-res shafts as a sampled image. */
+static VkDescriptorSetLayout vfog_shaft_apply_dsl_make(void) {
+    const VkDescriptorSetLayoutBinding b[VFOG_SHAFT_APPLY_BINDINGS] = {
+        {VFOG_SHAFT_APPLY_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = VFOG_SHAFT_APPLY_BINDINGS,
+                                          .pBindings = b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &dsl))) return VK_NULL_HANDLE;
+    return dsl;
+}
+
+static VkPipelineLayout vfog_shaft_apply_pl_make(VkDescriptorSetLayout dsl) {
+    VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VfogShaftApplyPush)};
+    VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 1,
+                                     .pSetLayouts = &dsl,
+                                     .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &range};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &pl))) return VK_NULL_HANDLE;
+    return pl;
+}
+
+/* The shaft sampler, set layouts, pipeline layouts and pipelines, made on demand. 0 when one cannot be made, with one
+   line and the shafts off for the run. */
+static int vfog_shaft_objects(VkFormat fmt) {
+    if (g_vfog.shaft_disabled) return 0;
+    if (!g_vfog.shaft_sampler && !vfog_sampler_make(&g_vfog.shaft_sampler, VK_FILTER_LINEAR)) {
+        vfog_shaft_fail("the shaft sampler could not be made");
+        return 0;
+    }
+    if (!g_vfog.dsl_shaft && !(g_vfog.dsl_shaft = vfog_shaft_dsl_make())) {
+        vfog_shaft_fail("the shaft descriptor set layout could not be made");
+        return 0;
+    }
+    if (!g_vfog.pl_shaft && !(g_vfog.pl_shaft = vfog_shaft_pl_make(g_vfog.dsl_shaft))) {
+        vfog_shaft_fail("the shaft pipeline layout could not be made");
+        return 0;
+    }
+    if (!g_vfog.pipe_shaft &&
+        !(g_vfog.pipe_shaft = vfog_compute_pipe_make(vfog_shaft_spv, vfog_shaft_spv_size, g_vfog.pl_shaft))) {
+        vfog_shaft_fail("the shaft pipeline could not be made");
+        return 0;
+    }
+    if (!g_vfog.dsl_shaft_apply && !(g_vfog.dsl_shaft_apply = vfog_shaft_apply_dsl_make())) {
+        vfog_shaft_fail("the shaft composite descriptor set layout could not be made");
+        return 0;
+    }
+    if (!g_vfog.pl_shaft_apply && !(g_vfog.pl_shaft_apply = vfog_shaft_apply_pl_make(g_vfog.dsl_shaft_apply))) {
+        vfog_shaft_fail("the shaft composite pipeline layout could not be made");
+        return 0;
+    }
+    if (g_vfog.pipe_shaft_apply && g_vfog.shaft_apply_format == fmt) return 1;
+    VkPipeline pipe = vfog_pipe_make(fmt, vfog_shaft_apply_spv, vfog_shaft_apply_spv_size, g_vfog.pl_shaft_apply);
+    if (!pipe) {
+        vfog_shaft_fail("the shaft composite pipeline could not be made");
+        return 0;
+    }
+    vfog_pipeline_retire(g_vfog.pipe_shaft_apply);
+    g_vfog.pipe_shaft_apply = pipe;
+    g_vfog.shaft_apply_format = fmt;
+    return 1;
+}
+
+/* Makes one half-res RGBA16F shaft image and its 2D view. 0 and one line when the image or its view could not be made;
+   image_step and view_step name the failure. */
+static int vfog_shaft_image_make(u32 scene_w, u32 scene_h, const char* image_step, const char* view_step) {
+    const u32 w = (scene_w + 1u) / 2u;
+    const u32 h = (scene_h + 1u) / 2u;
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VFOG_SHAFT_FORMAT,
+                            .extent = {w, h, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    if (!vk_image_create(&ii, &g_vfog.shaft.img, &g_vfog.shaft.mem)) {
+        g_vfog.shaft = (VfogImage){0};
+        vfog_shaft_fail(image_step);
+        return 0;
+    }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = g_vfog.shaft.img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = VFOG_SHAFT_FORMAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vfog.shaft.view))) {
+        vfog_shaft_fail(view_step);
+        return 0;
+    }
+    g_vfog.shaft_scene_w = scene_w;
+    g_vfog.shaft_scene_h = scene_h;
+    g_vfog.shaft_w = w;
+    g_vfog.shaft_h = h;
+    g_vfog.shaft_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return 1;
+}
+
+/* The half-res shaft image, made on first use and made again when the scene colour size changes. 0 when the format has
+   no storage and sampled support, or an image or its view could not be made: one line, and the shafts are off. */
+static int vfog_shaft_image_ensure(const Surf* scene) {
+    if (g_vfog.shaft_disabled) return 0;
+    if (g_vfog.shaft.img && g_vfog.shaft_scene_w == scene->sw && g_vfog.shaft_scene_h == scene->sh) return 1;
+    if (g_vfog.shaft.img) {
+        vfog_image_drop(&g_vfog.shaft);
+        g_vfog.shaft_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VFOG_SHAFT_FORMAT, &props);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((props.optimalTilingFeatures & need) != need) {
+        vfog_shaft_fail("the half-res RGBA16F format has no storage and sampled support");
+        return 0;
+    }
+    return vfog_shaft_image_make(scene->sw, scene->sh, "the half-res shaft image could not be made",
+                                 "the half-res shaft image view could not be made");
+}
+
+/* Moves the half-res shaft image to GENERAL for the compute's storage writes. */
+static void vfog_shaft_use_general(VkCommandBuffer cb) {
+    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    VkAccessFlags2 src_access = 0;
+    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vfog.shaft_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        src_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        from = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    } else if (g_vfog.shaft_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        from = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    vk_barrier(cb, g_vfog.shaft.img, VK_IMAGE_ASPECT_COLOR_BIT, src_stage, src_access, from,
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    g_vfog.shaft_layout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
+/* Moves the half-res shaft image to SHADER_READ_ONLY for the composite's sampled read. */
+static void vfog_shaft_use_sampled(VkCommandBuffer cb) {
+    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    VkAccessFlags2 src_access = 0;
+    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vfog.shaft_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        src_access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        from = VK_IMAGE_LAYOUT_GENERAL;
+    } else if (g_vfog.shaft_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        return;
+    }
+    vk_barrier(cb, g_vfog.shaft.img, VK_IMAGE_ASPECT_COLOR_BIT, src_stage, src_access, from,
+               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_vfog.shaft_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+/* The screen-space stylized sun rays: one compute pass into the half-res image and one composite into the scene colour,
+   after the vfog apply in the same command buffer. It runs only when the shafts setting, the light and the fade allow
+   it; in the Shafts view a pass that does not run still draws the black composite. */
+static void vfog_shaft_record(Surf* scene, Surf* depth, VkImageView depth_view, int light_debug) {
+    if (g_vfog.shaft_disabled) return;
+    const int shafts_setting = __atomic_load_n(&g_settings.volumetric_light_shafts, __ATOMIC_RELAXED);
+    float strength;
+    __atomic_load((const float*)&g_settings.volumetric_light_shaft_strength, &strength, __ATOMIC_RELAXED);
+    float light;
+    __atomic_load((const float*)&g_settings.volumetric_light_strength, &light, __ATOMIC_RELAXED);
+    const int shafts_view = g_vfog.light_on && light_debug == VFOG_LIGHT_DEBUG_SHAFTS;
+
+    const float sun_scale = vfog_sun_scale(g_vfog.light_on, light, g_vfog.lit.sun_intensity, g_vfog.lit.sun_dir);
+    float vp[16];
+    float to_sun[3] = {0.0f, 0.0f, 0.0f};
+    const int vp_ok = vfog_mat4_inverse(g_vfog.lit.m, vp);
+    const int sky_fresh = g_vfog.sky.valid && vfog_sky_age_ok(g_vfog.sky.frame, g_vfog.frame);
+    const int to_sun_ok = sky_fresh && vfog_shaft_to_sun(g_vfog.sky.sun_dir, to_sun);
+    float ndc[2] = {0.0f, 0.0f};
+    float w = 0.0f;
+    float fade = 0.0f;
+    const int sun_ndc_ok = vp_ok && to_sun_ok && vfog_shaft_sun_ndc(vp, to_sun, ndc, &w);
+    if (sun_ndc_ok) fade = vfog_shaft_behind_fade(w) * vfog_shaft_offscreen_fade(ndc[0], ndc[1]);
+    int run = shafts_setting && g_vfog.light_on && strength > 0.0f && fade > 0.0f;
+    float sun_uv[2] = {0.5f, 0.5f};
+    float scene_sun_uv[2] = {0.5f, 0.5f};
+    float scene_sun_raw[2] = {0.5f, 0.5f};
+    if (run) {
+        float sun_w = 0.0f;
+        vfog_shaft_sun_uv(vp, to_sun, sun_uv, &sun_w);
+        if (!vfog_shaft_scene_uv(g_vfog.lit.viewport, sun_uv, (float)scene->sw, (float)scene->sh, scene_sun_uv)) run = 0;
+        /* The ray pattern uses the sun UV before the VFOG_SHAFT_UV clamp, so the rays stay centred on a sun past the
+           screen edge. */
+        const float raw_uv[2] = {ndc[0] * 0.5f + 0.5f, ndc[1] * 0.5f + 0.5f};
+        if (!vfog_shaft_scene_uv(g_vfog.lit.viewport, raw_uv, (float)scene->sw, (float)scene->sh, scene_sun_raw))
+            run = 0;
+    }
+    if (!run && !shafts_view) return;
+    if (!vfog_shaft_objects(scene->f.vk) || !vfog_shaft_image_ensure(scene)) return;
+    if (!g_vfog.shaft_logged) {
+        g_vfog.shaft_logged = 1;
+        LOG("vfog: shafts: lit colour format %d\n", (int)scene->f.vk);
+    }
+
+    float colour[3] = {0.0f, 0.0f, 0.0f};
+    float gain = 0.0f;
+    if (run) {
+        float saturation;
+        __atomic_load((const float*)&g_settings.volumetric_light_shaft_saturation, &saturation, __ATOMIC_RELAXED);
+        float tinted[3];
+        vfog_shaft_tint(saturation, tinted);
+        for (int i = 0; i < 3; ++i) colour[i] = isfinite(tinted[i]) ? tinted[i] : 0.0f;
+        const float sun = isfinite(sun_scale) ? sun_scale : 0.0f;
+        gain = strength * fade * sun;
+    }
+    const float keep = shafts_view ? 0.0f : 1.0f;
+    const float inv_sum = run ? vfog_shaft_inv_weight_sum(VFOG_SHAFT_SAMPLES, VFOG_SHAFT_DECAY) : 0.0f;
+
+    VkCommandBuffer cb = vk_cmd();
+    VkDescriptorSet compute_set = VK_NULL_HANDLE;
+    VkImageView scene_view = VK_NULL_HANDLE;
+    if (run) {
+        const VkComponentMapping identity = {0};
+        scene_view = vk_tex_view(scene, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
+        compute_set = vk_desc_alloc(g_vfog.dsl_shaft);
+        if (!scene_view || !compute_set) {
+            vfog_say(!scene_view ? VFOG_SAY_VIEW : VFOG_SAY_SET);
+            return;
+        }
+        vfog_set_write_sampled(compute_set, VFOG_SHAFT_SCENE_BINDING, g_vfog.shaft_sampler, scene_view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vfog_set_write_sampled(compute_set, VFOG_SHAFT_DEPTH_BINDING, g_vfog.sampler, depth_view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vfog_set_write_storage(compute_set, VFOG_SHAFT_OUT_BINDING, g_vfog.shaft.view);
+    }
+    VkDescriptorSet apply_set = vk_desc_alloc(g_vfog.dsl_shaft_apply);
+    if (!apply_set) {
+        vfog_say(VFOG_SAY_SET);
+        return;
+    }
+    vfog_set_write_sampled(apply_set, VFOG_SHAFT_APPLY_BINDING, g_vfog.shaft_sampler, g_vfog.shaft.view,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (run) {
+        VfogShaftPush push;
+        memset(&push, 0, sizeof push);
+        push.p[0] = scene_sun_uv[0];
+        push.p[1] = scene_sun_uv[1];
+        push.p[2] = inv_sum;
+        push.p[3] = (float)scene->sw / (float)scene->sh;
+        push.sun[0] = scene_sun_raw[0];
+        push.sun[1] = scene_sun_raw[1];
+        vk_surf_use(cb, scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vk_surf_use(cb, depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vfog_shaft_use_general(cb);
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vfog.pipe_shaft);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vfog.pl_shaft, 0, 1, &compute_set, 0, NULL);
+        rec_CmdPushConstants(cb, g_vfog.pl_shaft, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        rec_CmdDispatch(cb, (g_vfog.shaft_w + VFOG_SHAFT_GROUP - 1u) / VFOG_SHAFT_GROUP,
+                        (g_vfog.shaft_h + VFOG_SHAFT_GROUP - 1u) / VFOG_SHAFT_GROUP, 1);
+        vfog_shaft_use_sampled(cb);
+        vk_surf_use(cb, scene, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    } else {
+        vfog_shaft_use_sampled(cb);
+        vk_surf_use(cb, scene, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = scene->att,
+                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRect2D sc = {{0, 0}, {scene->sw, scene->sh}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = sc,
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &at};
+    VkViewport vpe = {0, 0, (float)scene->sw, (float)scene->sh, 0, 1};
+    VfogShaftApplyPush apush;
+    memset(&apush, 0, sizeof apush);
+    apush.colour[0] = colour[0];
+    apush.colour[1] = colour[1];
+    apush.colour[2] = colour[2];
+    apush.colour[3] = keep;
+    apush.flags[0] = run ? 1.0f : 0.0f;
+    apush.flags[1] = gain;
+    apush.flags[2] = VFOG_SHAFT_ADD_MAX;
+    rec_CmdBeginRendering(cb, &ri);
+    vk_render_forget_state();
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vfog.pipe_shaft_apply);
+    rec_CmdSetViewport(cb, 0, 1, &vpe);
+    rec_CmdSetScissor(cb, 0, 1, &sc);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vfog.pl_shaft_apply, 0, 1, &apply_set, 0, NULL);
+    rec_CmdPushConstants(cb, g_vfog.pl_shaft_apply, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof apush, &apush);
+    rec_CmdDraw(cb, 3, 1, 0, 0);
+    rec_CmdEndRendering(cb);
+    vk_surf_wrote(scene);
+    vk_rt_drawn(scene);
+    vk_render_forget_state();
 }
 
 /* Moves one density volume to GENERAL for its first inject write only. After that the image stays GENERAL so that its
@@ -1193,7 +1633,7 @@ static int vfog_inject_record(void) {
     memset(&uniform, 0, sizeof uniform);
     float tinted[3], shaft_tinted[3];
     vfog_tint(g_vfog.lit.c, saturation, temperature, brightness, tinted);
-    vfog_tint(g_vfog.lit.sun_colour, shaft_saturation, 0.0f, 1.0f, shaft_tinted);
+    vfog_shaft_tint(shaft_saturation, shaft_tinted);
     /* The sun-only view drops the fog colour; the game fog keeps its sigma, so its sun in-scatter and extinction
        stay, with the haze and the shaft medium. */
     const int sun_only = g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY;
@@ -1203,8 +1643,10 @@ static int vfog_inject_record(void) {
     g_vfog.haze_sigma = haze_sigma;
     /* The shaft medium scatters only the sun light with its own tinted colour and density, off with the light. */
     const float shaft_sigma = vfog_shaft_sigma(g_vfog.light_on ? shaft_density : 0.0f);
-    /* The Sun shadow view makes the shader write the cascade visibility and the phase in the volume. */
-    uniform.light_debug[0] = (float)(g_vfog.light_on ? g_vfog.light_debug : 0);
+    /* The Sun shadow view makes the shader write the cascade visibility and the phase in the volume. The Shafts view
+       does not change the volume, so it sends the Off value. */
+    const int inject_debug = g_vfog.light_debug <= VFOG_LIGHT_DEBUG_SUN_SHADOW ? g_vfog.light_debug : 0;
+    uniform.light_debug[0] = (float)(g_vfog.light_on ? inject_debug : 0);
     uniform.haze[0] = haze_sigma;
     uniform.shaft[3] = shaft_sigma;
     uniform.c[0] = sun_only ? 0.0f : tinted[0];
@@ -1428,6 +1870,7 @@ static int vfog_record(Surf* scene, Surf* depth, int debug) {
     vk_surf_wrote(scene);
     vk_rt_drawn(scene);
     vk_render_forget_state();
+    vfog_shaft_record(scene, depth, depth_view, g_vfog.light_debug);
     return 1;
 }
 
@@ -1444,6 +1887,7 @@ void vk_vfog_free(void) {
     vfog_image_drop(&g_vfog.density[0]);
     vfog_image_drop(&g_vfog.density[1]);
     vfog_image_drop(&g_vfog.integrated);
+    vfog_shaft_free();
     g_vfog.have_history = 0;
     g_vfog.new_images = 0;
     g_vfog.inject_frames = 0;
@@ -1539,6 +1983,7 @@ void vk_vfog_before(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n, Sur
     if (g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_ONLY) debug = VFOG_DEBUG_FOG_ONLY;
     else if (g_vfog.light_on && g_vfog.light_debug == VFOG_LIGHT_DEBUG_SUN_SHADOW) debug = VFOG_DEBUG_SUN_SHADOW;
     if (fs0 && vfog_shadow_program(fs0->hash) && zt) vfog_map_capture(ch, zt, pass, fs0->hash);
+    if (fs0 && vfog_sky_program(fs0->hash)) vfog_sky_capture(ch);
     if (fs0 && vfog_lit_program(fs0->hash) && scene && zt) {
         if (!g_vfog.tried) {
             g_vfog.tried = 1;

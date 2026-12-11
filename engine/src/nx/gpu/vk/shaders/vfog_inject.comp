@@ -142,9 +142,10 @@ float slice_sigma(float k0, float k1, float len, float density, float noise_fact
 }
 
 // The stored froxel value vec4(emission, sigma) with the shaft medium, as vfog_shaft_voxel in vfog_math.h: the fog
-// and haze emission adds the shaft emission, and the extinction is sigma_f + sigma_h.
-vec4 shaft_voxel(vec3 c, vec3 s, vec3 shaft, float sigma_f, float sigma_h) {
-    return vec4(sigma_f * (c + s) + sigma_h * s + shaft, sigma_f + sigma_h);
+// and haze emission adds the shaft emission, and the extinction is sigma_f + sigma_h + sigma_s, because the shaft medium
+// scatters and so attenuates too; a zero sigma_s gives the old result.
+vec4 shaft_voxel(vec3 c, vec3 s, vec3 shaft, float sigma_f, float sigma_h, float sigma_s) {
+    return vec4(sigma_f * (c + s) + sigma_h * s + shaft, sigma_f + sigma_h + sigma_s);
 }
 
 // The normalised Henyey-Greenstein phase, as vfog_hg in vfog_math.h: (1 - g * g) / (4 * pi * (1 + g * g - 2 * g * ct)^1.5).
@@ -230,7 +231,7 @@ void main() {
         vec3 s = fog.sun_colour.rgb * fog.sun_colour.a * phase * vis;
         vec3 shaft_light = fog.shaft.rgb * fog.sun_colour.a * phase;
         vec3 shaft = shaft_emission(shaft_light, fog.shaft.a, vis);
-        vec4 voxel = shaft_voxel(fog.c.rgb, s, shaft, sigma, fog.haze.x);
+        vec4 voxel = shaft_voxel(fog.c.rgb, s, shaft, sigma, fog.haze.x, fog.shaft.a);
         // The Sun shadow view: the cascade visibility in red and the two-lobe phase in green, with no history mix
         const bool sun_shadow_view = int(fog.light_debug.x + 0.5) == 2;
         if (sun_shadow_view) voxel = vec4(vis, phase, 0.0, 1.0);

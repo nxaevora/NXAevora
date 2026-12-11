@@ -333,7 +333,7 @@ setting Volumetric light shaft density
     key volumetric_light_shaft_density
     group Volumetric fog
     float 0.0 0.03
-    default 0.012
+    default 0
     help The shaft medium scatters the sun light and shows the shafts. 0 turns it off. It needs Volumetric light on.
 setting Volumetric light shaft saturation
     key volumetric_light_shaft_saturation
@@ -372,11 +372,12 @@ setting Volumetric light anisotropy
 setting Volumetric light debug view
     key volumetric_light_debug_view
     group Volumetric fog
-    int 0 2
+    int 0 3
     default 0
-    words Off|Sun only|Sun shadow
+    words Off|Sun only|Sun shadow|Shafts
     help Sun only shows the sun's light over black. Sun shadow shows each froxel's sun shadow in red and its HG phase
-    help in green. They need Volumetric light on. Sun only and Sun shadow win over the volumetric fog debug view.
+    help in green. Shafts shows the screen-space sun shafts over black. They need Volumetric light on. Sun only and Sun
+    help shadow win over the volumetric fog debug view.
 setting Volumetric light shadow
     key volumetric_light_shadow
     group Volumetric fog

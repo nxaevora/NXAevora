@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+// The screen-space stylized sun rays: one invocation per half-res texel marches VFOG_SHAFT_SAMPLES samples along the line
+// from the texel's scene UV toward the sun's scene UV, weights the sky samples by VFOG_SHAFT_DECAY^i from the sun end,
+// and writes the normalised sky visibility times a stylized ray pattern in red. Geometry is no source; it only blocks the
+// sky. The constants are vfog_shaft_math.h's.
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 1) uniform sampler2D u_depth; // the scene depth, the raw value in R
+layout(set = 0, binding = 2, rgba16f) uniform image2D u_shaft; // the half-res shafts, the value in R
+layout(push_constant) uniform VfogShaftPush {
+    vec4 p;   // xy the sun's scene UV; z the inverse weight sum; w the aspect ratio width/height
+    vec4 sun; // xy the unclamped sun scene UV for the ray pattern
+} pc;
+
+// as vfog_shaft_math.h
+#define VFOG_SHAFT_SAMPLES 40
+#define VFOG_SHAFT_LENGTH 1.0
+#define VFOG_SHAFT_DECAY 0.96
+#define VFOG_SHAFT_RAY_COUNT 28
+#define VFOG_SHAFT_RAY_FLOOR 0.10
+#define VFOG_SHAFT_RAY_REACH 0.8
+// The core fade: no light on the disc and full just outside it, so the disc stays unlit, as vfog_shaft_ray_core in
+// vfog_shaft_math.h.
+#define VFOG_SHAFT_RAY_CORE_INNER 0.03
+#define VFOG_SHAFT_RAY_CORE_OUTER 0.18
+#define VFOG_SHAFT_TWO_PI 6.28318530718
+
+// as vfog_shaft_smoothstep in vfog_shaft_math.h
+float shaft_smoothstep(float e0, float e1, float x) {
+    if (!(e1 > e0)) return x < e1 ? 0.0 : 1.0;
+    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// as vfog_shaft_source in vfog_shaft_math.h: the sky is the only source.
+float shaft_source(float stored_depth) { return stored_depth <= 0.0 ? 1.0 : 0.0; }
+
+// The interleaved gradient noise in [0, 1) of a shaft texel coordinate: a stable per-pixel start offset, no frame index.
+float shaft_ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+// The integer hash of a ray cell, identical to vfog_shaft_ray_hash in vfog_shaft_math.h.
+uint shaft_ray_hash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// One value-noise octave over an angle in radians: a fixed hash per cell, a smoothstep blend between the cell and the
+// next, and the last cell joins the first, so there is no seam at the full circle.
+float shaft_ray_octave(float theta, int cells) {
+    float x = theta / VFOG_SHAFT_TWO_PI * float(cells);
+    float fl = floor(x);
+    int i0 = int(fl);
+    int c0 = ((i0 % cells) + cells) % cells;
+    int c1 = (c0 + 1) % cells;
+    float f = x - fl;
+    float s = f * f * (3.0 - 2.0 * f);
+    float v0 = float(shaft_ray_hash(uint(c0)) >> 8u) * (1.0 / 16777216.0);
+    float v1 = float(shaft_ray_hash(uint(c1)) >> 8u) * (1.0 / 16777216.0);
+    return mix(v0, v1, s);
+}
+
+// The stylized ray weight, two octaves renormalised, as vfog_shaft_ray in vfog_shaft_math.h.
+float shaft_ray(float theta) {
+    theta = mod(theta, VFOG_SHAFT_TWO_PI);
+    if (theta < 0.0) theta += VFOG_SHAFT_TWO_PI;
+    float a = shaft_ray_octave(theta, VFOG_SHAFT_RAY_COUNT);
+    float b = shaft_ray_octave(theta, 2 * VFOG_SHAFT_RAY_COUNT);
+    float n = (a + 0.5 * b) / 1.5;
+    return mix(VFOG_SHAFT_RAY_FLOOR, 1.0, n);
+}
+
+// The ray falloff at an aspect-corrected distance in screen heights, as vfog_shaft_ray_falloff in vfog_shaft_math.h.
+float shaft_ray_falloff(float d) { return 1.0 - shaft_smoothstep(0.0, VFOG_SHAFT_RAY_REACH, d); }
+
+// The core fade, as vfog_shaft_ray_core in vfog_shaft_math.h: no light on the disc, full just outside it.
+float shaft_ray_core(float d) { return shaft_smoothstep(VFOG_SHAFT_RAY_CORE_INNER, VFOG_SHAFT_RAY_CORE_OUTER, d); }
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_shaft);
+    if (pix.x >= size.x || pix.y >= size.y) return;
+    vec2 texel = (vec2(pix) + 0.5) / vec2(size);
+    vec2 sun = pc.p.xy;
+    float jitter = shaft_ign(vec2(pix));
+    float sum = 0.0;
+    float weight = 1.0;
+    for (int i = 0; i < VFOG_SHAFT_SAMPLES; ++i) {
+        float t = (float(i) + jitter) / float(VFOG_SHAFT_SAMPLES);
+        vec2 uv = sun + (texel - sun) * t * VFOG_SHAFT_LENGTH;
+        float stored = texture(u_depth, uv).r;
+        sum += shaft_source(stored) * weight;
+        weight *= VFOG_SHAFT_DECAY;
+    }
+    // The stylized ray pattern from the unclamped sun position: theta around the sun, d in screen heights.
+    vec2 delta = texel - pc.sun.xy;
+    vec2 sd = vec2(delta.x * pc.p.w, delta.y);
+    float d = length(sd);
+    float theta = atan(sd.y, sd.x);
+    if (theta < 0.0) theta += VFOG_SHAFT_TWO_PI;
+    float pattern = shaft_ray(theta) * shaft_ray_falloff(d) * shaft_ray_core(d);
+    float shaft = sum * pc.p.z * pattern;
+    imageStore(u_shaft, pix, vec4(shaft, 0.0, 0.0, 1.0));
+}

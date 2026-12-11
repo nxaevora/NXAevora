@@ -36,6 +36,14 @@ static void test_lit_program(void) {
     assert(vfog_lit_program(UINT64_C(0xa3ad6feda202b5fa)) == 0);
 }
 
+/* The sky program hash passes; 0, a lit hash and one bit off fail. */
+static void test_sky_program(void) {
+    assert(vfog_sky_program(UINT64_C(0xa3ad6feda202b5fa)) == 1);
+    assert(vfog_sky_program(0) == 0);
+    assert(vfog_sky_program(VFOG_LIT_HASH_A) == 0);
+    assert(vfog_sky_program(UINT64_C(0xa3ad6feda202b5fb)) == 0);
+}
+
 /* The capture needs 2400 bytes and the mute 1040: one byte less is refused. Bank 4 needs 320 and bank 1 needs 36. */
 static void test_banks(void) {
     assert(vfog_bank3_capture_ok(2399u) == 0);
@@ -368,41 +376,48 @@ static void test_shaft_emission(void) {
     vfog_shaft_emission(NULL, 1.0f, 1.0f, out);
     vfog_shaft_emission(s, 1.0f, 1.0f, NULL);
 }
-/* With the shaft medium 0 the value is vfog_haze_voxel's exactly. With sigma_f = 0.02 and sigma_h = 0.01 the shaft
-   adds to E. The largest E for density 0.03, strength 2, g1 0.95 and phase at 0 degrees is 0.03 * 2 * 1 (the red sun)
-   * phase, where phase = 0.75 * HG(0.95) + 0.25 * HG(0.1) = 46.5798, so E.red = 2.79479 and finite, below 65504. */
+/* With the shaft medium 0 the value is vfog_haze_voxel's exactly, and the extinction is sigma_f + sigma_h. A sigma_s
+   above 0 adds to the extinction only, not to the emission. The largest E for density 0.03, strength 2, g1 0.95 and
+   phase at 0 degrees is 0.03 * 2 * 1 (the red sun) * phase, where phase = 0.75 * HG(0.95) + 0.25 * HG(0.1) = 46.5798,
+   so E.red = 2.79479 and finite, below 65504. */
 static void test_shaft_voxel(void) {
     const float c[3] = {0.2f, 0.4f, 0.6f};
     const float s[3] = {1.0f, 0.5f, 0.25f};
     const float zero[3] = {0.0f, 0.0f, 0.0f};
     float want[4], got[4];
     vfog_haze_voxel(c, s, 0.02f, 0.0f, want);
-    vfog_shaft_voxel(c, s, zero, 0.02f, 0.0f, got);
+    vfog_shaft_voxel(c, s, zero, 0.02f, 0.0f, 0.0f, got);
     for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
     vfog_haze_voxel(c, s, 0.02f, 0.01f, want);
-    vfog_shaft_voxel(c, s, zero, 0.02f, 0.01f, got);
+    vfog_shaft_voxel(c, s, zero, 0.02f, 0.01f, 0.0f, got);
     for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
-    vfog_shaft_voxel(c, s, NULL, 0.02f, 0.01f, got);
+    vfog_shaft_voxel(c, s, NULL, 0.02f, 0.01f, 0.0f, got);
     for (int i = 0; i < 4; ++i) assert(got[i] == want[i]);
     const float shaft[3] = {0.5f, 0.25f, 0.125f};
-    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, got);
+    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, 0.0f, got);
     assert(close_to(got[0], 0.034f + shaft[0]));
     assert(close_to(got[1], 0.023f + shaft[1]));
     assert(close_to(got[2], 0.0195f + shaft[2]));
     assert(close_to(got[3], 0.03f));
+    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, 0.015f, got);
+    assert(close_to(got[0], 0.034f + shaft[0]));
+    assert(close_to(got[1], 0.023f + shaft[1]));
+    assert(close_to(got[2], 0.0195f + shaft[2]));
+    assert(close_to(got[3], 0.045f));
     const float g1 = 0.95f, g2 = 0.1f;
     const float hg1 = (1.0f + g1) / (4.0f * VFOG_PI * (1.0f - g1) * (1.0f - g1));
     const float hg2 = (1.0f + g2) / (4.0f * VFOG_PI * (1.0f - g2) * (1.0f - g2));
     const float phase_at_0 = 0.75f * hg1 + 0.25f * hg2;
     const float largest[3] = {0.03f * 2.0f * 1.0f * phase_at_0, 0.0f, 0.0f};
-    vfog_shaft_voxel(zero, zero, largest, 0.0f, 0.0f, got);
+    vfog_shaft_voxel(zero, zero, largest, 0.0f, 0.0f, 0.0f, got);
     assert(close_to(got[0], largest[0]));
     assert(got[3] == 0.0f);
     assert(isfinite(got[0]) && got[0] < 65504.0f);
-    vfog_shaft_voxel(NULL, s, shaft, 0.02f, 0.01f, got);
-    vfog_shaft_voxel(c, NULL, shaft, 0.02f, 0.01f, got);
-    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, NULL);
+    vfog_shaft_voxel(NULL, s, shaft, 0.02f, 0.01f, 0.015f, got);
+    vfog_shaft_voxel(c, NULL, shaft, 0.02f, 0.01f, 0.015f, got);
+    vfog_shaft_voxel(c, s, shaft, 0.02f, 0.01f, 0.015f, NULL);
 }
+
 /* The debug view: 0 to 4 stay, and a value out of 0 to 4 gives 0. */
 static void test_debug_mode(void) {
     assert(vfog_debug_mode(0) == 0);
@@ -414,13 +429,14 @@ static void test_debug_mode(void) {
     assert(vfog_debug_mode(5) == 0);
 }
 
-/* The light debug view of the setting, held to [0, 2]: -1 and 3 clamp, and 0, 1 and 2 stay. */
+/* The light debug view of the setting, held to [0, 3]: -1 and 4 clamp, and 0, 1, 2 and 3 stay. */
 static void test_light_debug(void) {
     assert(vfog_light_debug(-1) == 0);
     assert(vfog_light_debug(0) == 0);
     assert(vfog_light_debug(1) == 1);
     assert(vfog_light_debug(2) == 2);
-    assert(vfog_light_debug(3) == VFOG_LIGHT_DEBUG_MAX);
+    assert(vfog_light_debug(3) == 3);
+    assert(vfog_light_debug(4) == VFOG_LIGHT_DEBUG_MAX);
 }
 
 /* The slices: d(0) = near, d(64) = far, d strictly grows; the round trip s(d(s)) = s for 0, 17, 63.5 and 64; s(d)
@@ -830,6 +846,7 @@ static void test_tint(void) {
 
 int main(void) {
     test_lit_program();
+    test_sky_program();
     test_banks();
     test_shadow_program();
     test_cascade_index();

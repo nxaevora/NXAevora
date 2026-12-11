@@ -141,8 +141,8 @@ static const IniOpt VISUALS[] = {
      "Off|On", 0, 0, 0, "Volumetric fog"},
     {"volumetric_light_anisotropy", "0.6", "the sun light anisotropy", INI_FLOAT, 0, &g_volumetric_light_anisotropy, 0.0,
      0.95, NULL, "Volumetric light anisotropy", NULL, 0, 0, 0, "Volumetric fog"},
-    {"volumetric_light_debug_view", "0", "the light debug view", INI_INT, 0, &g_volumetric_light_debug_view, 0, 2, NULL,
-     "Volumetric light debug view", "Off|Sun only|Sun shadow", 0, 0, 0, "Volumetric fog"},
+    {"volumetric_light_debug_view", "0", "the light debug view", INI_INT, 0, &g_volumetric_light_debug_view, 0, 3, NULL,
+     "Volumetric light debug view", "Off|Sun only|Sun shadow|Shafts", 0, 0, 0, "Volumetric fog"},
     {"volumetric_light_shadow", "1",
      "The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows setting on.",
      INI_INT, 0, &g_volumetric_light_shadow, 0, 1, NULL, "Volumetric light shadow", "Off|On", 0, 0, 0,
@@ -325,7 +325,8 @@ int main(void) {
               r.lo == 0.0 && r.hi == 0.95,
           "the volumetric light anisotropy row");
     check(row_of("Visuals", "volumetric_light_debug_view", &r) && r.type == IMGUI_SETTING_INT && r.has_words &&
-              r.ivalue == 0 && r.lo == 0 && r.hi == 2,
+              r.ivalue == 0 && r.lo == 0 && r.hi == 3 && r.words != NULL &&
+              !strcmp(r.words, "Off|Sun only|Sun shadow|Shafts"),
           "the volumetric light debug view row");
     check(row_of("Visuals", "volumetric_light_shadow", &r) && r.type == IMGUI_SETTING_INT && r.has_words &&
               r.ivalue == 1 && r.lo == 0 && r.hi == 1,

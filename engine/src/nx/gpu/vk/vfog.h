@@ -19,6 +19,10 @@ extern const u32 vfog_inject_spv[];
 extern const u64 vfog_inject_spv_size;
 extern const u32 vfog_integrate_spv[];
 extern const u64 vfog_integrate_spv_size;
+extern const u32 vfog_shaft_spv[];
+extern const u64 vfog_shaft_spv_size;
+extern const u32 vfog_shaft_apply_spv[];
+extern const u64 vfog_shaft_apply_spv_size;
 
 /* 1 when the setting runs the pass this frame and no make step failed for the run. */
 int vk_vfog_on(void);

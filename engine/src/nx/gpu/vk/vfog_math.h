@@ -16,6 +16,9 @@
 #define VFOG_LIT_HASH_C UINT64_C(0xe02c1a109a77fac4)
 #define VFOG_LIT_HASH_D UINT64_C(0xf4d83b716644640f)
 
+/* The fragment program of the game's sky draw, from the caller's decision. */
+#define VFOG_SKY_HASH UINT64_C(0xa3ad6feda202b5fa)
+
 /* The first fragment programs of the game's sun shadow passes, from the board: D32 maps before the lit draws. */
 #define VFOG_SHADOW_HASH_A UINT64_C(0xB75440CCA42D33F5)
 #define VFOG_SHADOW_HASH_B UINT64_C(0x815803708190E019)
@@ -37,6 +40,10 @@
 #define VFOG_E64_OFFSET 1024u      /* bank 3 element 64: x, y distance ramp; z, w height ramp */
 #define VFOG_E121_OFFSET 1936u     /* bank 3 element 121: probe only */
 #define VFOG_SUN_DIR_OFFSET 1168u  /* bank 3 element 73: the sun direction, 3 floats */
+#define VFOG_SKY_DISC_DIR_OFFSET 0x4E0u /* sky vertex program, vertex bank 3: world direction, points from the sun */
+/* The least vertex bank 3 size the sky capture accepts: the end of the disc direction +0x4E0..+0x4EB.
+   Below it the read is refused. */
+#define VFOG_SKY_BANK3_MIN 0x4ECu
 #define VFOG_SUN_COLOUR_OFFSET 2384u
 #define VFOG_SUN_INTENSITY_OFFSET 2396u
 #define VFOG_E19_OFFSET 304u       /* bank 4 element 19: xyz reference point */
@@ -94,11 +101,12 @@
 /* The light debug view's Sun shadow: the cascade visibility in red and the HG phase in green, a value of the light
    debug setting, not of the fog debug setting. */
 #define VFOG_DEBUG_SUN_SHADOW 5
-/* The light debug setting: 0 Off, 1 Sun only, 2 Sun shadow, and its largest value. */
+/* The light debug setting: 0 Off, 1 Sun only, 2 Sun shadow, 3 Shafts, and its largest value. */
 #define VFOG_LIGHT_DEBUG_OFF 0
 #define VFOG_LIGHT_DEBUG_SUN_ONLY 1
 #define VFOG_LIGHT_DEBUG_SUN_SHADOW 2
-#define VFOG_LIGHT_DEBUG_MAX VFOG_LIGHT_DEBUG_SUN_SHADOW
+#define VFOG_LIGHT_DEBUG_SHAFTS 3
+#define VFOG_LIGHT_DEBUG_MAX VFOG_LIGHT_DEBUG_SHAFTS
 
 /* The noise drift in noise units per second, the time wrap of the offset and the jitter cycle. */
 #define VFOG_NOISE_WRAP_SECONDS 3600.0
@@ -131,6 +139,9 @@ static inline int vfog_lit_program(uint64_t hash) {
     return hash == VFOG_LIT_HASH_A || hash == VFOG_LIT_HASH_B || hash == VFOG_LIT_HASH_C ||
            hash == VFOG_LIT_HASH_D;
 }
+
+/* 1 when the hash is the sky draw's program: gradient, sun disc and clouds on one full-screen triangle. */
+static inline int vfog_sky_program(uint64_t hash) { return hash == VFOG_SKY_HASH; }
 
 /* 1 when the hash is a first fragment program of the game's sun shadow passes. */
 static inline int vfog_shadow_program(uint64_t hash) {
@@ -200,7 +211,7 @@ static inline float vfog_slice_sigma(float k0, float k1, float len, float densit
 /* The debug view: the value 0 to 4, else 0. */
 static inline int vfog_debug_mode(int value) { return value >= 0 && value <= VFOG_DEBUG_FOG_ONLY ? value : 0; }
 
-/* The light debug view of the setting, held to [0, VFOG_LIGHT_DEBUG_MAX]: 0 Off, 1 Sun only, 2 Sun shadow. */
+/* The light debug view of the setting, held to [0, VFOG_LIGHT_DEBUG_MAX]: 0 Off, 1 Sun only, 2 Sun shadow, 3 Shafts. */
 static inline int vfog_light_debug(int value) {
     return value < 0 ? VFOG_LIGHT_DEBUG_OFF : (value > VFOG_LIGHT_DEBUG_MAX ? VFOG_LIGHT_DEBUG_MAX : value);
 }
@@ -558,13 +569,14 @@ static inline void vfog_haze_voxel(const float c[3], const float s[3], float sig
 }
 
 /* The stored froxel value vec4(emission, sigma) with the shaft medium: the fog and haze emission adds the shaft
-   emission, and the extinction is sigma_f + sigma_h. A NULL shaft pointer adds nothing; a NULL c, s or out changes
-   nothing. The shader copy is shaft_voxel in vfog_inject.comp. */
+   emission, and the extinction is sigma_f + sigma_h + sigma_s, because the shaft medium scatters and so attenuates too.
+   A zero sigma_s gives the old result. A NULL shaft pointer adds nothing; a NULL c, s or out changes nothing. The
+   shader copy is shaft_voxel in vfog_inject.comp. */
 static inline void vfog_shaft_voxel(const float c[3], const float s[3], const float shaft[3], float sigma_f,
-                                    float sigma_h, float out[4]) {
+                                    float sigma_h, float sigma_s, float out[4]) {
     if (!c || !s || !out) return;
     for (int i = 0; i < 3; ++i) out[i] = sigma_f * (c[i] + s[i]) + sigma_h * s[i] + (shaft ? shaft[i] : 0.0f);
-    out[3] = sigma_f + sigma_h;
+    out[3] = sigma_f + sigma_h + sigma_s;
 }
 
 /* The base-2 radical inverse of (frame % VFOG_JITTER_FRAMES) + 1: frames 0, 1, 2, 3 give 0.5, 0.25, 0.75, 0.125. */
