@@ -169,7 +169,7 @@ const char* const kLicenseTitle = "License";
 const char* const kNoticesTitle = "Third-party notices";
 const char* const kGameTitle = "Game";
 const char* const kLicenseText =
-    "GPL-3.0-or-later. Not affiliated with Nintendo, The Pokémon Company or Game Freak. You need your own copy of the "
+    "GPL-3.0-or-later. Unofficial project, not affiliated with the makers of the game. You need your own copy of the "
     "game.";
 
 // The notices' card is closed at the start, and after the engine menu's context is made again.
