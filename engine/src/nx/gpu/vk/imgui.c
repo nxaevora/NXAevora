@@ -159,7 +159,7 @@ static void keyboard_answer(const ImguiKeyboard* k) {
     ui_unlock();
 }
 
-/* ---- the engine menu's offscreen layer: the panel fades as one picture (docs/dev/ui/engine-menu.md) ---- */
+/* ---- the engine menu's offscreen layer: the panel fades as one picture (docs/dev/engine/engine-menu.md) ---- */
 static VkImage g_menu_img;
 static VmaAllocation g_menu_mem;
 static VkImageView g_menu_view;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* The engine menu shell (docs/dev/ui/engine-menu.md): the open state, the rule that picks the menu of a run, the
+/* The engine menu shell (docs/dev/engine/engine-menu.md): the open state, the rule that picks the menu of a run, the
    gamepad and finger mapping and the MD3 panel. The state is one atomic: the main thread opens and closes it, the
    frame thread closes it for the ImGui close gestures and at the end of the fade, and the GPU thread reads it. */
 #ifndef SNX_ENGINE_MENU_H

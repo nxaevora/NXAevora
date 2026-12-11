@@ -26,6 +26,8 @@ The keyboard-controlled SDL3 start menu and its file drops were removed. The com
 
 ## Commands
 
+The command line is specified in [cli.md](../../docs/dev/engine/cli.md).
+
 The first argument selects the command:
 
 | Command | Job | Old form |
@@ -322,6 +324,8 @@ With `--outdir games` as above (without it, see [Folders](#folders)):
 
 ## Exit codes
 
+The exit codes are specified in [cli.md](../../docs/dev/engine/cli.md#exit-codes).
+
 The program returns one of these codes, the same for a driver stage and the runtime. A launcher acts on the code and
 reads the text on stderr.
 
@@ -347,6 +351,8 @@ state folder ([Folders](#folders)) and shows no dialog; after the renderer runs 
 new UI replaces it. A usage error before the log file exists goes to stderr only.
 
 ## Progress stream
+
+The progress stream is specified in [cli.md](../../docs/dev/engine/cli.md#the-progress-stream).
 
 `recompile` and `run` take `--progress=jsonl` before `--`:
 
@@ -640,7 +646,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `ldn` | `lan` | Local wireless. `lan` is over the LAN with ldn_mitm's protocol, with another NXAevora Engine, a Ryujinx or a console running ldn_mitm: with `network=1` the console is the computer's address, with `0` it is `127.0.0.N`, one per NXAevora Engine on the machine, so two of them play together through loopback. `room` is through the Eden room `room` names, with the Edens and NXAevora Engine copies in it. `off` is local wireless disabled, as the game hears it. Another word stops the game |
 | `room` | empty | The Eden room `ldn=room` joins at start: `host` or `host:port` (`24872` without one); empty with `ldn=room`, or with a space in it, stops the game. The console is there as the user playing, by its nickname ([Users](#users)), at the address the room gives it (`192.168.x.y`), which nifm gives the game too, and the game's datagrams go through the room. A room with a password takes it from `users/online.ini` ([Folders](#folders)), a file only you may read (`chmod 600`, not checked on Windows) that holds `room_password=...` alone: another key or a section stops the game. A room that refuses stops the game and says why |
 | `user` | `1` | The console's user the game plays as, `1` to `8`, as [Users](#users) lists them. A number with no user stops the game |
-| `input_mode` | `0` | Which input the game and the engine menu take: `0` Auto, `1` Keyboard and mouse, `2` Controller. Auto picks Controller when a gamepad has a player slot at the start, and Keyboard and mouse otherwise. The rules are in [Input mode](../../docs/dev/ui/engine-menu.md#input-mode) |
+| `input_mode` | `0` | Which input the game and the engine menu take: `0` Auto, `1` Keyboard and mouse, `2` Controller. Auto picks Controller when a gamepad has a player slot at the start, and Keyboard and mouse otherwise. The rules are in [Input mode](../../docs/dev/engine/engine-menu.md#input-mode) |
 | `touch` | `2` | The game's touch screen: `2` fingers and the mouse's left button, `1` fingers, `0` off |
 | `controls` | `0` | The [on-screen controls](#on-screen-controls) shown |
 | `controls_snap`, `controls_scale`, `controls_opacity`, `controls_rel_center`, `controls_dpad_slide`, `controls_haptics` | `0`, `50`, `100`, `1`, `1`, `1` | As [On-screen controls](#on-screen-controls) describes them. `controls_scale` runs from `0` to `100` for 50% to 150% |
@@ -685,7 +691,7 @@ button it sends, as `south:B east:A lt:ZL`; the ones it leaves out send the butt
 zone in `gamepad_deadzone` and the game's vibration as strong as `gamepad_rumble` (both in percent), and with
 `gamepad_background=1` still play while the window is not focused. The Controllers page of the engine menu sets these
 for all players. The engine menu opens with F2, or with the Guide button of a gamepad
-([Open and close](../../docs/dev/ui/engine-menu.md#2-open-and-close)). Its *Player* dropdown picks *All players* or one
+([Open and close](../../docs/dev/engine/engine-menu.md#2-open-and-close)). Its *Player* dropdown picks *All players* or one
 player. For one player, the page sets that player's own *Swap A and B*, *Rumble source* and *Rumble*, and the player's
 own button map. A player's own map goes over the map of all players, and *Use the All map* deletes it. Each connected
 gamepad uses its own player slot, up to eight.
@@ -758,7 +764,7 @@ the line, and Esc cancels. A tap on the dialog's OK or Cancel does the same. Sho
 the line needs at least that many characters, and the dialog stays open. The menu (Home, F2) opens over the dialog,
 and `swkbd_text` answers in its place. With no window to show it in (`-H`), the game's text is the answer, or the
 nickname of the user playing when the game gives none, and the log says which. The mode rules are in [Input
-mode](../../docs/dev/ui/engine-menu.md#input-mode).
+mode](../../docs/dev/engine/engine-menu.md#input-mode).
 
 ### On-screen controls
 
@@ -783,7 +789,7 @@ Scripts/disasm/shaders: [DEVELOPMENT](DEVELOPMENT.md).
 
 ## Anti-aliasing and upscaling (Arceus)
 
-Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler and Upscaling quality. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/ui/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
+Temporal anti-aliasing (TAA) and the upscalers are experimental, and they work in Pokemon Legends: Arceus only. The Graphics page of the engine menu has rows for them: Anti-aliasing (its TAA value), Upscaler and Upscaling quality. The Upscaler row shows only when Anti-aliasing is TAA, and the Upscaling quality row shows only then and when the Upscaler is not Off. You can use the rows instead of the environment variables below. The rows apply at the next start. An environment variable that is set wins over its row for each switch, so set the variables before you start the game if you use them. [engine-menu.md](../../docs/dev/engine/engine-menu.md#display-visuals-graphics-and-performance-pages) describes the rows.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |

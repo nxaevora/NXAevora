@@ -46,39 +46,11 @@ The recompiler has its own document: [aot-recompiler.md](aot-recompiler.md).
 
 ### Commands
 
-`snx_command_translate` in `engine/src/nx/runtime/command.c` maps the first word to the old option form:
-
-| Command | Translation |
-| --- | --- |
-| `recompile ...` | `-r ...` |
-| `run PROGRAM ...` | Removes the word `run`. Keeps the program and its settings. |
-| `settings list` | `--settings` |
-| `settings list --scope=recompile` | `--settings=recompile` |
-| `settings schema`, `settings get`, `settings set`, `settings check` | Run by `engine/src/nx/runtime/settings_cli.c`. |
-| `logs export`, `cache clean` | Run by `engine/src/nx/runtime/maintenance_cli.c`; they share their `--game` checks with `settings get` and `settings set` (`snx_cli_game_require`). |
-
-`--help` must come alone. Any other argument gives exit code 2.
-
-`recompile` and `run` also take `--progress=jsonl` (`common/utilities/progress.c`). Then stdout carries only JSON Lines and the human text goes to stderr.
+The first argument selects the command: `recompile`, `run`, `settings`, `logs` or `cache`. The old option forms stay as aliases, and `--help` prints the usage of each command. The commands, their options, the `--game=PATH` checks and the progress stream are described in [cli.md](cli.md).
 
 ### Exit codes
 
-`engine/src/common/utilities/exit_codes.h` defines the codes. A child stage uses the same table, and the driver passes its code on unchanged.
-
-| Code | Name | Meaning |
-| --- | --- | --- |
-| 0 | `SNX_EXIT_OK` | Success, a normal game end or a window close. |
-| 1 | `SNX_EXIT_INTERNAL` | An internal error, a bug or out of memory. |
-| 2 | `SNX_EXIT_USAGE` | Wrong usage, an unknown option or command, or a bad argument count. |
-| 3 | `SNX_EXIT_GAME_FILES` | Game files missing or wrong: the input, `exefs/main`, the NPDM or the RomFS. |
-| 4 | `SNX_EXIT_RECOMPILE` | The recompile failed: compile, link, staging or build. |
-| 5 | `SNX_EXIT_START` | The start failed before the window. |
-| 6 | `SNX_EXIT_CRASH` | A crash of the game: a fatal, a crash report or an unhandled exception. |
-| 7 | `SNX_EXIT_SETTING` | A setting value was refused by `settings set` or `settings check`. |
-| 8 | `SNX_EXIT_GAME_CODE` | The game ended with a nonzero code. |
-| 130 | `SNX_EXIT_INTERRUPT` | Stopped by the user with Ctrl+C. |
-
-On POSIX, a driver stage that cannot be prepared exits 126 and one that cannot be started exits 127. These two are stage conventions, not values in `exit_codes.h`.
+Each command returns one code from the table in `engine/src/common/utilities/exit_codes.h`. Code 0 is success, 2 is wrong usage, 3 is a game file that is missing or wrong, 6 is a crash of the game, and 130 is an interrupt by the user. The full table, with the meaning of each code, is in [cli.md](cli.md#exit-codes).
 
 ### The settings file
 
@@ -114,17 +86,19 @@ The game's `.ini` holds the settings of the runtime only. The Arceus timing swit
 
 ### The NXAevora changes by area
 
-`docs/build/runtime-changes.md` has 106 rows. The areas do not overlap:
+`docs/build/runtime-changes.md` has 178 rows. Each row is in one area, so the areas do not overlap, and the counts add up to 178:
 
 | Area | Rows | Main items |
 | --- | --- | --- |
-| Arceus timing | 36 | Elapsed-time clocks, physics and navigation steps, world timers, movement, battle and script ticks. |
-| NVN | 38 | The native NVN layer, object records, command lists, replay, fences and the selftest. |
-| Vulkan renderer and game graphics | 6 | FXAA, scaling, SMAA and scaled texture fetches. |
-| In-game UI | 8 | The Dear ImGui windows and the display settings. |
+| Arceus timing | 46 | Elapsed-time clocks, physics and navigation steps, world timers, movement, battle and script ticks, the performance switches, and the Discord presence. |
+| NVN | 39 | The native NVN layer, object records, command lists, replay, fences, the selftest and the layout of the NVN files. |
+| Vulkan renderer and game graphics | 30 | FXAA, SMAA, scaling, TAA and its probes, the upscalers (FSR, XeSS and DLSS), ambient occlusion, foliage light, colour grade, volumetric fog and light, and the Vulkan helpers. |
+| In-game UI | 30 | The engine menu on Dear ImGui and MD3 widgets, its pages and dialogs, the crash page and the message box, the About page, the removal of the start GUI and of the old menu, and the performance overlay. |
 | Input | 3 | Native mouse input and the keyboard map. |
-| Recompiler and core | 2 | The 64-bit global add and the 256-key `.ini` store. |
-| Removals, naming, docs and CLI | 13 | The three removals above, the engine names, the CLI subcommands and the decrypted-folder docs. |
+| Recompiler and core | 10 | The 64-bit global add, the 256-key `.ini` store, the loader worker pool, and the build and helper clean-ups. |
+| Removals, naming, docs and CLI | 20 | The removal of the guest drivers, the frontends and the dump input, the engine names, the CLI commands, the exit codes, and the decrypted-folder docs. |
+
+The rows were counted by one method. Each row is a row of the table in `runtime-changes.md`, with its first cell as its key, and each key was put in one area by its prefix and its subject. The sum of the areas is 178 rows, and each key is in one area only.
 
 ### Build and test
 
@@ -141,10 +115,25 @@ Each engine change gets a row in [runtime-changes.md](../../build/runtime-change
 - The Arceus timing layer supports only the `main` module of build 1.1.1. Another build is refused with one log line and installs nothing.
 - The input is a decrypted folder. An encrypted dump is refused.
 - The recompiler has no interpreter. A guest pc that neither the AOT module nor the JIT can run ends the game.
+- The in-game UI is the engine menu, made with Dear ImGui and Material Design 3 (MD3) widgets, and it is the only in-game UI. The start GUI is removed, so the engine has no start screen. The engine shows a crash page for a guest fault or a service fatal, and a message box for a Windows host exception.
+- The command line is the only start path until the launcher is finished in phase 11. See [cli.md](cli.md).
 
-## The four engine documents
+## The engine documents
 
-- [overview.md](overview.md): this document.
+These are the documents of `docs/dev/engine/`, in the order of [docs/README.md](../../README.md).
+
+- [overview.md](overview.md): what NXAevora Engine is, the program flow, the commands, the settings, the folder map and the build.
+- [cli.md](cli.md): the command line: the commands, the old flags, the `--game=PATH` checks, the exit codes and the progress stream.
 - [aot-recompiler.md](aot-recompiler.md): the input, the stages, the output, the dispatch table, the JIT fallback and the hints.
 - [nvn-vulkan.md](nvn-vulkan.md): the two NVN paths, the host objects, the command lists, the frame job, the replay and the shaders.
 - [arceus-timing.md](arceus-timing.md): the elapsed-time clocks of the game and the hook groups that follow the frame step.
+- [motion-vector.md](motion-vector.md): the base motion-vector stage: the scene and camera matrices, the camera and object vectors, the links, the scene rectangle, the projection and the GPU time.
+- [temporal-anti-aliasing.md](temporal-anti-aliasing.md): the temporal anti-aliasing pass (`taa`), with the jitter, the resolve, the options, the views and the viewport gate.
+- [ai-upscaling.md](ai-upscaling.md): the upscaler step (FSR, XeSS and DLSS), with the contract, the hand-over, the device needs and the self-test.
+- [ambient-occlusion.md](ambient-occlusion.md): the ambient occlusion pass (XeGTAO), with the settings, the passes, the fog fade and the G-buffer normal.
+- [foliage-light.md](foliage-light.md): the foliage light pass, with the settings, the pixel selection, the sun visibility, the debug views and the open points.
+- [color-grading.md](color-grading.md): the colour grade of the game's look, with the Visuals settings, the correction, the look matrix and the open points.
+- [volumetric-fog.md](volumetric-fog.md): the volumetric fog pass, stage 1, with the settings, the capture and the mute, the froxel passes, the debug views and the open points.
+- [volumetric-light.md](volumetric-light.md): the volumetric light, stage 2 of the fog pass: the sun light, the haze, the shaft medium, the radial sun shafts, the debug views and the open points.
+- [arceus-pass-census.md](arceus-pass-census.md): the read-only frame pass census and its log lines.
+- [engine-menu.md](engine-menu.md): the design of the engine menu (the in-game UI base, the frame, the theme, the components, the motion and the migration).

@@ -3,7 +3,7 @@
 
 # Phase 7.5: NXAevora Engine, the CLI and the new UI
 
-Status (2026-11-26): the UI base is Dear ImGui 1.93.0 with its own MD3-style widgets. RmlUi was dropped, and Dear ImGui is not replaced. The current design is in [engine-menu.md](../../dev/ui/engine-menu.md).
+Status (2026-11-26): the UI base is Dear ImGui 1.93.0 with its own MD3-style widgets. RmlUi was dropped, and Dear ImGui is not replaced. The current design is in [engine-menu.md](../../dev/engine/engine-menu.md).
 
 Status: plan only. No code is changed, no file is moved and no dependency is added yet. The roadmap entry is
 `ROADMAP.md`, "Phase 7.5". This file holds the details. It replaces the plan of the Dear ImGui windows

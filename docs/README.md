@@ -18,6 +18,7 @@ These documents tell how the engine works now. They come from the code. The stat
 ### engine
 
 - [overview.md](dev/engine/overview.md): what NXAevora Engine is, the program flow, the commands, the settings, the folder map and the build.
+- [cli.md](dev/engine/cli.md): the command line: the commands, the old flags, the `--game=PATH` checks, the exit codes and the progress stream.
 - [aot-recompiler.md](dev/engine/aot-recompiler.md): the input, the stages, the output, the dispatch table, the JIT fallback and the hints.
 - [nvn-vulkan.md](dev/engine/nvn-vulkan.md): the two NVN paths, the host objects, the command lists, the frame job, the replay and the shaders.
 - [arceus-timing.md](dev/engine/arceus-timing.md): the elapsed-time clocks of the game and the hook groups that follow the frame step.
@@ -28,11 +29,9 @@ These documents tell how the engine works now. They come from the code. The stat
 - [foliage-light.md](dev/engine/foliage-light.md): the foliage light pass, with the settings, the pixel selection, the sun visibility, the debug views and the open points.
 - [color-grading.md](dev/engine/color-grading.md): the colour grade of the game's look, with the Visuals settings, the correction, the look matrix and the open points.
 - [volumetric-fog.md](dev/engine/volumetric-fog.md): the volumetric fog pass, stage 1, with the settings, the capture and the mute, the froxel passes, the debug views and the open points.
+- [volumetric-light.md](dev/engine/volumetric-light.md): the volumetric light, stage 2 of the fog pass: the sun light, the haze, the shaft medium, the radial sun shafts, the debug views and the open points.
 - [arceus-pass-census.md](dev/engine/arceus-pass-census.md): the read-only frame pass census and its log lines.
-
-### ui
-
-- [engine-menu.md](dev/ui/engine-menu.md): the design of the engine menu (the in-game UI base, the frame, the theme, the components, the motion and the migration).
+- [engine-menu.md](dev/engine/engine-menu.md): the design of the engine menu (the in-game UI base, the frame, the theme, the components, the motion and the migration).
 
 The launcher specification comes later.
 

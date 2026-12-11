@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the NXAevora contributors
-"""Makes the icon subset font of the engine menu (docs/dev/ui/engine-menu.md).
+"""Makes the icon subset font of the engine menu (docs/dev/engine/engine-menu.md).
 
     tools/subset_icon_font.py <output font> --cache <folder>
 

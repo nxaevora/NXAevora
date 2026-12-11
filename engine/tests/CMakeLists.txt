@@ -579,7 +579,7 @@ add_executable(snx-test-imgui-text imgui_text.c "${PROJECT_SOURCE_DIR}/src/nx/gp
 snx_test_target(snx-test-imgui-text 11)
 add_test(NAME imgui_text COMMAND snx-test-imgui-text)
 
-# The MD3 core of the engine menu (docs/dev/ui/engine-menu.md): the palette, the eased curves and the UI scale have no
+# The MD3 core of the engine menu (docs/dev/engine/engine-menu.md): the palette, the eased curves and the UI scale have no
 # ImGui, so each test links its module alone. The motion test builds md3_motion.cpp without its ImGui part.
 add_executable(snx-test-md3-palette md3_palette.cpp "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_palette.cpp")
 set_target_properties(snx-test-md3-palette PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
