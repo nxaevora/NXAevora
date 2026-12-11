@@ -1,26 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 // The volumetric fog, fourth unit: one invocation per froxel column writes the density volume. Each slice's distance is
-// near * (far / near)^(s / N) at the jittered slice depth s + j; the voxel is vec4(C.rgb, sigma), with sigma from the
-// game's fog factor at the two ends of the slice, a height falloff and a world-space value noise moved by the host's
-// offset. The previous volume, sampled at the reprojected coordinate, is mixed in with the history keep. The rules are
-// vfog_math.h's.
+// near * (far / near)^(s / N) at the jittered slice depth s + j; the voxel is vec4(emission, sigma), from the
+// game fog's sigma and colour plus the sun's in-scattered light, a constant haze and a constant shaft medium that
+// scatter only the sun light. The sun phase is a two-lobe mix. Sigma is from the game's fog factor at the two ends of
+// the slice, a height falloff and a world-space value noise moved by the host's offset. The previous volume, sampled
+// at the reprojected coordinate, is mixed in with the history keep. The rules are vfog_math.h's.
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(set = 0, binding = 0) uniform VfogInject {
-    vec4 c;         // bank 3 element 63: rgb fog colour, a fog alpha
-    vec4 e64;       // bank 3 element 64: x, y distance ramp; z, w height ramp
-    vec4 e19;       // bank 4 element 19: xyz the reference point
-    mat4 m;         // bank 4 elements 12-15: the four columns of M
-    vec4 viewport;  // scene viewport x, y, width, height
-    vec4 settings;  // x: density, y: height falloff, z: the floor, w: 1 when the values are valid
-    vec4 offset;    // xyz the value noise offset
-    vec4 prev_e19;  // xyz the previous reference point, w the previous far
+layout(std140, set = 0, binding = 0) uniform VfogInject {
+    vec4 c;          // bank 3 element 63: rgb fog colour, a fog alpha
+    vec4 e64;        // bank 3 element 64: x, y distance ramp; z, w height ramp
+    vec4 e19;        // bank 4 element 19: xyz the reference point
+    mat4 m;          // bank 4 elements 12-15: the four columns of M
+    vec4 viewport;   // scene viewport x, y, width, height
+    vec4 settings;   // x: density, y: height falloff, z: the floor, w: 1 when the values are valid
+    vec4 offset;     // xyz the value noise offset
+    vec4 prev_e19;   // xyz the previous reference point, w the previous far
     mat4 prev_inv_m; // the inverse of the previous M
-    vec4 history;   // x: the jitter, y: 1 when the history is valid
+    vec4 history;    // x: the jitter, y: 1 when the history is valid
+    vec4 sun_dir;    // xyz the stored sun travel direction, w the anisotropy g
+    vec4 sun_colour; // rgb the sun colour, a the sun scale (strength * intensity, gated)
+    mat4 cascade_m[2]; // one world-to-clip matrix a cascade, the map's depth rule folded in
+    vec4 cascade_a;  // x: reach, y: count, z: split0, w: split1
+    vec4 cascade_b;  // x: split2, y: sign0, z: sign1, w: flags (bit i: cascade i has a map)
+    vec4 light_debug; // x: the light debug view: 0 Off, 1 Sun only, 2 Sun shadow
+    vec4 haze;        // x: the haze sigma, 0 when the light is off or the setting is 0
+    vec4 shaft;       // rgb the tinted sun colour of the shaft medium, a: its sigma, 0 when the light is off
 } fog;
 layout(set = 0, binding = 1, rgba16f) uniform image3D u_volume;
-layout(set = 0, binding = 2) uniform sampler3D u_history; // the previous density volume, rgb colour and a sigma
+layout(set = 0, binding = 2) uniform sampler3D u_history; // the previous density volume, rgb the emission and a sigma
+layout(set = 0, binding = 3) uniform sampler2D u_cascade0; // sun shadow map 0, the game's nearest depth
+layout(set = 0, binding = 4) uniform sampler2D u_cascade1; // sun shadow map 1
 
 const int GRID_X = 160;
 const int GRID_Y = 90;
@@ -33,6 +44,52 @@ const float K_MAX = 0.999;
 const float NOISE_AMOUNT = 0.3;
 const float NOISE_SCALE = 0.05;
 const float HISTORY_KEEP = 0.9;
+const float PI = 3.14159265358979323846;
+const float LIGHT_ANISOTROPY_MAX = 0.95;
+const float PHASE_WEIGHT = 0.75; // the forward lobe's weight, as VFOG_LIGHT_PHASE_WEIGHT in vfog_math.h
+const float PHASE_G2 = 0.1;      // the wide lobe's anisotropy, as VFOG_LIGHT_PHASE_G2 in vfog_math.h
+const float SHAFT_SHADOW_FLOOR = 0.1;     // as VFOG_SHAFT_SHADOW_FLOOR in vfog_math.h
+const float CASCADE_BIAS = 0.002; // the start depth bias, as VFOG_CASCADE_BIAS in vfog_math.h
+
+// The cascade of a ratio to the reach, as vfog_cascade_index in vfog_math.h: the number of the three splits that
+// the ratio is strictly greater than, held to count - 1.
+int cascade_index(float ratio, int count) {
+    if (isnan(ratio) || isinf(ratio)) return -1;
+    int index = 0;
+    if (ratio > fog.cascade_a.z) index++;
+    if (ratio > fog.cascade_a.w) index++;
+    if (ratio > fog.cascade_b.x) index++;
+    return min(index, count - 1);
+}
+
+// One cascade's visibility of a world point, as vfog_cascade_project and vfog_shadow_vis in vfog_math.h: 1 lit, 0
+// shadowed. A missing map, a rejected projection, a sign 0 or a disabled shadow gives 1.
+float cascade_vis(vec3 p) {
+    if (fog.cascade_b.w == 0.0) return 1.0;
+    float reach = fog.cascade_a.x;
+    int count = int(fog.cascade_a.y);
+    if (!(reach > 0.0) || isinf(reach) || isnan(reach) || count < 1) return 1.0;
+    float ratio = length(p - fog.e19.xyz) / reach;
+    int index = cascade_index(ratio, count);
+    if (index < 0 || index >= 2) return 1.0;
+    if ((int(fog.cascade_b.w) & (1 << index)) == 0) return 1.0;
+    // as vfog_cascade_project: the map's depth rule and viewport are folded into the matrix on the host, so clip.xy /
+    // clip.w is the map uv directly
+    vec4 clip = fog.cascade_m[index] * vec4(p, 1.0);
+    if (!(clip.w > 0.0)) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy;
+    if (!(uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)) return 1.0;
+    // the nearest texel, as the map holds the game's nearest depth
+    ivec2 size = index == 0 ? textureSize(u_cascade0, 0) : textureSize(u_cascade1, 0);
+    ivec2 texel = clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - 1);
+    float stored = index == 0 ? texelFetch(u_cascade0, texel, 0).r : texelFetch(u_cascade1, texel, 0).r;
+    float sgn = index == 0 ? fog.cascade_b.y : fog.cascade_b.z;
+    if (sgn == 0.0) return 1.0;
+    // as vfog_shadow_vis: a NaN or Inf depth or stored value is lit
+    if (isnan(ndc.z) || isinf(ndc.z) || isnan(stored) || isinf(stored)) return 1.0;
+    return sgn * (ndc.z - stored) <= CASCADE_BIAS ? 1.0 : 0.0;
+}
 
 // One 32-bit hash of a lattice point, as vfog_noise_hash.
 uint noise_hash(ivec3 p) {
@@ -84,6 +141,32 @@ float slice_sigma(float k0, float k1, float len, float density, float noise_fact
     return diff > 0.0 ? density * noise_factor * height_factor * diff / len : 0.0;
 }
 
+// The stored froxel value vec4(emission, sigma) with the shaft medium, as vfog_shaft_voxel in vfog_math.h: the fog
+// and haze emission adds the shaft emission, and the extinction is sigma_f + sigma_h + sigma_s, because the shaft medium
+// scatters and so attenuates too; a zero sigma_s gives the old result.
+vec4 shaft_voxel(vec3 c, vec3 s, vec3 shaft, float sigma_f, float sigma_h, float sigma_s) {
+    return vec4(sigma_f * (c + s) + sigma_h * s + shaft, sigma_f + sigma_h + sigma_s);
+}
+
+// The normalised Henyey-Greenstein phase, as vfog_hg in vfog_math.h: (1 - g * g) / (4 * pi * (1 + g * g - 2 * g * ct)^1.5).
+float hg(float cos_theta, float g) {
+    g = clamp(g, 0.0, LIGHT_ANISOTROPY_MAX);
+    float denom = 1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0);
+    return (1.0 - g * g) / (4.0 * PI * pow(denom, 1.5));
+}
+
+// The two-lobe sun phase, as vfog_phase2 in vfog_math.h: PHASE_WEIGHT * HG(ct, g1) + (1 - PHASE_WEIGHT) * HG(ct, PHASE_G2).
+float phase2(float cos_theta, float g1) {
+    return PHASE_WEIGHT * hg(cos_theta, g1) + (1.0 - PHASE_WEIGHT) * hg(cos_theta, PHASE_G2);
+}
+
+// The shaft medium's emission, as vfog_shaft_emission in vfog_math.h: s_shaft * sigma_s * (SHAFT_SHADOW_FLOOR +
+// (1 - SHAFT_SHADOW_FLOOR) * vis), with vis clamped to [0, 1].
+vec3 shaft_emission(vec3 s_shaft, float sigma_s, float vis) {
+    float v = vis >= 0.0 ? (vis > 1.0 ? 1.0 : vis) : 0.0;
+    return s_shaft * sigma_s * (SHAFT_SHADOW_FLOOR + (1.0 - SHAFT_SHADOW_FLOOR) * v);
+}
+
 // The previous texture coordinate of a world point p, as vfog_reproject in vfog_math.h: ndc = clip.xy / clip.w, the
 // slice from |p - prev_e19|, and uvw = (ndc * 0.5 + 0.5, slice / SLICES). 1 when inside, else 0.
 int reproject(vec3 p, out vec3 uvw) {
@@ -114,6 +197,14 @@ void main() {
         float len = length(v);
         if (len > 1e-9) dir = v / len;
     }
+    // The sun's in-scattered light at pc, as vfog_sun_cos, vfog_hg and vfog_light_voxel in vfog_math.h. The stored
+    // vector points in the light's travel direction, so its negative faces the sun; a zero length gives no light.
+    // The view direction is dir at every slice, so these terms do not change across the slice loop.
+    vec3 sun = fog.sun_dir.xyz;
+    float sun_len = length(sun);
+    vec3 to_sun = sun_len > 1e-9 ? -sun / sun_len : vec3(0.0);
+    float ct = clamp(dot(dir, to_sun), -1.0, 1.0);
+    float phase = phase2(ct, fog.sun_dir.w);
     for (int i = 0; i < SLICES; ++i) {
         // as vfog_slice_depth in vfog_math.h
         float d0 = NEAR * pow(far / NEAR, float(i) / float(SLICES));
@@ -133,10 +224,21 @@ void main() {
         float n = 1.0 + NOISE_AMOUNT * (2.0 * value_noise(pc * NOISE_SCALE + fog.offset.xyz) - 1.0);
         // as vfog_slice_sigma in vfog_math.h
         float sigma = slice_sigma(k0, k1, d1 - d0, fog.settings.x, n, hd);
-        vec4 voxel = vec4(fog.c.rgb, sigma);
+        // as cascade_vis in this file: the game's sun shadow of the jittered point cuts only the sun term
+        float vis = cascade_vis(pc);
+        // as vfog_shaft_voxel in vfog_math.h: the fog medium, the haze and the shaft medium, which scatter only the sun
+        // light; the shaft's light has no visibility, the floor supplies the shadow
+        vec3 s = fog.sun_colour.rgb * fog.sun_colour.a * phase * vis;
+        vec3 shaft_light = fog.shaft.rgb * fog.sun_colour.a * phase;
+        vec3 shaft = shaft_emission(shaft_light, fog.shaft.a, vis);
+        vec4 voxel = shaft_voxel(fog.c.rgb, s, shaft, sigma, fog.haze.x, fog.shaft.a);
+        // The Sun shadow view: the cascade visibility in red and the two-lobe phase in green, with no history mix
+        const bool sun_shadow_view = int(fog.light_debug.x + 0.5) == 2;
+        if (sun_shadow_view) voxel = vec4(vis, phase, 0.0, 1.0);
         // as vfog_history_weight and vfog_history_blend in vfog_math.h
         vec3 uvw;
-        if (fog.history.y > 0.5 && reproject(pc, uvw) != 0) voxel = mix(voxel, texture(u_history, uvw), HISTORY_KEEP);
+        if (!sun_shadow_view && fog.history.y > 0.5 && reproject(pc, uvw) != 0)
+            voxel = mix(voxel, texture(u_history, uvw), HISTORY_KEEP);
         imageStore(u_volume, ivec3(col, i), voxel);
     }
 }

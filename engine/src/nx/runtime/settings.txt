@@ -320,7 +320,72 @@ setting Volumetric light strength
     group Volumetric fog
     float 0.0 2.0
     default 1.0
-    help How strongly the sun lights the fog. It has no effect until the volumetric light is added.
+    help How strongly the sun lights the fog: 0 no light, 1 the sun as the game gives it, 2 twice as strong. It
+    help needs Volumetric light on.
+setting Volumetric light haze
+    key volumetric_light_haze
+    group Volumetric fog
+    float 0.0 0.5
+    default 0.1
+    help The haze lets the sun shafts show near the camera. It also hazes the scene a little. 0 turns it off. It
+    help needs Volumetric light on.
+setting Volumetric light shaft density
+    key volumetric_light_shaft_density
+    group Volumetric fog
+    float 0.0 0.03
+    default 0
+    help The shaft medium scatters the sun light and shows the shafts. 0 turns it off. It needs Volumetric light on.
+setting Volumetric light shaft saturation
+    key volumetric_light_shaft_saturation
+    group Volumetric fog
+    float 0.0 2.0
+    default 1.0
+    help How saturated the shaft light is: 0 grey, 1 the sun's own colour, 2 twice as saturated. It needs Volumetric
+    help light on.
+setting Volumetric light shafts
+    key volumetric_light_shafts
+    group Volumetric fog
+    int 0 1
+    default 1
+    words Off|On
+    help The screen-space sun shafts over the lit scene. It needs Volumetric light on.
+setting Volumetric light shaft strength
+    key volumetric_light_shaft_strength
+    group Volumetric fog
+    float 0.0 4.0
+    default 1.0
+    help The brightness of the screen-space sun shafts. It needs Volumetric light on.
+setting Volumetric light
+    key volumetric_light
+    group Volumetric fog
+    int 0 1
+    default 0
+    words Off|On
+    help On adds the sun's light to the fog. It needs Volumetric fog on: with the fog off there is no light.
+setting Volumetric light anisotropy
+    key volumetric_light_anisotropy
+    group Volumetric fog
+    float 0.0 0.95
+    default 0.6
+    help How much of the light goes forward toward the camera when the camera looks at the sun: 0 the light is even in
+    help all directions, 0.95 the most forward. The default is 0.6.
+setting Volumetric light debug view
+    key volumetric_light_debug_view
+    group Volumetric fog
+    int 0 3
+    default 0
+    words Off|Sun only|Sun shadow|Shafts
+    help Sun only shows the sun's light over black. Sun shadow shows each froxel's sun shadow in red and its HG phase
+    help in green. Shafts shows the screen-space sun shafts over black. They need Volumetric light on. Sun only and Sun
+    help shadow win over the volumetric fog debug view.
+setting Volumetric light shadow
+    key volumetric_light_shadow
+    group Volumetric fog
+    int 0 1
+    default 1
+    words Off|On
+    help The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows
+    help setting on.
 
 table g_graphics_ini
 setting Render resolution

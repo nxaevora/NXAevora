@@ -181,6 +181,9 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_apply.frag NAME vfog_apply_spv 
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_inject.comp NAME vfog_inject_spv HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_integrate.comp NAME vfog_integrate_spv
                HEADER nx/gpu/vk/vfog.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft.comp NAME vfog_shaft_spv HEADER nx/gpu/vk/vfog.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft_apply.frag NAME vfog_shaft_apply_spv
+               HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_edges_fs_spv HEADER nx/gpu/vk/post_spv.h
                DEFINES SMAA_PASS_EDGES)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_weights_fs_spv HEADER nx/gpu/vk/post_spv.h
