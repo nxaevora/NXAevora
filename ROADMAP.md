@@ -199,8 +199,9 @@ and a test mod replaces one file without a change to the decrypted files.
 
 ## Phase 7.5: NXAevora Engine, a CLI first runtime and a new UI
 
-Now: the runtime is the vendored ScarletNX in `engine/`. With no argument it opens the start GUI of
-ScarletNX, and in the game it has two UIs: the old menu of ScarletNX and the windows made with Dear ImGui.
+Now: the runtime is the vendored ScarletNX in `engine/`. The start GUI and the old menu of ScarletNX are
+removed. The CLI is the only start path until the launcher. In the game, the engine menu, made with Dear ImGui, is
+the only in-game UI.
 
 Goal: the base derived from ScarletNX becomes the NXAevora Engine in `engine/`. The Engine starts from its CLI, which
 recompiles the game and runs it, and the game window stays. SDL stays for the window and the input. The in-game UI
@@ -220,7 +221,7 @@ The work has six reviewable units:
    definition serves the CLI, the launcher and the in-game UI.
 4. New UI base: Dear ImGui 1.93.0 with its own MD3-style widgets (user decision 2026-11-26). The theme, the fonts,
    the widgets, the shell and the host tests go into the Engine. The design is in
-   [engine-menu.md](docs/dev/ui/engine-menu.md).
+   [engine-menu.md](docs/dev/engine/engine-menu.md).
 5. Move of the functions: one screen or one group per pull request, and the old screen is deleted in the same pull
    request. The game never switches between the old and the new UI.
 6. Removal of the rest of the old UI, with its code, settings and build dependencies, and the finish of the docs.
@@ -231,7 +232,7 @@ target.
 
 The old and the new UI can both exist during the work, but not at the end of the phase. The details, the first
 inventory and the selection checks are in `docs/records/ui/engine-ui-plan.md`. The design of the menu is in
-[engine-menu.md](docs/dev/ui/engine-menu.md).
+[engine-menu.md](docs/dev/engine/engine-menu.md).
 
 Exit condition: from the new layout the CLI recompiles and runs the game, the Engine does not depend on the old start
 GUI, the needed in-game UI works on the new base, the old UI code and its build dependencies are gone, the removed

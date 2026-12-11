@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The engine menu shell (docs/dev/ui/engine-menu.md). The open state, the
+// The engine menu shell (docs/dev/engine/engine-menu.md). The open state, the
 // choice of the menu of a run, the gamepad mapping and the finger pointer
 // have no ImGui state of their own, so the pure test links this file with
 // ENGINE_MENU_PURE_TEST.

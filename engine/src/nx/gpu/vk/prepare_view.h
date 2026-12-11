@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The shader prepare screen as an engine ImGui page (docs/dev/ui/engine-menu.md). It draws the last state that the
+// The shader prepare screen as an engine ImGui page (docs/dev/engine/engine-menu.md). It draws the last state that the
 // main thread put on the frame (ImguiFrame::prepare) in the MD3 look, with a fade out once the screen is hidden.
 
 #pragma once

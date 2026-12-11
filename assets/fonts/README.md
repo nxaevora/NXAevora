@@ -20,7 +20,7 @@ Roboto is a variable font. The text renderer of Dear ImGui (stb_truetype) draws 
 Regular weight. Noto Sans JP is the subset OTF of the Japanese set, with the glyphs of the Japanese character sets.
 It is about 4.5 MB.
 
-Material Symbols Rounded is the icon font of the engine menu (`docs/dev/ui/engine-menu.md`). The license text is
+Material Symbols Rounded is the icon font of the engine menu (`docs/dev/engine/engine-menu.md`). The license text is
 `MaterialSymbols-LICENSE.txt`. Make `MaterialSymbolsRounded-Subset.ttf` again
 with `python tools/subset_icon_font.py assets/fonts/MaterialSymbolsRounded-Subset.ttf --cache <folder>`: the tool
 downloads the pinned commit, fixes the axes to FILL 0, GRAD 0, opsz 24 and wght 400, and keeps only the code points
