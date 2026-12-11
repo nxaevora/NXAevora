@@ -9,7 +9,7 @@
 #include "nx/runtime/ini.h"
 #include "snx_settings.h"
 /* A C++ unit cannot include cpu.h, whose C dialect this codebase keeps, so ui.h stays out of one: the types that
-   the prototypes share take its place, and vpad_draw, the one with a SnxUiList, stays for the C units. */
+   the prototypes share take its place. */
 #ifdef __cplusplus
 typedef uint64_t u64;
 typedef int32_t i32;
@@ -42,6 +42,45 @@ enum {
 #define SNX_VPAD_DO_MENU 1u /* Home was pressed: the game's menu */
 #define SNX_VPAD_DO_SHOT 2u /* Capture was pressed: a screenshot */
 #define SNX_VPAD_DO_BUZZ 4u /* a control went down or up: a short buzz, haptics being on */
+
+/* the kinds of a control in the copy, and the D-pad's directions there (HidNpadButton's bits 12 to 15) */
+enum { SNX_VPAD_KIND_BUTTON, SNX_VPAD_KIND_DPAD, SNX_VPAD_KIND_STICK };
+#define SNX_VPAD_DPAD_LEFT  (1u << 12)
+#define SNX_VPAD_DPAD_UP    (1u << 13)
+#define SNX_VPAD_DPAD_RIGHT (1u << 14)
+#define SNX_VPAD_DPAD_DOWN  (1u << 15)
+/* the ring is this many knobs wide (rEden) */
+#define SNX_VPAD_STICK_KNOB 1.66f
+#define SNX_VPAD_LABEL      32 /* a control's or a bar item's label, bytes with the 0 after them */
+/* one control as the engine ImGui view draws it (gpu/vk/vpad_view.cpp) */
+typedef struct {
+    int shown;     /* the pad shows and control_shown[this one] */
+    int kind;      /* SNX_VPAD_KIND_* */
+    int round;     /* a circle, not a rounded rectangle */
+    int pressed;   /* a button held, or a held stick */
+    unsigned dpad; /* a D-pad's SNX_VPAD_DPAD_* bits that are pressed */
+    float box[4];  /* x, y, w and h in the frame's pixels, box()'s */
+    float knob_x, knob_y; /* a stick's knob, -1 to 1 right and down from its middle */
+    char label[SNX_VPAD_LABEL];
+} SnxVpadControlCopy;
+/* one item of edit mode's bar on top */
+typedef struct {
+    float box[4];
+    char label[SNX_VPAD_LABEL];
+} SnxVpadBarCopy;
+enum { SNX_VPAD_BAR_LESS, SNX_VPAD_BAR_SIZE, SNX_VPAD_BAR_MORE, SNX_VPAD_BAR_DONE, SNX_VPAD_BAR_COUNT };
+/* the on-screen controls' state at one moment, under ui_lock, for the engine ImGui view: whether the pad shows, its
+   alpha (0 to 1), edit mode's state and bar, and each control */
+typedef struct {
+    int shown;   /* show_controls or edit mode */
+    float alpha; /* controls_opacity clamped to 0 to 100, at least 50 in edit mode, over 100 */
+    int editing, selected; /* edit mode, and its control, -1 for none */
+    int snap;    /* edit mode's grid shows */
+    float grid;  /* its step, in the frame's pixels */
+    float safe[4]; /* the clear part of the frame, which box() counts from */
+    SnxVpadControlCopy control[SNX_VPAD_COUNT];
+    SnxVpadBarCopy bar[SNX_VPAD_BAR_COUNT];
+} SnxVpadCopy;
 
 typedef struct {
     float x, y; /* its middle, 0 to 1 across the window's clear part */
@@ -91,10 +130,9 @@ void vpad_edit(int on);
 int vpad_editing(void);
 int vpad_shown(void); /* drawn: on, or in edit mode */
 
-#ifndef __cplusplus
-/* safe in the pixels of the picture drawn on */
-void vpad_draw(SnxUiList* l, const int safe[4]);
-#endif
+/* the controls into out, for the engine ImGui view: a plain struct, no pointer to this file's state. safe is the clear
+   part in the frame's pixels, the one vpad_down takes. Under ui_lock */
+void vpad_copy(SnxVpadCopy* out, const int safe[4]);
 
 /* Showcase (settings.txt's showcase): player 1's buttons (HidNpadButton bits) and sticks (-32767 to 32767, up
    positive) as the game got them. Under ui_lock */

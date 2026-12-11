@@ -69,6 +69,19 @@ bool CheckCurve(const char* name, const md3::MotionCurve& curve) {
     return true;
 }
 
+// ResetAllTweens must clear every state: a tween that survives it keeps the
+// old start time, so a target change returns the old value.
+bool ResetCases() {
+    const md3::TweenId id = 0x52455345u; // "RESE"
+    if (!Near("tween first", md3::Tween(id, 0.2f, md3::kDurationMediumMs, md3::kCurveStandard), 0.2)) return false;
+    if (!Near("tween before reset", md3::Tween(id, 0.7f, md3::kDurationMediumMs, md3::kCurveStandard), 0.2))
+        return false;
+    md3::ResetAllTweens();
+    if (!Near("tween after reset", md3::Tween(id, 0.7f, md3::kDurationMediumMs, md3::kCurveStandard), 0.7))
+        return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -83,6 +96,8 @@ int main() {
         std::snprintf(label, sizeof(label), "linear at t = %.4f", t);
         if (!Near(label, md3::CubicBezier(linear, static_cast<float>(t)), t)) return 1;
     }
+
+    if (!ResetCases()) return 1;
 
     std::printf("md3_motion_test: all cases passed\n");
     return 0;

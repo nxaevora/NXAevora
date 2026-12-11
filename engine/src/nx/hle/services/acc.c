@@ -7,7 +7,7 @@
    account */
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
-#include "gui/splash.h"
+#include "common/utilities/picture.h"
 
 #include "hle/services/acc.swipc.inc"
 

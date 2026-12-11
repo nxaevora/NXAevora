@@ -303,14 +303,6 @@ int vk_vfog_on(void) {
     return __atomic_load_n(&g_settings.volumetric_fog, __ATOMIC_RELAXED) != 0;
 }
 
-/* A 32-bit word of the guest's constant banks as a float. */
-static float vfog_f32(u64 gva) {
-    const u32 word = gmem_r32(gva);
-    float value;
-    memcpy(&value, &word, sizeof value);
-    return value;
-}
-
 /* The text of a refusal cause. */
 static const char* vfog_say_text(int cause) {
     switch (cause) {
@@ -604,7 +596,7 @@ static void vfog_compare_draw(GpuChannel* ch, uint64_t hash) {
     if (!bank3 || !vfog_bank3_mute_ok(size3)) return;
     if (vfog_bank3_capture_ok(size3)) {
         float sun[3];
-        for (int i = 0; i < 3; ++i) sun[i] = vfog_f32(bank3 + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
+        for (int i = 0; i < 3; ++i) sun[i] = vk_gmem_f32(bank3 + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
         if (vfog_log_changed3(sun, g_vfog.lit.sun_dir)) {
             g_vfog.sun_diff++;
             g_vfog.sun_diff_hash = hash;
@@ -617,8 +609,8 @@ static void vfog_compare_draw(GpuChannel* ch, uint64_t hash) {
     if (g_vfog.diff_said) return;
     float c[4], e64[4];
     for (int i = 0; i < 4; ++i) {
-        c[i] = vfog_f32(bank3 + VFOG_C_OFFSET + 4u * (u64)i);
-        e64[i] = vfog_f32(bank3 + VFOG_E64_OFFSET + 4u * (u64)i);
+        c[i] = vk_gmem_f32(bank3 + VFOG_C_OFFSET + 4u * (u64)i);
+        e64[i] = vk_gmem_f32(bank3 + VFOG_E64_OFFSET + 4u * (u64)i);
     }
     if (!vfog_differs4(c, g_vfog.lit.c) && !vfog_differs4(e64, g_vfog.lit.e64)) return;
     g_vfog.diff_said = 1;
@@ -641,7 +633,7 @@ static void vfog_sky_capture(GpuChannel* ch) {
     }
     VfogSky sky;
     memset(&sky, 0, sizeof sky);
-    for (int i = 0; i < 3; ++i) sky.sun_dir[i] = vfog_f32(bank3 + VFOG_SKY_DISC_DIR_OFFSET + 4u * (u64)i);
+    for (int i = 0; i < 3; ++i) sky.sun_dir[i] = vk_gmem_f32(bank3 + VFOG_SKY_DISC_DIR_OFFSET + 4u * (u64)i);
     sky.valid = vfog_shaft_dir_valid(sky.sun_dir);
     sky.frame = g_vk_present;
     g_vfog.sky = sky;
@@ -678,25 +670,25 @@ static void vfog_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n
     VfogLit lit;
     memset(&lit, 0, sizeof lit);
     for (int i = 0; i < 4; ++i) {
-        lit.c[i] = vfog_f32(bank3 + VFOG_C_OFFSET + 4u * (u64)i);
-        lit.e64[i] = vfog_f32(bank3 + VFOG_E64_OFFSET + 4u * (u64)i);
-        lit.e121[i] = vfog_f32(bank3 + VFOG_E121_OFFSET + 4u * (u64)i);
-        lit.e19[i] = vfog_f32(bank4 + VFOG_E19_OFFSET + 4u * (u64)i);
+        lit.c[i] = vk_gmem_f32(bank3 + VFOG_C_OFFSET + 4u * (u64)i);
+        lit.e64[i] = vk_gmem_f32(bank3 + VFOG_E64_OFFSET + 4u * (u64)i);
+        lit.e121[i] = vk_gmem_f32(bank3 + VFOG_E121_OFFSET + 4u * (u64)i);
+        lit.e19[i] = vk_gmem_f32(bank4 + VFOG_E19_OFFSET + 4u * (u64)i);
     }
     for (int i = 0; i < 3; ++i) {
-        lit.sun_dir[i] = vfog_f32(bank3 + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
-        lit.sun_colour[i] = vfog_f32(bank3 + VFOG_SUN_COLOUR_OFFSET + 4u * (u64)i);
+        lit.sun_dir[i] = vk_gmem_f32(bank3 + VFOG_SUN_DIR_OFFSET + 4u * (u64)i);
+        lit.sun_colour[i] = vk_gmem_f32(bank3 + VFOG_SUN_COLOUR_OFFSET + 4u * (u64)i);
     }
-    lit.sun_intensity = vfog_f32(bank3 + VFOG_SUN_INTENSITY_OFFSET);
+    lit.sun_intensity = vk_gmem_f32(bank3 + VFOG_SUN_INTENSITY_OFFSET);
     for (int col = 0; col < 4; ++col)
         for (int row = 0; row < 4; ++row)
-            lit.m[4 * col + row] = vfog_f32(bank4 + VFOG_M_OFFSET + 16u * (u64)col + 4u * (u64)row);
-    lit.cascade_reach = vfog_f32(bank3 + VFOG_CASCADE_REACH_OFFSET);
-    const float count_f = vfog_f32(bank3 + VFOG_CASCADE_COUNT_OFFSET);
+            lit.m[4 * col + row] = vk_gmem_f32(bank4 + VFOG_M_OFFSET + 16u * (u64)col + 4u * (u64)row);
+    lit.cascade_reach = vk_gmem_f32(bank3 + VFOG_CASCADE_REACH_OFFSET);
+    const float count_f = vk_gmem_f32(bank3 + VFOG_CASCADE_COUNT_OFFSET);
     lit.cascade_count = isfinite(count_f) && count_f >= 0.0f && count_f < 1e6f ? (int)count_f : 0;
-    lit.cascade_split[0] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT0_OFFSET);
-    lit.cascade_split[1] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT1_OFFSET);
-    lit.cascade_split[2] = vfog_f32(bank3 + VFOG_CASCADE_SPLIT2_OFFSET);
+    lit.cascade_split[0] = vk_gmem_f32(bank3 + VFOG_CASCADE_SPLIT0_OFFSET);
+    lit.cascade_split[1] = vk_gmem_f32(bank3 + VFOG_CASCADE_SPLIT1_OFFSET);
+    lit.cascade_split[2] = vk_gmem_f32(bank3 + VFOG_CASCADE_SPLIT2_OFFSET);
     const u64 bank5 = ch->cbind[ST_FS][5];
     const u32 size5 = ch->cbind_size[ST_FS][5];
     if (!bank5 || !vfog_bank5_capture_ok(size5)) {
@@ -707,10 +699,10 @@ static void vfog_capture(GpuChannel* ch, const VkSh* fs0, Surf* const* rt, u32 n
             for (int col = 0; col < 4; ++col)
                 for (int row = 0; row < 4; ++row)
                     lit.cascade_m[i][4 * col + row] =
-                        vfog_f32(bank5 + (u64)VFOG_CASCADE_M_STRIDE * (u64)i + 16u * (u64)col + 4u * (u64)row);
+                        vk_gmem_f32(bank5 + (u64)VFOG_CASCADE_M_STRIDE * (u64)i + 16u * (u64)col + 4u * (u64)row);
         lit.cascade_ok = 1;
     }
-    lit.floor_value = vfog_f32(bank1 + VFOG_FLOOR_OFFSET);
+    lit.floor_value = vk_gmem_f32(bank1 + VFOG_FLOOR_OFFSET);
     const VkViewport v = vk_render_viewport(ch->r3d);
     lit.viewport[0] = v.x;
     lit.viewport[1] = v.y;
@@ -1004,11 +996,6 @@ static VkPipeline vfog_pipe_make(VkFormat fmt, const u32* fs_spv, u64 fs_spv_siz
 
 /* A pipeline that a recorded frame may still use: destroyed after the frames in flight, as the renderer defers its
    images. */
-static void vfog_pipeline_destroy(void* arg) {
-    VkPipeline pipe = *(const VkPipeline*)arg;
-    free(arg);
-    if (pipe) vkDestroyPipeline(g_vk.dev, pipe, NULL);
-}
 static void vfog_pipeline_retire(VkPipeline pipe) {
     if (!pipe) return;
     VkPipeline* hold = malloc(sizeof *hold);
@@ -1017,7 +1004,7 @@ static void vfog_pipeline_retire(VkPipeline pipe) {
         return;
     }
     *hold = pipe;
-    vk_defer_call(vfog_pipeline_destroy, hold);
+    vk_defer_call(vk_defer_pipeline_destroy, hold);
 }
 
 /* One sampler of the pass: nearest for the depth, linear for the density volume. 0 when it cannot be made. */
@@ -1066,18 +1053,6 @@ static int vfog_objects(VkFormat fmt) {
     g_vfog.pipe = pipe;
     g_vfog.format = fmt;
     return 1;
-}
-
-/* Writes a uniform buffer range at an offset into a fresh set. */
-static void vfog_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
-    VkDescriptorBufferInfo bi = {buf, offset, size};
-    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                               .dstSet = set,
-                               .dstBinding = binding,
-                               .descriptorCount = 1,
-                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                               .pBufferInfo = &bi};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 
 /* Writes a sampled image binding of a fresh set in the given layout. */
@@ -1687,7 +1662,7 @@ static int vfog_inject_record(void) {
         uniform.cascade_b[3] = (float)cascade_flags;
     }
     memcpy(scene_bytes, &uniform, sizeof uniform);
-    vfog_set_write_ubo(set, VFOG_INJECT_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
+    vk_set_write_ubo(set, VFOG_INJECT_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
     vfog_set_write_storage(set, VFOG_INJECT_VOLUME_BINDING, current->view);
     vfog_set_write_sampled(set, VFOG_INJECT_HISTORY_BINDING, g_vfog.volume_sampler, history->view,
                            VK_IMAGE_LAYOUT_GENERAL);
@@ -1821,7 +1796,7 @@ static int vfog_record(Surf* scene, Surf* depth, int debug) {
     uniform.floorv[2] = g_vfog.haze_sigma + g_vfog.shaft_sigma;
     memcpy(scene_bytes, &uniform, sizeof uniform);
     vfog_set_write_sampled(set, VFOG_SAMPLER_BINDING, g_vfog.sampler, depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    vfog_set_write_ubo(set, VFOG_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
+    vk_set_write_ubo(set, VFOG_SCENE_BINDING, scene_buf, scene_off, sizeof uniform);
     VfogPush push;
     memset(&push, 0, sizeof push);
     push.mode[0] = (uint32_t)debug;

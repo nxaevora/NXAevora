@@ -497,10 +497,29 @@ _Static_assert(IMGUI_UPSCALING_NATIVE == VK_UPSCALER_STATE_QUALITY_NATIVE &&
                    IMGUI_UPSCALING_ULTRA_PERFORMANCE == VK_UPSCALER_STATE_QUALITY_ULTRA_PERFORMANCE,
                "the upscaling quality values of ImguiFrame");
 
+/* the clear part of the swapchain, x, y, w and h in its pixels: the window's part clear of the system's bars, scaled to
+   the extent the surface may have clamped, or the whole image where the bars are not known */
+void vk_ui_clear_part(int safe[4]) {
+    u32 sw = g_vk.sc_extent.width, sh = g_vk.sc_extent.height, cx = 0, cy = 0, cw = sw, ch = sh;
+    int sx, sy, sww, swh;
+    backend_window_safe(&sx, &sy, &sww, &swh);
+    if (g_vk.sc_win_w > 0 && g_vk.sc_win_h > 0 && sww > 0 && swh > 0 && sx + sww <= g_vk.sc_win_w &&
+        sy + swh <= g_vk.sc_win_h) {
+        cx = (u32)((u64)sw * (u32)sx / (u32)g_vk.sc_win_w);
+        cy = (u32)((u64)sh * (u32)sy / (u32)g_vk.sc_win_h);
+        cw = (u32)((u64)sw * (u32)sww / (u32)g_vk.sc_win_w);
+        ch = (u32)((u64)sh * (u32)swh / (u32)g_vk.sc_win_h);
+    }
+    safe[0] = (int)cx;
+    safe[1] = (int)cy;
+    safe[2] = (int)cw;
+    safe[3] = (int)ch;
+}
+
 /* The window's image: src's g_last_ rectangle (a frame of fw x fh, flipped by transform) letterboxed on black, or
-   black alone, with the on-screen controls and the game's menu over it; then the frame's commands are submitted and
-   the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src shows nothing.
-   Under vk_lock */
+   black alone, with the engine's ImGui windows (the on-screen controls, the menu) over it; then the frame's commands
+   are submitted and the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src
+   shows nothing. Under vk_lock */
 static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     SNX_ZONE(z_show, "vk show");
     u64 show_start_ns = plat_ns(); /* the Debug window's cost of showing a frame (debug_stats.h) */
@@ -586,16 +605,13 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             /* letterbox: the largest rectangle of the frame's aspect that fits the window's part clear of the system's
                bars, centered there; the clear part scales with the extent the surface may have clamped */
-            u32 sw = g_vk.sc_extent.width, sh = g_vk.sc_extent.height, cx = 0, cy = 0, cw = sw, ch = sh, dw, dh;
-            int sx, sy, sww, swh;
-            backend_window_safe(&sx, &sy, &sww, &swh);
-            if (g_vk.sc_win_w > 0 && g_vk.sc_win_h > 0 && sww > 0 && swh > 0 && sx + sww <= g_vk.sc_win_w &&
-                sy + swh <= g_vk.sc_win_h) {
-                cx = (u32)((u64)sw * (u32)sx / (u32)g_vk.sc_win_w);
-                cy = (u32)((u64)sh * (u32)sy / (u32)g_vk.sc_win_h);
-                cw = (u32)((u64)sw * (u32)sww / (u32)g_vk.sc_win_w);
-                ch = (u32)((u64)sh * (u32)swh / (u32)g_vk.sc_win_h);
-            }
+            u32 cx, cy, cw, ch, dw, dh;
+            int safe[4];
+            vk_ui_clear_part(safe);
+            cx = (u32)safe[0];
+            cy = (u32)safe[1];
+            cw = (u32)safe[2];
+            ch = (u32)safe[3];
             if (src && fw && fh) {
                 dw = cw;
                 dh = (u32)((u64)cw * fh / fw);
@@ -621,10 +637,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                     rec_CmdBlitImage(cb, blit_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
             }
-            {
-                int safe[4] = {(int)cx, (int)cy, (int)cw, (int)ch};
-                vk_ui_draw(cb, sc, safe);
-            }
+            vk_ui_draw(cb, sc); /* the alpha made 1, unless the swapchain's composite alpha is opaque: no pass */
             {
                 /* what the upscaler did for this frame (ImguiFrame), from the state of its last evaluation */
                 VkUpscalerState upscaler = {0};

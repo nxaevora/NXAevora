@@ -13,9 +13,6 @@ const char* fatal_hint(const char* msg);
 /* text in rows of cols code points at most, broken at a space when one is in the row, else cut: up to max rows into
    rows. Returns the rows the text takes, which may be more than max (those past it are not written) */
 int fatal_wrap(const char* text, int cols, char (*rows)[FATAL_ROW], int max);
-/* text as typed, spaces kept, in rows of cols code points: its last max rows into rows, the first of them first.
-   Returns the rows written */
-int fatal_cut(const char* text, int cols, char (*rows)[FATAL_ROW], int max);
 /* text in the font's bytes (CP437, gui_glyph), for ui_text: what the font lacks becomes '?' */
 void fatal_cp437(const char* text, char* out, size_t size);
 /* An absolute desktop log path as a file URI, with reserved and UTF-8 bytes

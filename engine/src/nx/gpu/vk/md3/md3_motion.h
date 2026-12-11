@@ -47,6 +47,10 @@ float Tween(TweenId id, float target, int duration_ms, const MotionCurve& curve)
 // Sets the value and the target of id at once, for example on a page change.
 void ResetTween(TweenId id, float value);
 
+// Clears every tween state. Call it when the ImGui context is made again, so
+// that no tween keeps a start time from the older context's ImGui::GetTime().
+void ResetAllTweens();
+
 // The global "reduce motion" flag. When it is on, every Tween returns its
 // target at once.
 void SetReduceMotion(bool reduce);

@@ -6,7 +6,6 @@ New here? Start with [Build](./BUILD.md), then [Usage](./USAGE.md).
 
 - **[Build](./BUILD.md)** - prerequisites and builds on each platform
 - **[Usage](./USAGE.md)** - extract, recompile and play; settings and folders
-- **[GUI launcher](./GUI.md)** - the menu and its themes
 - **[PowerPC64](./PPC64.md)**
 - **[RISC-V and LoongArch](./RISCV-LOONGARCH.md)**
 - **[Development](./DEVELOPMENT.md)** - tests and diagnostics

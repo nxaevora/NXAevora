@@ -23,7 +23,7 @@
    compute.c   compute dispatches (on a queue of their own when there is one), landing their results in guest memory
    renderer.c  the renderer interface the GPU front end calls (gpu/renderer.h) and presenting
    renderdoc.c RenderDoc captures of chosen frames (renderdoc)
-   ui.c        the on-screen controls and the game's menu, drawn over the swapchain image
+   ui.c        the swapchain images' views, and the pass that makes a presented image's alpha 1
    vma.cpp     VulkanMemoryAllocator's implementation
 
    Everything that records commands runs under vk_lock(), which is reentrant: submits and presents come from the GPU
@@ -38,6 +38,7 @@
 #include "volk.h"
 #include "vk_mem_alloc.h"
 #include "nx/gpu/shader/shader.h"
+#include <string.h>
 
 #define VK_FRAMES 2  /* frames in flight */
 #define VK_SC_MAX 16 /* swapchain images */
@@ -71,7 +72,9 @@ typedef struct {
     VkExtent2D sc_extent;
     int sc_win_w, sc_win_h; /* the window size it was made for (sc_extent: that as the surface takes it) */
     int sc_srgb;            /* its format is sRGB: what presented frames in sRGB formats are blitted to */
-    VkFormat sc_format;     /* its images' format, which the on-screen controls draw to (gpu/vk/ui.c) */
+    VkFormat sc_format;     /* its images' format */
+    VkCompositeAlphaFlagBitsKHR sc_composite_alpha; /* how the compositor reads its alpha: other than opaque, the alpha
+                                                       pass (gpu/vk/ui.c) makes it 1 */
     int sc_vsync;  /* the vsync setting it was made for (the present mode may be another: FIFO is the one every surface has) */
     int sc_turned; /* upright on a display held another way: Android calls each present suboptimal for it */
     int sc_lost;   /* the last create found the surface lost: show() has it made anew */
@@ -212,6 +215,9 @@ void vk_defer_buffer_view(VkBufferView v);
 void vk_defer_bytes(u64 bytes);
 u64 vk_deferred_bytes(void);
 void vk_defer_call(void (*fn)(void*), void* arg); /* fn(arg) then */
+/* a vk_defer_call fn for a pipeline a recorded frame may still use: arg is a malloc'd VkPipeline, destroyed (when not
+   VK_NULL_HANDLE) and freed */
+void vk_defer_pipeline_destroy(void* arg);
 /* the submission being recorded (a number that grows at every submit: what a submit may have changed, results landed,
    is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + VK_FRAMES started) */
 u64 vk_submit_number(void);
@@ -252,6 +258,17 @@ void vk_barrier_layers(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspec
 /* a descriptor set from the current frame's pools, freed when the frame is reused */
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
 VkDescriptorPool vk_desc_pool_new(void); /* a pool for 1024 sets of the stage layouts */
+/* writes a uniform buffer range at an offset into binding of a fresh set (the post passes' staging ring ranges) */
+static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
+    VkDescriptorBufferInfo bi = {buf, offset, size};
+    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                               .dstSet = set,
+                               .dstBinding = binding,
+                               .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                               .pBufferInfo = &bi};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+}
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
 /* a descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` sets of the stage layouts (gpu/vk/pipeline.c) */
 #define VK_POOL_TYPES 5 /* descriptor types in a set: uniform, storage buffers, textures, images, texel buffers */
@@ -774,6 +791,13 @@ static inline void vk_gmem_words(u64 gva, u32* w, u32 n) {
     gmem_read(gva, w, (u64)n * 4);
     snx_le32_array(w, n);
 }
+/* the 32-bit word of guest memory at gva (a constant bank's word) as a float */
+static inline float vk_gmem_f32(u64 gva) {
+    const u32 word = gmem_r32(gva);
+    float value;
+    memcpy(&value, &word, sizeof value);
+    return value;
+}
 
 /* texture.c */
 void vk_render_forget_state(void); /* the next draw sets all its state again (another pipeline or state was set) */
@@ -905,7 +929,6 @@ void vk_query_pred_drop(u32 slot);
 VkBuffer vk_query_pred_buffer(void); /* a predicate's word is at slot * 4 */
 void vk_buf_mem_need_map(u64 gva, u64 len);
 void vk_buf_before_write(u64 gva, u64 len);
-void vk_buf_land(void);
 void vk_buf_land_syncwait(void);
 void vk_buf_land_map(void);
 int vk_buf_frame_land_one(u64 frame); /* one result of frame into guest memory: 1 landed, 0 none left (vk_lock) */
@@ -1092,9 +1115,11 @@ u64 vk_cs_skipped(char* why, size_t size);
 
 /* render.c */
 void vk_render_end(void); /* ends the dynamic rendering pass, if one is open */
-/* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in;
-   safe is the picture's part clear of the system's bars (gpu/vk/ui.c) */
-void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]);
+/* the clear part of the swapchain, x, y, w and h in its pixels */
+void vk_ui_clear_part(int safe[4]);
+/* a swapchain image's alpha made 1, where its composite alpha is not opaque (otherwise nothing is recorded). The image
+   is in TRANSFER_DST_OPTIMAL, which it stays in */
+void vk_ui_draw(VkCommandBuffer cb, VkImage sc);
 /* gpu/vk/postfx.c: the frame through the anti-aliasing pass (VK_AA_*). The image to read from, the size of src's
    image, or VK_NULL_HANDLE where the frame is shown as it is. It is in TRANSFER_SRC_OPTIMAL, or with for_sampling in
    SHADER_READ_ONLY_OPTIMAL, and *view is the view to sample it by */

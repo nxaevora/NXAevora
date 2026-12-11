@@ -1,85 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The on-screen controls, the game's menu (runtime/platform/ui.h) and the shader loading screen before the game
-   (runtime/platform/prepare_screen.h) over a presented frame: the quads they give, blended onto the swapchain image
-   in a pass of their own after the frame's blit. Nothing is recorded while none shows */
-#include <stdlib.h>
-#include <string.h>
+/* The swapchain images' views (gpu/vk/imgui.c and the scaling pass draw through them), and the pass that makes a
+   presented image's alpha 1 where the compositor reads it: a swapchain made with a composite alpha other than opaque
+   would otherwise show the window through whatever alpha the game's frame left in it. One full-screen triangle
+   writing only alpha, with no vertex buffer, no descriptor and no blend; made the first time a swapchain needs it */
 #include "nx/gpu/vk/vk.h"
-#include "nx/gpu/vk/ui_spv.h"
+#include "nx/gpu/vk/post_spv.h"
 #include "nx/runtime/platform/log.h"
-#include "nx/runtime/platform/overlay.h"
-#include "nx/runtime/platform/prepare_screen.h"
-#include "nx/runtime/platform/plat.h"
-#include "nx/runtime/platform/vpad.h"
 
-#define MAX_QUADS 4096
-typedef struct {
-    float x, y, u, v;
-    u32 rgba;
-} Vertex;
-static SnxUiQuad g_quads[MAX_QUADS];
-static VkDescriptorSetLayout g_dsl;
 static VkPipelineLayout g_layout;
 static VkPipeline g_pipe;
-static VkPipeline g_pipe_alpha; /* the same shaders writing only alpha, with no blend: the picture's alpha made 1 */
 static VkFormat g_pipe_format;
-static VkDescriptorPool g_pool;
-/* by a quad's sample: the atlas blended (sprites), at its nearest texel (the font, fills) */
-static VkDescriptorSet g_sets[UI_SAMPLES];
-static VkSampler g_samplers[UI_SAMPLES];
-static VkImage g_atlas;
-static VmaAllocation g_atlas_mem;
-static VkImageView g_atlas_view;
-static u32 g_atlas_version;
-static float g_atlas_w, g_atlas_h;
 static VkImage g_sc_img[VK_SC_MAX];
 static VkImageView g_sc_view[VK_SC_MAX];
 
-static int layout_make(void) {
-    VkDescriptorSetLayoutBinding b = {.binding = 0,
-                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                      .descriptorCount = 1,
-                                      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
-    VkDescriptorSetLayoutCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
-    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
-    VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                      .setLayoutCount = 1,
-                                      .pSetLayouts = &g_dsl,
-                                      .pushConstantRangeCount = 1,
-                                      .pPushConstantRanges = &pc};
-    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, UI_SAMPLES};
-    VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                      .maxSets = UI_SAMPLES,
-                                      .poolSizeCount = 1,
-                                      .pPoolSizes = &size};
-    VkDescriptorSetLayout layouts[UI_SAMPLES];
-    VkDescriptorSetAllocateInfo ai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorSetCount = UI_SAMPLES};
-    int i;
-    if (g_layout) return 1;
-    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &g_dsl))) return 0;
-    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &g_layout))) return 0;
-    if (!VK_OK(vkCreateDescriptorPool(g_vk.dev, &pci, NULL, &g_pool))) return 0;
-    for (i = 0; i < UI_SAMPLES; ++i) layouts[i] = g_dsl;
-    ai.descriptorPool = g_pool;
-    ai.pSetLayouts = layouts;
-    if (!VK_OK(vkAllocateDescriptorSets(g_vk.dev, &ai, g_sets))) return 0;
-    for (i = 0; i < UI_SAMPLES; ++i) {
-        VkFilter f = i == UI_SHARP ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-        VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                   .magFilter = f,
-                                   .minFilter = f,
-                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-        if (!VK_OK(vkCreateSampler(g_vk.dev, &sci, NULL, &g_samplers[i]))) return 0;
-    }
-    return 1;
-}
-
+/* the pipeline for the swapchain's format, made anew when the format changes (vk_finish ran with the swapchain) */
 static int pipeline_make(VkFormat format) {
     VkShaderModule vs, fs;
     VkPipelineShaderStageCreateInfo st[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -88,14 +23,7 @@ static int pipeline_make(VkFormat format) {
                                              {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                               .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                                               .pName = "main"}};
-    VkVertexInputBindingDescription vb = {0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription va[3] = {
-        {0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 8}, {2, 0, VK_FORMAT_R8G8B8A8_UNORM, 16}};
-    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                                               .vertexBindingDescriptionCount = 1,
-                                               .pVertexBindingDescriptions = &vb,
-                                               .vertexAttributeDescriptionCount = 3,
-                                               .pVertexAttributeDescriptions = va};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkPipelineViewportStateCreateInfo vp = {
@@ -106,15 +34,7 @@ static int pipeline_make(VkFormat format) {
                                                  .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    /* alpha premultiplied: the atlas is, and the shader multiplies the colour's in */
-    VkPipelineColorBlendAttachmentState ba = {.blendEnable = VK_TRUE,
-                                              .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
-                                              .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-                                              .colorBlendOp = VK_BLEND_OP_ADD,
-                                              .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-                                              .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-                                              .alphaBlendOp = VK_BLEND_OP_ADD,
-                                              .colorWriteMask = 0xF};
+    VkPipelineColorBlendAttachmentState ba = {.blendEnable = VK_FALSE, .colorWriteMask = VK_COLOR_COMPONENT_A_BIT};
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba};
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -133,101 +53,30 @@ static int pipeline_make(VkFormat format) {
                                         .pRasterizationState = &rs,
                                         .pMultisampleState = &ms,
                                         .pColorBlendState = &cb,
-                                        .pDynamicState = &ds,
-                                        .layout = g_layout};
+                                        .pDynamicState = &ds};
+    VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     int ok;
     if (g_pipe && g_pipe_format == format) return 1;
-    if (g_pipe) vkDestroyPipeline(g_vk.dev, g_pipe, NULL); /* vk_finish ran when the swapchain changed format */
-    if (g_pipe_alpha) vkDestroyPipeline(g_vk.dev, g_pipe_alpha, NULL);
-    g_pipe = g_pipe_alpha = VK_NULL_HANDLE;
-    vs = vk_module_spv(snx_ui_vs_spv, sizeof snx_ui_vs_spv / 4);
-    fs = vk_module_spv(snx_ui_fs_spv, sizeof snx_ui_fs_spv / 4);
+    if (!g_layout && !VK_OK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &g_layout))) {
+        g_layout = VK_NULL_HANDLE;
+        return 0;
+    }
+    if (g_pipe) vkDestroyPipeline(g_vk.dev, g_pipe, NULL);
+    g_pipe = VK_NULL_HANDLE;
+    g_pipe_format = format; /* a failed make is not tried again on every present of this format */
+    gci.layout = g_layout;
+    vs = vk_module_spv(post_vs_spv, (size_t)(post_vs_spv_size / 4));
+    fs = vk_module_spv(opaque_fs_spv, (size_t)(opaque_fs_spv_size / 4));
     st[0].module = vs;
     st[1].module = fs;
     ok = vs && fs && VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &gci, NULL, &g_pipe));
-    ba.blendEnable = VK_FALSE;
-    ba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
-    if (ok && !VK_OK(vkCreateGraphicsPipelines(g_vk.dev, vk_pipeline_cache(), 1, &gci, NULL, &g_pipe_alpha)))
-        g_pipe_alpha = VK_NULL_HANDLE; /* the alpha stays as the game left it */
     if (vs) vkDestroyShaderModule(g_vk.dev, vs, NULL);
     if (fs) vkDestroyShaderModule(g_vk.dev, fs, NULL);
-    g_pipe_format = format;
-    if (!ok) g_pipe = VK_NULL_HANDLE;
+    if (!ok) {
+        g_pipe = VK_NULL_HANDLE; /* the alpha stays as the game left it */
+        LOG_LIMIT(1, "vulkan: the swapchain's alpha pass could not be made: the window may show through the frame\n");
+    }
     return ok;
-}
-
-/* the atlas to the GPU, once each time the frontend gives one (under ui_lock) */
-static void atlas_upload(VkCommandBuffer cb) {
-    int w, h, i;
-    u32 version;
-    const u32* px = ui_atlas(&w, &h, &version);
-    VkBuffer buf;
-    VmaAllocation mem;
-    VmaAllocationInfo info;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                              .size = (VkDeviceSize)w * (VkDeviceSize)h * 4,
-                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    VmaAllocationCreateInfo bai = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                                            VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                                   .usage = VMA_MEMORY_USAGE_AUTO};
-    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                            .imageType = VK_IMAGE_TYPE_2D,
-                            .format = VK_FORMAT_R8G8B8A8_UNORM,
-                            .extent = {(u32)w, (u32)h, 1},
-                            .mipLevels = 1,
-                            .arrayLayers = 1,
-                            .samples = VK_SAMPLE_COUNT_1_BIT,
-                            .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    VmaAllocationCreateInfo iai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                 .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                 .format = VK_FORMAT_R8G8B8A8_UNORM,
-                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .imageExtent = {(u32)w, (u32)h, 1}};
-    if (!px || version == g_atlas_version) return;
-    if (!VK_OK(vmaCreateBuffer(g_vk.vma, &bci, &bai, &buf, &mem, &info))) return;
-    vk_mem_track(mem);
-    memcpy(info.pMappedData, px, (size_t)w * (size_t)h * 4);
-    vmaFlushAllocation(g_vk.vma, mem, 0, VK_WHOLE_SIZE);
-    vk_defer_buffer(buf, mem);
-    if (g_atlas) vk_defer_image(g_atlas, g_atlas_mem, g_atlas_view, VK_NULL_HANDLE);
-    g_atlas = VK_NULL_HANDLE;
-    if (!VK_OK(vmaCreateImage(g_vk.vma, &ii, &iai, &g_atlas, &g_atlas_mem, NULL))) {
-        g_atlas = VK_NULL_HANDLE;
-        return;
-    }
-    vk_mem_track(g_atlas_mem);
-    vci.image = g_atlas;
-    if (!VK_OK(vkCreateImageView(g_vk.dev, &vci, NULL, &g_atlas_view))) {
-        vk_mem_untrack(g_atlas_mem);
-        vmaDestroyImage(g_vk.vma, g_atlas, g_atlas_mem);
-        g_atlas = VK_NULL_HANDLE;
-        return;
-    }
-    vk_barrier(cb, g_atlas, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
-               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    rec_CmdCopyBufferToImage(cb, buf, g_atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    vk_barrier(cb, g_atlas, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    for (i = 0; i < UI_SAMPLES; ++i) {
-        VkDescriptorImageInfo di = {g_samplers[i], g_atlas_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                   .dstSet = g_sets[i],
-                                   .descriptorCount = 1,
-                                   .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                   .pImageInfo = &di};
-        vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
-    }
-    g_atlas_version = version;
-    g_atlas_w = (float)w;
-    g_atlas_h = (float)h;
-    ui_atlas_done();
-    LOG("vulkan: the on-screen controls' atlas is %dx%d\n", w, h);
 }
 
 /* the swapchain image's view, made once per image */
@@ -258,61 +107,10 @@ void vk_ui_swapchain_gone(void) {
     }
 }
 
-static void vertex(Vertex* v, float x, float y, float u, float t, u32 rgba) {
-    v->x = x;
-    v->y = y;
-    v->u = u;
-    v->v = t;
-    v->rgba = rgba;
-    snx_le32_array(v, sizeof *v / 4); /* the device reads the words little-endian: the colour's low byte is R */
-}
-void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]) {
-    SnxUiList list = {g_quads, 0, MAX_QUADS};
-    int sw = (int)g_vk.sc_extent.width, sh = (int)g_vk.sc_extent.height, n, i, run;
+void vk_ui_draw(VkCommandBuffer cb, VkImage sc) {
     VkImageView view;
-    Vertex* v;
-    VkBuffer buf;
-    u64 off;
-    struct {
-        float w, h;
-        u32 srgb, pad;
-    } pc = {(float)sw, (float)sh, (u32)g_vk.sc_srgb, 0};
-    if (!layout_make()) return;
-    ui_lock();
-    atlas_upload(cb);
-    /* the first quad covers the picture: it makes its alpha 1 (g_pipe_alpha), whatever the game's frame left in it */
-    ui_fill(&list, 0, 0, (float)sw, (float)sh, 0xFFFFFFFFu);
-    /* the screen before the game starts, under the menu, hides the on-screen controls: they aren't drawn under it,
-       where they would take quads for nothing (nor do they take fingers then, sdl3.c's press_event) */
-    if (prepare_screen_shown())
-        prepare_screen_draw(&list, sw, sh, safe, overlay_display_percent());
-    else
-        vpad_draw(&list, safe);
-    overlay_draw(&list, sw, sh, plat_ns());
-    ui_unlock();
-    n = list.n;
-    if (!n || !g_atlas || !pipeline_make(g_vk.sc_format) || !(view = sc_view(sc))) return;
-    v = (Vertex*)vk_stage((u64)n * 6 * sizeof(Vertex), 4, &buf, &off);
-    if (!v) return;
-    for (i = 0; i < n; ++i) {
-        const SnxUiQuad* q = &g_quads[i];
-        /* the texels' corners, clockwise from the top left, turned: a quarter turn shows the bottom left one there */
-        float uu[4] = {q->u, q->u + q->uw, q->u + q->uw, q->u}, vv[4] = {q->v, q->v, q->v + q->vh, q->v + q->vh};
-        float px[4] = {q->x, q->x + q->w, q->x + q->w, q->x}, py[4] = {q->y, q->y, q->y + q->h, q->y + q->h};
-        float cu[4], cv[4];
-        int k;
-        float tw = g_atlas_w, th = g_atlas_h;
-        for (k = 0; k < 4; ++k) {
-            cu[k] = uu[(k + 4 - q->turn) % 4] / tw;
-            cv[k] = vv[(k + 4 - q->turn) % 4] / th;
-        }
-        vertex(&v[i * 6 + 0], px[0], py[0], cu[0], cv[0], q->rgba);
-        vertex(&v[i * 6 + 1], px[1], py[1], cu[1], cv[1], q->rgba);
-        vertex(&v[i * 6 + 2], px[2], py[2], cu[2], cv[2], q->rgba);
-        vertex(&v[i * 6 + 3], px[0], py[0], cu[0], cv[0], q->rgba);
-        vertex(&v[i * 6 + 4], px[2], py[2], cu[2], cv[2], q->rgba);
-        vertex(&v[i * 6 + 5], px[3], py[3], cu[3], cv[3], q->rgba);
-    }
+    if (g_vk.sc_composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) return; /* the compositor ignores alpha */
+    if (!pipeline_make(g_vk.sc_format) || !(view = sc_view(sc))) return;
     vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -328,30 +126,14 @@ void vk_ui_draw(VkCommandBuffer cb, VkImage sc, const int safe[4]) {
                               .layerCount = 1,
                               .colorAttachmentCount = 1,
                               .pColorAttachments = &at};
-        VkViewport vp = {0, 0, (float)sw, (float)sh, 0, 1};
+        VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
         VkRect2D sci = {{0, 0}, g_vk.sc_extent};
-        VkDeviceSize vo = off;
         rec_CmdBeginRendering(cb, &ri);
         vk_render_forget_state(); /* another pipeline and layout: a draw after it sets everything again */
         rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
         rec_CmdSetViewport(cb, 0, 1, &vp);
         rec_CmdSetScissor(cb, 0, 1, &sci);
-        rec_CmdPushConstants(cb, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        rec_CmdBindVertexBuffers(cb, 0, 1, &buf, &vo);
-        if (g_pipe_alpha) {
-            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_alpha);
-            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_sets[g_quads[0].sample],
-                                    0, NULL);
-            rec_CmdDraw(cb, 6, 1, 0, 0);
-            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
-        }
-        /* runs of quads that sample the same way, in their order: the picture's alpha quad is the first */
-        for (i = 1; i < n; i = run) {
-            for (run = i + 1; run < n && g_quads[run].sample == g_quads[i].sample; ++run) continue;
-            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_sets[g_quads[i].sample],
-                                    0, NULL);
-            rec_CmdDraw(cb, (u32)(run - i) * 6, 1, (u32)i * 6, 0);
-        }
+        rec_CmdDraw(cb, 3, 1, 0, 0);
         rec_CmdEndRendering(cb);
     }
     vk_barrier(cb, sc, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,

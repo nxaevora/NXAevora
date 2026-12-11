@@ -157,14 +157,10 @@ int imgui_sdl_event(const SDL_Event* e, float density, int captured, int owned, 
     return 0;
 }
 
-void imgui_sdl_text_input(SDL_Window* win, int keyboard_box, float density) {
+void imgui_sdl_text_input(SDL_Window* win, float density) {
     ImguiWants w = imgui_input_wants();
-    int want = w.text && !keyboard_box;
+    int want = w.text;
     SDL_Rect area;
-    if (keyboard_box) { /* the box's own text input is on: not this file's to stop */
-        g_text_on = 0;
-        return;
-    }
     if (want && density > 0) { /* where the input method puts its window: the field's cursor, in points */
         area = (SDL_Rect){(int)(w.ime_x / density), (int)(w.ime_y / density), 1, (int)(w.ime_h / density)};
         if (memcmp(&area, &g_area, sizeof area)) {

@@ -25,6 +25,9 @@ int main(void) {
            !strcmp(ini_deprecated("modo_tv"), "the runtime is always in TV mode"));
     assert(!strcmp(ini_deprecated("resolution"), "now render_resolution, a choice of 720p, 1080p, 1440p or 2160p") &&
            !strcmp(ini_deprecated("resolucion"), "now render_resolution, a choice of 720p, 1080p, 1440p or 2160p"));
+    assert(ini_deprecated("legacy_menu") &&
+           !strcmp(ini_deprecated("legacy_menu"), "the engine menu is the only in-game menu") &&
+           ini_deprecated("imgui_test") && !strcmp(ini_deprecated("imgui_test"), "went with the Test window"));
     assert(!ini_deprecated("render_resolution") && !ini_deprecated("controls") && !ini_deprecated(""));
     /* the section, word for word */
     f = tmpfile();

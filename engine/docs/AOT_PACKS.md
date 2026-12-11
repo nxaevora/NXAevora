@@ -11,10 +11,9 @@ is a faster starting point, not a different runtime and not a pure-AOT build.
 
 ## The optimization rule
 
-The profile cache and the AOT pack must be built with the same optimization level. The launcher enforces this
-before it starts a pack build:
+The profile cache and the AOT pack must be built with the same optimization level. The pack build enforces this:
 
-- **Game AOT level**: the launcher's `Optimization level` (`opt`) in Settings. This is the `-O` used when the
+- **Game AOT level**: the game's `opt` setting. This is the `-O` used when the
   game is recompiled.
 - **Cache level**: the runtime's `jit_opt` setting that was active when the cache was written. The cache key
   records it as `opt=`.
@@ -22,8 +21,7 @@ before it starts a pack build:
 `Game O2 / cache O2` is accepted. `Game O2 / cache O0` is refused, and the same is true in reverse. The pack
 build would otherwise contain AOT code generated at one level and cached code generated at another; the two must
 agree for the pack to be coherent. The level the cache records is the JIT's, and the level the build was made with is
-the AOT's. The launcher names both: its side panel says `AOT build: O3, its JIT cache O2: a pack needs one level` in
-the failure colour, and the build itself says the same, with the two ways to align them. That refusal is the whole of
+the AOT's. The build names both: it says `AOT build: O3, its JIT cache O2: a pack needs one level`, with the two ways to align them. That refusal is the whole of
 it. The two levels are independent everywhere else: the JIT cache is keyed by its own level, the ABI, the LLVM, the
 runtime library, the CPU and the hooks, so another AOT level neither drops it nor makes it stale, and the shaders and
 their cache are keyed by the GPU, its driver and the build, so no level touches them. A game plays the same at any
@@ -41,44 +39,14 @@ with the current runtime writes a fresh cache.
 2. Set the game's `JIT optimization` (`jit_opt`) to the level you want the pack at.
 3. Play the game normally for a while. The runtime writes `<title>.jitcache` into its cache folder as it
    compiles missed functions. A longer, representative session gives the pack more functions.
-4. Set the launcher's `Optimization level` (`opt`) to the same level.
+4. Set the game's `opt` setting to the same level.
 
 The cache is additive. A pack build never consumes or deletes it, so the same profile can be used again, and a
 later session adds to it.
 
-## Build from the launcher
-
-1. Open **Games**.
-2. Select the prepared Switch game. The side panel shows how its code was made (its stamp's made line: the `-O`, and
-   the share of the modules' code the analysis made ahead of time, `?` for a game an older version made) and the cache
-   it found:
-
-   ```
-   Made with: O2, AOT 81%
-   JIT cache: 49 KB, O2
-   AOT build: O2
-   ```
-
-   `Needs Recompile` in the failure colour in the first line's place means another build made the game, or with other
-   mods: Play compiles it first.
-
-   `levels differ` in the failure colour means the cache and the current AOT level do not match; the build is
-   refused until they do. `JIT cache: none yet` means the game has not been played with the current runtime;
-   play it once to collect a cache.
-3. Press **B** (the footer says `B: build AOT pack` while a readable cache exists). On a touch screen, use the
-   **AOT pack** item in the footer.
-4. The normal recompile screen runs. The build does not launch the game. On success the footer reports
-   `AOT pack built from N cached functions.` A zero-match build says so; the pack is still usable, but it has
-   no cached variants. On failure the previous game module is left in place.
-5. Play the game normally. Cached functions run from the pack; new or changed functions fall back to the JIT.
-
-The launcher passes the cache file, the matched `-O` level, and `--hook-direct-calls` when the cache key says
-the profile hooked direct calls. It builds the base game from the game's folder; add-on selection is not part
-of a pack build.
-
 ## Build from the command line
 
-The launcher action is the same build the driver already supports:
+The pack build is the driver's own build:
 
 ```sh
 nxaevora-engine -r path/to/game --jit-cache path/to/game.jitcache -O 2
@@ -90,10 +58,10 @@ Add `--hook-direct-calls` when the cache was written with `nvn_trace` on:
 nxaevora-engine -r path/to/game --jit-cache path/to/game.jitcache -O 2 --hook-direct-calls
 ```
 
-`-O` and `--opt=2` set the same recompiler level; the launcher passes `-O` after the settings so the matched
+`-O` and `--opt=2` set the same recompiler level; the pack build passes `-O` after the settings so the matched
 level is authoritative. The driver writes the game module in place; the cache is only read.
 
-The GUI locates the cache the same way the runtime does:
+The pack build finds the cache the same way the runtime does:
 
 - `<game folder>/<title>.folders` names a `cache=` folder, if that folder exists; otherwise
 - the runtime's user cache path for the game folder, which for an installed or portable data folder is

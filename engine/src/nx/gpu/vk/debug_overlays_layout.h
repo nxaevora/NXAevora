@@ -85,20 +85,13 @@ int UpscalerRowShown(int upscaler);
 void FormatRenderValue(char* out, size_t size, int upscaler, int quality, int in_w, int in_h, int out_w, int out_h);
 // The Upscaler row's value: "<name> . <quality>" (a middle dot), empty for none.
 void FormatUpscalerValue(char* out, size_t size, int upscaler, int quality);
-// A total memory in bytes as "<n.n> GB", rounded to one tenth.
-void FormatRamGigabytes(char* out, size_t size, unsigned long long bytes);
-// Cuts text to max_width with a trailing "..." when it is wider. measure gives
-// a text's width (the HUD wrap's kind). Whole UTF-8 characters only.
-void EllipsizeText(const char* text, float max_width, float (*measure)(const char* text, void* ctx), void* ctx,
-                   char* out, size_t size);
-
 // The place of each shown overlay. The HUD is at the top middle, a top corner
 // overlay moves down by its height and the gap, and two overlays in one corner
 // stack with the gap between them (the bottom corners upward).
 OverlayPlacement PlaceOverlays(const OverlayPlacementInput& in);
 
-// The rows of a performance level: Off 0, Minimal 1, Standard 3, Detailed 17
-// (18 while the Upscaler row shows).
+// The rows of a performance level: Off 0, Minimal 1, Standard 3, Detailed 9
+// (10 while the Upscaler row shows).
 int PerfRowCount(int level, int upscaler_row);
 
 // Wraps a HUD list into lines within max_width. The first line starts with

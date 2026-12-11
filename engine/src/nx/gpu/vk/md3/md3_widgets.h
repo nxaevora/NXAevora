@@ -237,6 +237,13 @@ bool NumberField(const char* id, int* value, int lo, int hi, int step);
 // A read-only chip.
 void Chip(const char* text);
 
+// A linear progress bar of the given width. A fraction of 0 or more is
+// determinate, clamped to 0..1 (a NaN gives 0); a negative fraction is the
+// indeterminate form, moved by time seconds. The indicator is the primary
+// colour, the track outline_variant.
+inline constexpr float kProgressBarHeightPx = 8.0f;
+void ProgressBar(float fraction, float seconds, float width);
+
 // Opens the dialog of this id. BeginPopupModal with the MD3 dialog look.
 void DialogOpen(const char* id);
 // Starts the close fade of the dialog that DialogBegin began. Call it in place

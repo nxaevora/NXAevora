@@ -6,13 +6,10 @@
 #include "nx/gpu/vk/md3/md3_motion.h"
 
 #include <cmath>
-
-#ifndef MD3_MOTION_TEST
-
 #include <unordered_map>
 
+#ifndef MD3_MOTION_TEST
 #include "imgui.h"
-
 #endif
 
 namespace md3 {
@@ -70,8 +67,6 @@ float CubicBezier(float x1, float y1, float x2, float y2, float t) {
     return AxisAt(y1, y2, SolveU(x1, x2, t));
 }
 
-#ifndef MD3_MOTION_TEST
-
 namespace {
 
 struct TweenState {
@@ -87,6 +82,15 @@ struct TweenState {
 std::unordered_map<TweenId, TweenState> g_tweens;
 bool g_reduce_motion = false;
 
+// The frame time in seconds: ImGui's in the engine; the test build has no ImGui.
+double NowSeconds() {
+#ifdef MD3_MOTION_TEST
+    return 0.0;
+#else
+    return ImGui::GetTime();
+#endif
+}
+
 } // namespace
 
 float Tween(TweenId id, float target, int duration_ms, const MotionCurve& curve) {
@@ -95,7 +99,7 @@ float Tween(TweenId id, float target, int duration_ms, const MotionCurve& curve)
         state.value = target;
         state.target = target;
         state.start = target;
-        state.start_time = ImGui::GetTime();
+        state.start_time = NowSeconds();
         state.duration_ms = duration_ms;
         state.curve = curve;
         state.initialized = true;
@@ -105,7 +109,7 @@ float Tween(TweenId id, float target, int duration_ms, const MotionCurve& curve)
         // Start from the current value, so a quick toggle back does not jump.
         state.start = state.value;
         state.target = target;
-        state.start_time = ImGui::GetTime();
+        state.start_time = NowSeconds();
         state.duration_ms = duration_ms;
         state.curve = curve;
     }
@@ -113,7 +117,7 @@ float Tween(TweenId id, float target, int duration_ms, const MotionCurve& curve)
         state.value = state.target;
         return state.value;
     }
-    const double elapsed = ImGui::GetTime() - state.start_time;
+    const double elapsed = NowSeconds() - state.start_time;
     float progress =
         static_cast<float>(elapsed * 1000.0 / static_cast<double>(state.duration_ms));
     if (progress < 0.0f) progress = 0.0f;
@@ -130,16 +134,16 @@ void ResetTween(TweenId id, float value) {
     state.value = value;
     state.target = value;
     state.start = value;
-    state.start_time = ImGui::GetTime();
+    state.start_time = NowSeconds();
     state.duration_ms = 0;
     state.curve = kCurveStandard;
     state.initialized = true;
 }
 
+void ResetAllTweens() { g_tweens.clear(); }
+
 void SetReduceMotion(bool reduce) { g_reduce_motion = reduce; }
 
 bool ReduceMotion() { return g_reduce_motion; }
-
-#endif // MD3_MOTION_TEST
 
 } // namespace md3

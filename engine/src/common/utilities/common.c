@@ -33,7 +33,6 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/file.h> /* flock */
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
@@ -266,48 +265,6 @@ int snx_log_lines(const char* path, const char* text) {
     free(out);
     return failed ? -1 : 0;
 }
-int snx_lock_file(const char* path, intptr_t* lock) {
-#ifdef _WIN32
-    wchar_t* p = wide(path);
-    OVERLAPPED past = {0}; /* not far: windef.h defines it */
-    HANDLE h = p ? CreateFileW(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
-                 : INVALID_HANDLE_VALUE;
-    free(p);
-    if (h == INVALID_HANDLE_VALUE) {
-        errno = EACCES;
-        return -1;
-    }
-    past.OffsetHigh = 0x7fffffffu; /* past any end, so the bytes are never what is locked */
-    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &past)) {
-        DWORD error = GetLastError();
-        CloseHandle(h);
-        if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) return 1;
-        errno = EACCES;
-        return -1;
-    }
-    *lock = (intptr_t)h;
-    return 0;
-#else
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB)) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return error == EWOULDBLOCK ? 1 : -1;
-    }
-    *lock = fd;
-    return 0;
-#endif
-}
-void snx_unlock_file(intptr_t lock) {
-#ifdef _WIN32
-    CloseHandle((HANDLE)lock); /* its lock with it */
-#else
-    close((int)lock);
-#endif
-}
 int snx_path_is_full(const char* path) {
 #ifdef _WIN32
     if (snx_is_alpha(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) return 1;
@@ -315,27 +272,6 @@ int snx_path_is_full(const char* path) {
 #else
     return path[0] == '/';
 #endif
-}
-const char* snx_path_leaf(const char* path) {
-    const char* leaf = path;
-    for (const char* p = path; *p; ++p)
-        if (snx_is_any_separator(*p)) leaf = p + 1;
-    return leaf;
-}
-char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, const char* title, int make) {
-    char *exe = repo || outdir ? NULL : snx_executable(argv0), *dir = exe ? snx_dirname(exe) : NULL;
-    char* data = outdir ? NULL : repo ? snx_strdup(repo) : snx_data_dir(dir);
-    char* folder = outdir ? snx_path_join(outdir, title) : data ? snx_recompiled_game(data, title) : NULL;
-    char* resolved = folder && !(make && snx_mkdirs(folder)) ? snx_absolute(folder) : NULL;
-    free(folder);
-    free(data);
-    free(dir);
-    free(exe);
-    return resolved;
-}
-int snx_parse_seconds(const char* text, double* seconds) {
-    char* end = NULL;
-    return text && (*seconds = strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
 }
 char* snx_absolute(const char* path) {
 #ifdef _WIN32
@@ -697,31 +633,6 @@ unsigned char* snx_read_file(const char* path, size_t* size) {
     *size = n;
     return p;
 }
-int snx_file_has_record(const char* path, const void* magic, size_t magic_size, size_t size,
-                        int (*accept)(const unsigned char* record, const void* context), const void* context) {
-    /* read a MiB at a time, the last size - 1 bytes kept for a record that runs into the next */
-    size_t cap = ((size_t)1 << 20) + size, have = 0, got;
-    FILE* f = magic_size && magic_size <= size ? snx_fopen(path, "rb") : NULL;
-    int found = 0;
-    if (!f) return 0;
-    unsigned char* p = (unsigned char*)snx_alloc(cap);
-    do {
-        got = fread(p + have, 1, cap - have, f);
-        have += got;
-        if (have >= size) {
-            unsigned char *at = p, *end = p + have - size + 1;
-            while (!found && (at = (unsigned char*)memchr(at, *(const unsigned char*)magic, (size_t)(end - at)))) {
-                found = !memcmp(at, magic, magic_size) && accept(at, context);
-                ++at;
-            }
-            memmove(p, p + have - (size - 1), size - 1);
-            have = size - 1;
-        }
-    } while (!found && got);
-    fclose(f);
-    free(p);
-    return found;
-}
 int snx_write_file(const char* path, const void* data, size_t size) {
     FILE* f = snx_fopen(path, "wb");
     if (!f) return 1;
@@ -909,20 +820,6 @@ int snx_link_file(const char* src, const char* dst) {
     return link(src, dst) != 0;
 #endif
 }
-int snx_symlink(const char* target, const char* link) {
-#ifdef _WIN32
-#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
-#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 2
-#endif
-    wchar_t *a = wide(target), *b = wide(link);
-    int ok = a && b && CreateSymbolicLinkW(b, a, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
-    free(a);
-    free(b);
-    return !ok;
-#else
-    return symlink(target, link) != 0;
-#endif
-}
 int snx_path_within(const char* path, const char* parent) {
     char *a = snx_absolute(path), *b = snx_absolute(parent);
     size_t i = 0;
@@ -1041,18 +938,6 @@ int snx_set_file_time(const char* path, SnxU64 seconds) {
     times[0].tv_sec = times[1].tv_sec = (time_t)seconds;
     times[0].tv_nsec = times[1].tv_nsec = 0;
     return utimensat(AT_FDCWD, path, times, 0) != 0;
-#endif
-}
-SnxU64 snx_free_space(const char* path) {
-#ifdef _WIN32
-    wchar_t* p = wide(path);
-    ULARGE_INTEGER avail;
-    int ok = p && GetDiskFreeSpaceExW(p, &avail, NULL, NULL);
-    free(p);
-    return ok ? (SnxU64)avail.QuadPart : 0;
-#else
-    struct statvfs st;
-    return statvfs(path, &st) ? 0 : (SnxU64)st.f_bavail * st.f_frsize;
 #endif
 }
 int snx_disk_room(const char* path, SnxU64* free_bytes, SnxU64* total) {
@@ -1277,27 +1162,6 @@ static char* menu_dir(const char* folder, int kind, char* (*of)(const char* app,
 char* snx_menu_dir(const char* folder, int kind) { return menu_dir(folder, kind, snx_app_kind_dir); }
 char* snx_menu_kind_default(const char* folder, int kind) { return menu_dir(folder, kind, snx_app_kind_default); }
 int snx_left_behind(const char* old, const char* now) { return strcmp(old, now) && snx_path_exists(old); }
-/* 1 when a and b are the same letters in any case */
-static int same_name(const char* a, const char* b) {
-    size_t i = 0;
-    for (; a[i] && b[i]; ++i)
-        if (snx_to_lower(a[i]) != snx_to_lower(b[i])) return 0;
-    return !a[i] && !b[i];
-}
-/* 1 when name starts with prefix, in any case, and has more after it */
-static int starts_name(const char* name, const char* prefix) {
-    size_t i = 0;
-    for (; prefix[i]; ++i)
-        if (!name[i] || snx_to_lower(name[i]) != snx_to_lower(prefix[i])) return 0;
-    return name[i] != 0;
-}
-int snx_launcher_name(const char* name) {
-    static const char* const names[] = {SNX_PROGRAM_FILE, SNX_SWITCH_DRIVER, "ScarletNX-x86_64"};
-    if (!name) return 0;
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
-        if (same_name(name, names[i])) return 1;
-    return starts_name(name, SNX_APPIMAGE_PREFIX);
-}
 const SnxGameFile snx_game_files[SNX_GAME_FILES] = {{".log", SNX_USER_STATE},
                                                     {"threads.txt", SNX_USER_STATE},
                                                     {".ini", SNX_USER_CONFIG},
@@ -2029,36 +1893,15 @@ int snx_addon_entry_id(SnxU64 game, const char* entry, SnxU64* id) {
     if (id) *id = value;
     return 1;
 }
-void snx_addon_entry(SnxU64 game, SnxU64 id, SnxU64 version, char entry[32]) {
-    snx_title_text(id, entry);
-    if (snx_addon_kind(game, id) == SNX_ADDON_UPDATE && version != SNX_NO_VERSION)
-        sprintf(entry + 16, "v%llu", (unsigned long long)(version & 0xFFFFFFFFu));
-}
-SnxU64 snx_addon_version(const char* entry) {
-    return strlen(entry) > 17 && entry[16] == 'v' ? (SnxU64)strtoull(entry + 17, NULL, 10) : SNX_NO_VERSION;
-}
 int snx_addon_kind(SnxU64 game, SnxU64 id) {
     /* the console's rule: an application's patch is its ID with 0x800 added; any other add-on of it is content */
     if (!id || id == game) return SNX_ADDON_NONE;
     return id == (game | 0x800) ? SNX_ADDON_UPDATE : SNX_ADDON_DLC;
 }
-SnxU64 snx_addon_guess(SnxU64 id) {
-    /* a patch's ID is its application's with 0x800; add-on content's commonly starts at its application's 0x1000 */
-    return id & ~(SnxU64)(id & 0x800 ? 0x800 : 0x1FFF);
-}
 SnxU64 snx_nacp_aoc_base(const unsigned char* nacp, size_t size, SnxU64 application) {
     /* AddOnContentBaseId: a u64 at 0x3070; the SDK's default, the application's ID less its low bits plus 0x1000 */
     SnxU64 base = nacp && size >= 0x3078 ? snx_ld_le64(nacp + 0x3070) : 0;
     return base ? base : (application & ~(SnxU64)0x1FFF) + 0x1000;
-}
-int snx_nacp_version(const unsigned char* nacp, size_t size, char* version, size_t version_size) {
-    /* DisplayVersion: 0x10 bytes at 0x3060 */
-    size_t n = 0;
-    if (version_size) version[0] = 0;
-    for (size_t i = 0; nacp && 0x3070 <= size && i < 0x10 && nacp[0x3060 + i] && n + 1 < version_size; ++i)
-        if (nacp[0x3060 + i] > 0x20 && nacp[0x3060 + i] < 0x7f) version[n++] = (char)nacp[0x3060 + i];
-    if (version_size) version[n] = 0;
-    return n != 0;
 }
 int snx_ends_with_nocase(const char* text, const char* ending) {
     size_t n = strlen(text), e = strlen(ending);

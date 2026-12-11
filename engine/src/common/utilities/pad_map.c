@@ -35,6 +35,13 @@ void snx_pad_map_fill(SnxPadMap* map, const SnxPadMap* from) {
     for (int c = 0; c < SNX_PAD_CONTROLS; ++c)
         if (map->bit[c] == SNX_PAD_UNSET) map->bit[c] = from->bit[c];
 }
+SnxPadMap snx_pad_map_resolve(const SnxPadMap* own, int swap_ab) {
+    SnxPadMap map = *own, placed;
+    snx_pad_map_position(&placed);
+    snx_pad_map_fill(&map, &placed);
+    if (swap_ab) snx_pad_map_swap_ab(&map);
+    return map;
+}
 /* the index of the word of n letters at s in names (count of them), any case; -1 when none */
 static int lookup(const char* const* names, int count, const char* s, size_t n) {
     size_t k;

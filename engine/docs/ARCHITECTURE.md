@@ -36,8 +36,7 @@ the callbacks on `CPU.rt`. NX routes SVC to Horizon: its modules call each SVC's
 `nxaevora-engine` is the driver the build has: `src/multicall/main.c` is the only `main`, and runs
 the driver its name says from the library of the driver's own folder (`snx_switch_program`), so LLVM and
 SDL are in one program once. On Linux the Switch driver is a symlink to it. Windows has no
-links: the driver's name goes first (`nxaevora-engine.exe nxaevora-engine-switch ...`), and the launcher runs it
-that way (`snx_menu_has_driver`). A game's copy runs its driver too, any game the Switch's (or, in a
+links: the driver's name goes first (`nxaevora-engine.exe nxaevora-engine-switch ...`). A game's copy runs its driver too, any game the Switch's (or, in a
 build without it, the one driver there is).
 The original game-name entry points and CLI remain available.
 
@@ -49,7 +48,7 @@ a decrypted game folder (`exefs/`, `romfs/`, `control.nacp`) or `work/<Game>/{ex
 (`source=`, an older version's dump, is deprecated):
 
 An update or a DLC is recorded beside its game (`snx_addon_name`), its own data folder, and checked
-in the game's `addons=` (`common/utilities/game_ini.c`, which the driver and the launcher write). An update also gets a
+in the game's `addons=` (`common/utilities/game_ini.c`, which the driver writes). An update also gets a
 program, `recompiled/<id>/<id>_<its title ID>`; a DLC runs its game's code. The runtime (`main.c`'s `addon_init`) runs an
 update's program with the game's `.ini` and data folder, and `fs.c` lays the checked DLCs' data folders and then the
 update's over that folder (`fs_tree_overlay`, which takes only their ExeFS, RomFS, control data and `system/`). It
@@ -185,7 +184,7 @@ covers hooks in code the game maps itself (NROs), which only the JIT runs.
 
 | `src/nx/` directory | Responsibility |
 | --- | --- |
-| `runtime/` | Module loading, INI, clock, `RtAPI`, crashes; `settings.txt`, every setting (`tools/settingsgen` generates `snx_settings.h`, `g_settings` and the tables the runtime, the launcher and the recompiler read them with) |
+| `runtime/` | Module loading, INI, clock, `RtAPI`, crashes; `settings.txt`, every setting (`tools/settingsgen` generates `snx_settings.h`, `g_settings` and the tables the runtime and the recompiler read them with) |
 | `hle/kernel/`, `hle/svc/`, `memory/` | Objects, threads, sync, SVC, Switch memory, IPC |
 | `hle/services/`, `hle/filesystem/` | Services, nvdrv, guest filesystem services |
 | `gpu/` and `gpu/maxwell/` | GPFIFO, Maxwell engine implementation, shaders, Vulkan renderer |

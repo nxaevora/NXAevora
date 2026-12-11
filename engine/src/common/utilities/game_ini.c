@@ -148,15 +148,6 @@ size_t snx_addons_parse(const char* text, const char* game, SnxAddon* list, size
     }
     return count;
 }
-char* snx_addons_text(const SnxAddon* list, size_t count) {
-    char* text = (char*)snx_alloc(count * 32 + 1);
-    text[0] = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (i) strcat(text, ",");
-        strcat(text, list[i].entry);
-    }
-    return text;
-}
 
 static const char* const g_system_words[] = {"switch", "other"};
 const char* snx_system_word(SnxSystem system) { return g_system_words[system]; }

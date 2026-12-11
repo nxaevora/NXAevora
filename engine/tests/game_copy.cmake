@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-# A game's copy of the runtime started bare without its <name>_code.so says what is missing and fails; only the
-# launcher's own names open the menu (snx_launcher_name). --game= naming a game's folder looks for the code in it. Run by ctest as runtime_game_copy, with no display, so the
-# error's box cannot show
+# A game's copy of the runtime started bare without its <name>_code.so says what is missing and fails. --game= naming a
+# game's folder looks for the code in it. Run by ctest as runtime_game_copy, with no display, so the error's box cannot
+# show
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/game-copy")
 file(REMOVE_RECURSE "${dir}")
 file(MAKE_DIRECTORY "${dir}")

@@ -9,26 +9,8 @@
 #include "nx/runtime/platform/touch.h"
 #include "nx/runtime/platform/stats.h"
 #include "nx/runtime/platform/vpad.h"
-#include "nx/runtime/platform/controls_atlas.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/font.h"
-#include "gui/icons.h"
-#include "gui_theme_colors.h"
-#include "common/utilities/users.h"
-#include "gui/splash.h"
-#include "common/utilities/endian.h"
-/* the menu's page colour, its letters on the head's band, as R G B A bytes */
-#define LIGHT_RGBA                                                                                                     \
-    (0xFFu << 24 | (SNX_GUI_THEME_YORHA_PAGE & 0xFFu) << 16 | (SNX_GUI_THEME_YORHA_PAGE & 0xFF00u) |                   \
-     (SNX_GUI_THEME_YORHA_PAGE >> 16 & 0xFFu))
-/* a panel in a dialog (the keyboard's line): the soft colour over the page at a quarter */
-#define PANEL_RGBA                                                                                                     \
-    (0x40u << 24 | (SNX_GUI_THEME_YORHA_SOFT & 0xFFu) << 16 | (SNX_GUI_THEME_YORHA_SOFT & 0xFF00u) |                   \
-     (SNX_GUI_THEME_YORHA_SOFT >> 16 & 0xFFu))
-/* the menu's colour of a held control, as R G B A bytes */
-#define FAILURE                                                                                                        \
-    (0xFFu << 24 | (SNX_GUI_THEME_YORHA_FAILURE & 0xFFu) << 16 | (SNX_GUI_THEME_YORHA_FAILURE & 0xFF00u) |             \
-     (SNX_GUI_THEME_YORHA_FAILURE >> 16 & 0xFFu))
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -44,7 +26,7 @@ void fatal(const char* fmt, ...) {
     fputc('\n', stderr);
     abort();
 }
-/* settings.txt's Display table, which holds the menu's Stats, names options.c's setter of the game's language */
+/* settings.txt's Display table names options.c's setter of the game's language */
 void options_language_set(const IniOpt* o, const char* v) {
     (void)o;
     (void)v;
@@ -52,81 +34,29 @@ void options_language_set(const IniOpt* o, const char* v) {
 /* the platform's lock and the backend's touch screen, without either */
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
-static char stored[64], log_[512]; /* the last key kept, and every key=value since log_ was emptied */
-static void store(const char* key, const char* value) {
-    size_t n = strlen(log_);
-    snprintf(stored, sizeof stored, "%s", key);
-    snprintf(log_ + n, sizeof log_ - n, "%s=%s;", key, value);
-}
 
 enum { SW = 2424, SH = 1080 };
-static int px, py, s, C; /* C: the panel's columns, overlay_cols' */
-/* a tap on a row of items, at a column, where the panel is for its page */
-static int tap(int row, int col) {
-    overlay_place(SW, SH, &px, &py, &s);
-    C = overlay_cols(SW, s);
-    return overlay_tap((float)(px + col * 8 * s + 2), (float)(py + (3 + row) * 16 * s + 5), SW, SH);
-}
-/* ui.c's warning for a picture that does not draw */
+static int px, py, s, C; /* C: the dialog's columns, overlay_cols' */
+/* the settings' warnings (vpad.c, stats.c), unseen */
 void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;
 }
 static SnxUiQuad quads[2048];
 static SnxUiList list;
-static void draw(void) {
-    overlay_place(SW, SH, &px, &py, &s);
-    C = overlay_cols(SW, s);
+static void reset_list(void) {
     list.q = quads;
     list.n = 0;
     list.max = 2048;
-    overlay_draw(&list, SW, SH, 0);
-}
-/* whether text shows anywhere on the picture, its letters a cell apart on one row (spaces draw nothing), each in rgba
-   unless any */
-static int shows_as(const char* text, int any, u32 rgba) {
-    int i, k;
-    for (i = 0; i < list.n; ++i) {
-        float x = list.q[i].x, y = list.q[i].y, step = 8.0f * (float)s;
-        for (k = 0; text[k]; ++k) {
-            unsigned char c = (unsigned char)text[k];
-            int j, found = c == ' ';
-            for (j = 0; j < list.n && !found; ++j)
-                found = list.q[j].x == x + (float)k * step && list.q[j].y == y &&
-                        list.q[j].u == SNX_CONTROLS_FONT_X + c % 16 * 8 &&
-                        list.q[j].v == SNX_CONTROLS_FONT_Y + c / 16 * 16 && (any || list.q[j].rgba == rgba);
-            if (!found) break;
-        }
-        if (!text[k]) return 1;
-    }
-    return 0;
-}
-static int shows(const char* text) { return shows_as(text, 1, 0); }
-/* the quads filled with rgba */
-static int quads_of(u32 rgba) {
-    int i, n = 0;
-    for (i = 0; i < list.n; ++i) n += list.q[i].rgba == rgba && list.q[i].w > 0;
-    return n;
 }
 /* the quad of a glyph at a cell, or -1 */
 static int glyph_at(int col, int row, u8 c) {
     int i;
     for (i = 0; i < list.n; ++i)
         if (list.q[i].x == (float)(px + col * 8 * s) && list.q[i].y == (float)(py + row * 16 * s) &&
-            list.q[i].u == SNX_CONTROLS_FONT_X + c % 16 * 8 && list.q[i].v == SNX_CONTROLS_FONT_Y + c / 16 * 16)
+            list.q[i].u == SNX_UI_FONT_X + c % 16 * 8 && list.q[i].v == SNX_UI_FONT_Y + c / 16 * 16)
             return i;
     return -1;
-}
-/* whether an icon of gui/icons.h is drawn from that cell on, two cells wide, from its texels beside the picture */
-static int icon_at(int col, int row, unsigned icon) {
-    int i;
-    for (i = 0; i < list.n; ++i)
-        if (list.q[i].x == (float)(px + col * 8 * s) && list.q[i].y == (float)(py + row * 16 * s) &&
-            list.q[i].w == (float)(16 * s) && list.q[i].h == (float)(16 * s) &&
-            list.q[i].u == SNX_UI_ICONS_X + 16 * (icon - GUI_ICON_FIRST) && list.q[i].v == SNX_CONTROLS_ATLAS_HEIGHT &&
-            list.q[i].uw == 16 && list.q[i].vh == 16 && list.q[i].sample == UI_SHARP)
-            return 1;
-    return 0;
 }
 /* whether a line of text is drawn from that cell on, in the font's glyphs (a space draws none) */
 static int text_at(int col, int row, const char* text) {
@@ -148,70 +78,42 @@ static SnxOverlayError panel_of(const char* name, const char* msg, const char* h
     e.focus = SNX_OVERLAY_ERROR_CLOSE;
     return e;
 }
-/* The screen before the game (prepare_screen.c): hidden until told; then the page over the window, the steps, bar
-   and foot within its safe part, the scrolling lines last and only as many as leave the menu room; a line cut to the
-   width by glyphs, not UTF-8 bytes; and nothing once hidden again */
+/* The screen before the game (prepare_screen.c): hidden until told, then up with the name and the steps, and hidden
+   again; the copy that the render thread takes says the same */
 static void prepare_screen(void) {
-    static SnxUiQuad many[4096];
     static char notes[SNX_PREPARE_NOTES][SNX_PREPARE_NOTE_SIZE];
     SnxPrepareStep st[3] = {{0}};
-    SnxUiList l = {many, 0, 4096};
-    const int safe[4] = {40, 0, 3760, 1080}; /* a cutout at each side */
-    int i, at_foot = 0, in_cutout = 0, on_note = 0;
+    SnxPrepareCopy copy;
     assert(!prepare_screen_shown());
-    prepare_screen_draw(&l, 3840, 1080, safe, 100);
-    assert(l.n == 0);
+    prepare_screen_copy(&copy);
+    assert(!copy.shown);
     st[0].label = "FINDING SHADERS";
     st[0].value = st[0].total = 10;
     st[0].done = 1;
     st[1].label = "PREPARING SHADERS";
     st[1].value = 5;
     st[1].total = 20;
-    st[2].label = NULL; /* drawn as no label */
-    for (i = 0; i < SNX_PREPARE_NOTES; ++i) memset(notes[i], 'x', SNX_PREPARE_NOTE_SIZE - 1);
-    prepare_screen_set(NULL, "GAME", st, 3, (const char (*)[SNX_PREPARE_NOTE_SIZE])notes, SNX_PREPARE_NOTES, "FOOT",
-                       1000);
+    st[2].label = NULL; /* kept as no label */
+    prepare_screen_set("GAME", st, 3, (const char (*)[SNX_PREPARE_NOTE_SIZE])notes, SNX_PREPARE_NOTES, 1000);
     assert(prepare_screen_shown());
-    prepare_screen_draw(&l, 3840, 1080, safe, 100);
-    /* scale 2 (1080 / 480), 33 rows of 32 pixels and 235 columns of 16 in the safe part */
-    assert(l.n > 0 && l.n <= 4096 - PREPARE_SCREEN_MENU_QUADS);
-    assert(many[0].x == 0 && many[0].w == 3840 && many[0].h == 1080); /* the page, the whole window */
-    for (i = 1; i < l.n; ++i) {
-        if (many[i].y == 32.0f * 32 && many[i].x == 40 + 16) at_foot = 1; /* the foot's F, at its row */
-        if (many[i].h == 32 && many[i].x < 40) in_cutout = 1;             /* a letter left of the safe part */
-        if (many[i].y == 32.0f * 6) on_note = 1;                          /* the first line's row, under three steps */
-    }
-    assert(at_foot && !in_cutout && on_note);
-    /* one line of a glyph that takes two bytes in UTF-8 (127 of them), on a picture 100 columns wide: cut to 96
-       glyphs (the width less 4), the last three of them dots, as a cut by bytes would not */
-    for (i = 0; i < 127; ++i) memcpy(notes[0] + 2 * i, "\xC3\xA9", 2);
-    notes[0][254] = 0;
-    prepare_screen_set(NULL, "GAME", st, 2, (const char (*)[SNX_PREPARE_NOTE_SIZE])notes, 1, "", 1000);
-    l.n = 0;
-    prepare_screen_draw(&l, 1600, 1080, NULL, 100);
-    on_note = 0;
-    for (i = 0; i < l.n; ++i) on_note += many[i].y == 32.0f * 5 && many[i].h == 32;
-    assert(on_note == 96);
-    prepare_screen_set(NULL, NULL, NULL, 0, NULL, 0, NULL, 0);
+    prepare_screen_copy(&copy);
+    assert(copy.shown && copy.count == 3 && !strcmp(copy.name, "GAME"));
+    prepare_screen_set(NULL, NULL, 0, NULL, 0, 0);
     assert(!prepare_screen_shown());
+    prepare_screen_copy(&copy);
+    assert(!copy.shown);
 }
-/* a tap on a row of the dialog drawn last, list.q[0] its page: rows from its top, items counted from its foot */
-static int tap_row(int row) {
-    return overlay_tap(list.q[0].x + 10.0f, list.q[0].y + (float)(row * 16 * s) + 5.0f, SW, SH);
-}
-static int rows_drawn(void) { return (int)(list.q[0].h / (float)(16 * s)); }
-/* The software keyboard's box: over the game, not under the menu; the game's texts; what typing, Backspace, Enter short
-   of the least and Enter, Esc, a pad's A and B, and taps do; the most a line holds, in UTF-16 units; the answer, taken
-   once; a password; a long line's end */
+static int g_windows_run = 1;
+static int windows_run(void) { return g_windows_run; }
+/* The software keyboard's box: the state machine and its answer, the typing, the limits and the password; a request
+   without the ImGui windows is cancelled. The ImGui dialog draws the box (imgui.c) */
 static void keyboard_box(void) {
     OverlayKeyboard k = {0};
+    OverlayKeyboardView v;
     char out[OVERLAY_KB_TEXT];
-    const i32 still[4] = {0};
-    OverlayTyping typing;
     u32 ticket = 0;
-    int i, xs;
-    if (overlay_shown()) overlay_toggle();
-    assert(!overlay_keyboard_shown() && overlay_keyboard_take(&ticket, out, sizeof out) == -1);
+    overlay_keyboard_external_set(windows_run);
+    assert(overlay_keyboard_take(&ticket, out, sizeof out) == -1);
     snprintf(k.text, sizeof k.text, "Ann");
     snprintf(k.header, sizeof k.header, "Your rival's name");
     snprintf(k.sub, sizeof k.sub, "Up to six letters");
@@ -222,135 +124,75 @@ static void keyboard_box(void) {
     k.ticket = 7;
     overlay_keyboard_show(&k);
     assert(overlay_keyboard_shown());
-    draw();
-    assert(shows("SCARLETNX  /  KEYBOARD") && shows("Your rival's name") && shows("Up to six letters") &&
-           shows("Pick a name"));
-    assert(shows("Ann\xDD") && shows("3 of 6 characters, 4 at least.") && shows("Enter or A: Done. Esc or B: Cancel."));
-    assert(shows("\xFE Done") && shows("\xFE Cancel") && quads_of(PANEL_RGBA) == 1); /* the line on its panel */
-    /* Enter short of the least: still there, saying how many more in the failure colour, until the line changes */
+    assert(overlay_keyboard_view(&v) && v.ticket == 7 && v.units == 3 && !v.password && !v.numbers);
+    assert(!strcmp(v.text, "Ann") && !strcmp(v.header, "Your rival's name"));
+    /* Enter short of the least: still there, until the line changes */
     assert(overlay_keyboard_key(OVERLAY_KEY_ENTER) == OVERLAY_NONE && overlay_keyboard_shown());
-    draw();
-    assert(shows_as("1 more character needed, 4 at least.", 0, FAILURE) && !shows("3 of 6"));
     assert(overlay_keyboard_take(&ticket, out, sizeof out) == -1);
     /* typed: the controls left out, up to the most */
-    overlay_keyboard_type("i\te!x");
-    draw();
-    assert(shows("Annie!\xDD") && shows("6 of 6 characters, 4 at least.") && !shows("more character"));
+    assert(overlay_keyboard_apply(7, "Anni\te!x", -1));
+    assert(overlay_keyboard_view(&v) && v.units == 6 && !strcmp(v.text, "Annie!"));
     /* Backspace a character at a time; one past U+FFFF is two units, and doesn't fit in one */
     assert(overlay_keyboard_key(OVERLAY_KEY_BACKSPACE) == OVERLAY_NONE);
     overlay_keyboard_key(OVERLAY_KEY_BACKSPACE);
-    overlay_keyboard_type("\xC3\xA9\xF0\x9F\x98\x80");
-    draw();
-    assert(shows("Anni\x82\xDD") && shows("5 of 6 characters"));
+    assert(overlay_keyboard_apply(7, "Anni\xC3\xA9\xF0\x9F\x98\x80", -1));
+    assert(overlay_keyboard_view(&v) && v.units == 5 && !strcmp(v.text, "Anni\xC3\xA9"));
     overlay_keyboard_key(OVERLAY_KEY_BACKSPACE);
-    overlay_keyboard_type("\xF0\x9F\x98\x80");
-    draw();
-    assert(shows("Anni?\xDD") && shows("6 of 6 characters"));
+    assert(overlay_keyboard_apply(7, "Anni\xF0\x9F\x98\x80", -1));
+    assert(overlay_keyboard_view(&v) && v.units == 6);
     overlay_keyboard_key(OVERLAY_KEY_BACKSPACE);
-    draw();
-    assert(shows("Anni\xDD") && shows("4 of 6 characters"));
+    assert(overlay_keyboard_view(&v) && v.units == 4 && !strcmp(v.text, "Anni"));
     /* Enter gives the line: the box goes, and its answer is taken once */
     assert(overlay_keyboard_key(OVERLAY_KEY_ENTER) == OVERLAY_KEYBOARD && !overlay_keyboard_shown());
-    draw();
-    assert(!shows("KEYBOARD"));
     assert(overlay_keyboard_take(&ticket, out, sizeof out) == 0 && ticket == 7 && !strcmp(out, "Anni"));
     assert(overlay_keyboard_take(&ticket, out, sizeof out) == -1);
     /* nothing is typed into a box that doesn't show */
-    overlay_keyboard_type("zz");
+    assert(!overlay_keyboard_apply(7, "zz", -1));
     assert(overlay_keyboard_key(OVERLAY_KEY_ENTER) == OVERLAY_NONE && overlay_keyboard_take(&ticket, out, 8) == -1);
     /* Esc cancels */
     k.ticket = 8;
     overlay_keyboard_show(&k);
     assert(overlay_keyboard_key(OVERLAY_KEY_CANCEL) == OVERLAY_KEYBOARD);
     assert(overlay_keyboard_take(&ticket, out, sizeof out) == 1 && ticket == 8);
-    /* a pad's A gives the line, B cancels; A held as the box comes isn't a press */
-    overlay_controls(1, still, 1000);
-    snprintf(k.text, sizeof k.text, "Anna");
+    /* the window's answer: the line and then the key, only for the box's own ticket */
     k.ticket = 9;
-    overlay_keyboard_show(&k);
-    assert(overlay_controls(1, still, 1016) == OVERLAY_NONE && overlay_keyboard_shown());
-    assert(overlay_controls(0, still, 1032) == OVERLAY_NONE);
-    assert(overlay_controls(1, still, 1048) == OVERLAY_KEYBOARD && !overlay_keyboard_shown());
-    assert(overlay_keyboard_take(&ticket, out, sizeof out) == 0 && ticket == 9 && !strcmp(out, "Anna"));
-    k.ticket = 10;
-    overlay_keyboard_show(&k);
-    overlay_controls(0, still, 1064);
-    assert(overlay_controls(1ull << 13, still, 1080) == OVERLAY_NONE); /* up: nothing */
-    assert(overlay_controls(2, still, 1096) == OVERLAY_KEYBOARD && overlay_keyboard_take(&ticket, out, 8) == 1);
-    /* taps: the line asks for the system's keyboard, OK does as Enter (short of the least: nothing yet), Cancel as
-       Esc, the rest nothing */
     snprintf(k.text, sizeof k.text, "Bo");
-    k.ticket = 11;
     overlay_keyboard_show(&k);
-    assert(overlay_keyboard_typing(SW, SH, &typing) && typing.ticket == 11 && !typing.password && !typing.numbers);
-    assert(typing.line.w > 0 && typing.line.h == (float)(16 * s));
-    assert(overlay_tap(typing.line.x + 4, typing.line.y + 4, SW, SH) == OVERLAY_TYPE);
-    assert(overlay_tap(5.0f, 5.0f, SW, SH) == OVERLAY_NONE && overlay_keyboard_shown());
-    draw();
-    assert(rows_drawn() > 3 && tap_row(rows_drawn() - 3) == OVERLAY_NONE && overlay_keyboard_shown());
-    overlay_keyboard_type("bby");
-    assert(tap_row(rows_drawn() - 3) == OVERLAY_KEYBOARD);
-    assert(overlay_keyboard_take(&ticket, out, sizeof out) == 0 && !strcmp(out, "Bobby"));
-    k.ticket = 12;
-    overlay_keyboard_show(&k);
-    draw();
-    assert(tap_row(rows_drawn() - 2) == OVERLAY_KEYBOARD && overlay_keyboard_take(&ticket, out, 8) == 1);
-    /* the menu goes over the box, and takes the pad: the box comes back as it was */
-    k.ticket = 13;
-    overlay_keyboard_show(&k);
-    overlay_toggle();
-    draw();
-    assert(shows("SCARLETNX  /  MENU") && !shows("SCARLETNX  /  KEYBOARD"));
-    overlay_controls(0, still, 1112);
-    assert(overlay_controls(2, still, 1128) == OVERLAY_CLOSE && overlay_keyboard_shown());
-    overlay_toggle();
-    draw();
-    assert(shows("SCARLETNX  /  KEYBOARD") && shows("Bo\xDD"));
-    /* the game takes its box away: another's ticket leaves it, its own hides it unanswered */
-    overlay_keyboard_hide(99);
-    assert(overlay_keyboard_shown());
-    overlay_keyboard_hide(13);
-    assert(!overlay_keyboard_shown() && overlay_keyboard_take(&ticket, out, sizeof out) == -1);
-    /* a password's characters are asterisks, and the system's keyboard is told */
+    assert(!overlay_keyboard_apply(8, "X", -1) && overlay_keyboard_shown());
+    assert(overlay_keyboard_apply(9, "Bob", -1) && overlay_keyboard_view(&v) && !strcmp(v.text, "Bob"));
+    assert(overlay_keyboard_apply(9, NULL, OVERLAY_KEY_CANCEL) && !overlay_keyboard_shown());
+    assert(overlay_keyboard_take(&ticket, out, sizeof out) == 1 && ticket == 9);
+    /* a password shows its kind; the game's hide keeps another box and hides its own unanswered */
     snprintf(k.text, sizeof k.text, "abc");
     k.password = 1;
+    k.ticket = 10;
     overlay_keyboard_show(&k);
-    draw();
-    assert(shows("***\xDD") && !shows("abc") && overlay_keyboard_typing(SW, SH, &typing) && typing.password);
-    overlay_keyboard_hide(13);
-    /* no most: OVERLAY_KB_UNITS; a line past the box's four rows shows its end (70 columns a row here: 400 x, END and
-       the cursor take six, and the last four hold 260 of the x) */
+    assert(overlay_keyboard_view(&v) && v.password && !strcmp(v.text, "abc"));
+    overlay_keyboard_hide(99);
+    assert(overlay_keyboard_shown());
+    overlay_keyboard_hide(10);
+    assert(!overlay_keyboard_shown() && overlay_keyboard_take(&ticket, out, sizeof out) == -1);
+    /* no window to draw the box: the request is cancelled with one log line */
+    g_windows_run = 0;
     k.password = 0;
-    k.min = 0;
-    k.max = 0;
-    k.sub[0] = 0; /* its "six" would be one more x */
-    memset(k.text, 'x', 400);
-    memcpy(k.text + 400, "END", 4);
+    k.ticket = 11;
     overlay_keyboard_show(&k);
-    draw();
-    for (i = 0, xs = 0; i < list.n; ++i)
-        xs += list.q[i].u == SNX_CONTROLS_FONT_X + 'x' % 16 * 8 && list.q[i].v == SNX_CONTROLS_FONT_Y + 'x' / 16 * 16;
-    assert(shows("xEND\xDD") && shows("403 of 1024 characters.") && xs == 260);
-    overlay_keyboard_hide(13);
+    assert(!overlay_keyboard_shown());
+    assert(overlay_keyboard_take(&ticket, out, sizeof out) == 1 && ticket == 11);
+    g_windows_run = 1;
 }
 int main(void) {
-    const u32 ink = 0xFF3A4145u;
     int x, y, sc;
-    vpad_set_store(store);
     prepare_screen();
-    assert(!overlay_shown());
-    overlay_toggle();
-    assert(overlay_shown());
     /* letters half the screen's height at most, in whole steps, in the middle: a phone held wide, a small window. The
-       page is as tall as its items (one here, under three rows of head, over a blank one), at the scale of the tallest
-       page, and as wide as three quarters of the picture hold, between 40 and 72 columns */
+       tallest dialog sets the scale, and the width is three quarters of the picture, between 40 and 72 columns */
     overlay_place(SW, SH, &px, &py, &s);
     C = overlay_cols(SW, s);
-    assert(s == 2 && C == OVERLAY_COLS_MAX && px == (SW - C * 16) / 2 && py == (SH - 5 * 32) / 2);
+    assert(s == 2 && C == OVERLAY_COLS_MAX && px == (SW - C * 16) / 2 && py == (SH - 16 * s) / 2);
     assert(overlay_cols(1280, 2) == 60 && overlay_cols(500, 1) == 46 && overlay_cols(400, 1) == OVERLAY_COLS &&
            overlay_cols(3840, 4) == OVERLAY_COLS_MAX);
     overlay_place(500, 152, &x, &y, &sc);
-    assert(sc == 1 && x == (500 - 46 * 8) / 2 && y == (152 - 5 * 16) / 2);
+    assert(sc == 1 && x == (500 - 46 * 8) / 2 && y == (152 - 16 * sc) / 2);
     /* a phone's display scale: the Poco F8 (408 dpi, 2510x1156) and the Pixel 9 (420 dpi) at 3x, where half the
        picture gave 2x; a 4K picture at 100% keeps the 4x half of it gives */
     overlay_set_display_scale(408.0f / 160);
@@ -363,167 +205,84 @@ int main(void) {
     overlay_place(3840, 2160, &x, &y, &sc);
     assert(sc == 4);
 
-    /* the first page: the title on a band of ink, the item under it; the page hides the game, whose text would show
-       through it */
-    draw();
-    assert(list.q[0].w == (float)(C * 16) && list.q[0].h == 5 * 32 && list.q[1].rgba == ink && list.q[1].h == 32);
-    assert(list.q[0].rgba >> 24 == 0xFFu);
-    /* the item its marker, its icon in two cells and one, its name; Stats shows a value, not a page's arrow */
-    assert(text_at(1, 0, "SCARLETNX  /  MENU") && text_at(1, 3, "\xFE") && icon_at(3, 3, GUI_ICON_ACTIVITY) &&
-           text_at(6, 3, "Stats"));
-    assert(!text_at(1, 3, "\xFE Stats") && !text_at(C - 2, 3, ">"));
-    /* Stats: a tap steps the level up and keeps it in the game's .ini, as F12 does */
-    assert(text_at(C - 4, 3, "Off") && !g_settings.stats);
-    assert(tap(0, 3) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_MINIMAL && !strcmp(stored, "stats"));
-    draw();
-    assert(text_at(C - 8, 3, "Minimal"));
-    assert(tap(0, 3) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_STANDARD);
-    draw();
-    assert(text_at(C - 9, 3, "Standard"));
-    assert(tap(0, 3) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_DETAILED);
-    draw();
-    assert(text_at(C - 9, 3, "Detailed"));
-    assert(tap(0, 3) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_OFF);
-    /* the tap left the focus on Stats: step -1 from Off wraps to Detailed, then step 1 back to Off */
-    overlay_side(-1);
-    assert(g_settings.stats == STATS_LEVEL_DETAILED);
-    overlay_side(1);
-    assert(g_settings.stats == STATS_LEVEL_OFF);
-    /* a tap past the only item does nothing; on the title, nothing; outside the panel, it closes */
-    assert(tap(1, 3) == OVERLAY_NONE && tap(-3, 3) == OVERLAY_NONE);
-    assert(overlay_tap(5.0f, 5.0f, SW, SH) == OVERLAY_CLOSE);
-    /* one item: the focus stays on it; a select steps its value up */
-    overlay_move(1);
-    overlay_move(-1);
-    assert(overlay_select() == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_MINIMAL);
-    g_settings.stats = STATS_LEVEL_OFF;
-    assert(overlay_back() == OVERLAY_CLOSE); /* Back on the first page closes the menu */
-    assert(overlay_shown()); /* overlay_back only reports it; overlay_do closes */
-
-    /* a pad's buttons, as the game reads them: A selects (here Stats, a step up), B goes back and out of the first
-       page, the D-pad and the left stick move round the only item, the rest do nothing */
+    /* the toast's copy, which the engine ImGui snackbar draws (toast_view.cpp): its line and the time since it started
+       and left, until its 3000 ms are up; not shown for an empty line */
     {
-        static const i32 still[4], down[4] = {0, -20000, 0, 0}, left[4] = {-20000, 0, 0, 0};
-        g_settings.stats = STATS_LEVEL_OFF;
-        assert(overlay_pad(1ull << 15) == OVERLAY_NONE && overlay_pad(1ull << 19) == OVERLAY_NONE); /* down */
-        assert(overlay_pad(1ull << 13) == OVERLAY_NONE && overlay_pad(1ull << 17) == OVERLAY_NONE); /* up */
-        assert(overlay_pad(1ull << 2) == OVERLAY_NONE);                                            /* X */
-        assert(overlay_pad(1ull << 0) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_MINIMAL);  /* A */
-        g_settings.stats = STATS_LEVEL_OFF;
-        assert(overlay_pad(1ull << 1) == OVERLAY_CLOSE); /* B: out of the first page */
-        assert(overlay_shown());                         /* overlay_pad only reports it */
-        /* the pads each poll (the on-screen controls and the connected ones): a press acts once; a direction held goes
-           on after a while; with the menu closed nothing acts, and a press held as it opens does not act */
-        assert(overlay_controls(0, still, 1000) == OVERLAY_NONE);
-        assert(overlay_controls(0, down, 1000) == OVERLAY_NONE); /* a direction: the only item */
-        assert(overlay_controls(0, down, 1000 + SNX_OVERLAY_REPEAT_DELAY - 1) == OVERLAY_NONE);
-        assert(overlay_controls(0, down, 1000 + SNX_OVERLAY_REPEAT_DELAY) == OVERLAY_NONE);
-        assert(overlay_controls(1ull << 0, still, 2000) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_MINIMAL);
-        g_settings.stats = STATS_LEVEL_OFF;
-        assert(overlay_controls(0, still, 2001) == OVERLAY_NONE);
-        assert(overlay_controls(1ull << 0, still, 2002) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_MINIMAL);
-        g_settings.stats = STATS_LEVEL_OFF;
-        assert(overlay_controls(0, left, 2003) == OVERLAY_NONE && g_settings.stats == STATS_LEVEL_DETAILED);
-        g_settings.stats = STATS_LEVEL_OFF;
-        assert(overlay_controls(1ull << 1, still, 2004) == OVERLAY_CLOSE);
-        overlay_toggle(); /* closed: the pads are the game's */
-        assert(!overlay_shown() && overlay_controls(1ull << 1, still, 2005) == OVERLAY_NONE);
-        overlay_toggle(); /* B still held as it opens */
-        assert(overlay_controls(1ull << 1, still, 2006) == OVERLAY_NONE);
-        assert(overlay_controls(0, still, 2007) == OVERLAY_NONE);
-        /* a finger or the mouse on the open menu: down on an on-screen control it is the controls', whose D-pad then
-           moves the menu and whose lift elsewhere taps nothing; off them its lift taps the menu, outside the panel
-           closing it; one the menu forgot (it opened, the window lost the focus) or the system cancelled taps nothing */
-        {
-            const int area[4] = {0, 0, SW, SH};
-            const SnxVpadConfig* v = vpad_config();
-            float dx = v->at[SNX_VPAD_DPAD].x * SW, dy = v->at[SNX_VPAD_DPAD].y * SH + 0.6f * 0.25f * SH / 2;
-            u64 b;
-            i32 st[4];
-            assert(vpad_ini("controls", "1"));
-            g_settings.stats = STATS_LEVEL_OFF;
-            overlay_pointer_down(SNX_TOUCH_MOUSE, dx, dy, area);
-            vpad_state(&b, st);
-            assert(b == 1ull << 15 && overlay_controls(b, still, 4000) == OVERLAY_NONE); /* the only item */
-            assert(overlay_pointer_up(SNX_TOUCH_MOUSE, 5, 5, SW, SH) == OVERLAY_NONE && overlay_shown());
-            vpad_state(&b, st);
-            assert(!b && overlay_controls(1ull << 0, still, 4001) == OVERLAY_NONE &&
-                   g_settings.stats == STATS_LEVEL_MINIMAL);
-            g_settings.stats = STATS_LEVEL_OFF;
-            overlay_pointer_down(8, 5, 5, area);
-            assert(overlay_pointer_up(8, 5, 5, SW, SH) == OVERLAY_CLOSE);
-            overlay_pointer_down(9, 5, 5, area);
-            overlay_pointers_reset();
-            assert(overlay_pointer_up(9, 5, 5, SW, SH) == OVERLAY_NONE);
-            overlay_pointer_down(10, 5, 5, area);
-            overlay_pointer_cancel(10);
-            assert(overlay_pointer_up(10, 5, 5, SW, SH) == OVERLAY_NONE);
-            assert(vpad_ini("controls", "0"));
-        }
+        SnxOverlayToastCopy t;
+        overlay_toast("Saved to slot 2", 1000);
+        assert(overlay_toasting(1000));
+        overlay_toast_copy(&t, 1000);
+        assert(t.shown && !strcmp(t.text, "Saved to slot 2"));
+        assert(t.since_ms == 0 && t.left_ms == SNX_OVERLAY_TOAST_MS);
+        overlay_toast_copy(&t, 1000 + 1000ull * 1000000u);
+        assert(t.shown && t.since_ms == 1000 && t.left_ms == SNX_OVERLAY_TOAST_MS - 1000);
+        assert(!overlay_toasting(1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u));
+        overlay_toast_copy(&t, 1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u);
+        assert(!t.shown);
+        overlay_toast_copy(&t, 1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u + 1000000u);
+        assert(!t.shown);
+        overlay_toast("", 0);
+        overlay_toast_copy(&t, 0);
+        assert(!t.shown && !t.text[0]);
     }
 
-    /* a notification over the game, closed or open, until its time is up */
-    overlay_toast("Saved to slot 2", 1000);
-    assert(overlay_toasting(1000) && !overlay_toasting(1000 + (u64)SNX_OVERLAY_TOAST_MS * 1000000u));
-    overlay_toggle();
-    draw();
-    assert(!overlay_shown() && shows("Saved to slot 2"));
-    overlay_toast("", 0); /* none */
-    overlay_toggle();
-    /* closed, it draws nothing; opened again, its first page */
-    overlay_toggle();
-    draw();
-    assert(!overlay_shown() && !list.n);
-    overlay_toggle();
-    draw();
-    assert(text_at(1, 0, "SCARLETNX  /  MENU"));
-
-    /* ui.c: the atlas with the font's glyphs, white where a glyph's bit is, and sprites' alpha premultiplied */
+    /* ui.c: the atlas made in code, the font's glyphs white where a glyph's bit is and the white block under them,
+       the rest transparent; a fill draws the block's inner texels and a glyph its cell */
     {
-        u32* sprites = calloc((size_t)SNX_CONTROLS_ATLAS_WIDTH * SNX_CONTROLS_ATLAS_HEIGHT, 4);
         const u32* a;
-        int w, h;
+        int w, h, white = 0;
         u32 version;
-        assert(sprites);
-        sprites[0] = snx_le32(0x80FF8040u); /* half alpha, in the bytes R G B A as SDL's RGBA32 has them */
         assert(!ui_atlas(&w, &h, &version) && !version);
-        ui_atlas_set(sprites, 4, 4); /* not the atlas the header is for */
-        assert(!ui_atlas(&w, &h, &version));
-        ui_atlas_set(sprites, SNX_CONTROLS_ATLAS_WIDTH, SNX_CONTROLS_ATLAS_HEIGHT);
+        ui_atlas_make();
         a = ui_atlas(&w, &h, &version);
-        assert(a && version == 1 && w == SNX_CONTROLS_ATLAS_WIDTH && h == SNX_CONTROLS_ATLAS_HEIGHT + SNX_UI_PICTURE);
-        /* no user read yet: the picture's rows are transparent */
-        for (y = 0; y < SNX_UI_PICTURE; ++y)
-            for (x = 0; x < SNX_UI_PICTURE; ++x) assert(!a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]);
-        assert(snx_le32(a[0]) == 0x80804020u); /* the texels are the GPU's bytes */
+        assert(a && version == 1 && w == SNX_UI_ATLAS_WIDTH && h == SNX_UI_ATLAS_HEIGHT);
+        assert(w == 128 && h == 260); /* 130 KiB: the font's 16x16 cells of 8x16 and four rows for the block */
         /* every glyph, white where its bit is: 'A' has both */
         for (sc = 0; sc < 256; ++sc)
             for (y = 0; y < 16; ++y)
                 for (x = 0; x < 8; ++x)
-                    assert(a[(SNX_CONTROLS_FONT_Y + sc / 16 * 16 + y) * w + SNX_CONTROLS_FONT_X + sc % 16 * 8 + x] ==
+                    assert(a[(SNX_UI_FONT_Y + sc / 16 * 16 + y) * w + SNX_UI_FONT_X + sc % 16 * 8 + x] ==
                            (gui_vga_font[sc * 16 + y] & (0x80 >> x) ? 0xFFFFFFFFu : 0));
         assert(gui_vga_font['A' * 16 + 5] && gui_vga_font['A' * 16 + 5] != 0xFF);
-        assert(a[(SNX_CONTROLS_WHITE_Y + 1) * w + SNX_CONTROLS_WHITE_X + 1] == 0xFFFFFFFFu);
-        /* each icon beside the picture, white where its glyph's bit is (gui_icon_font: its halves, left then right) */
-        for (sc = 0; sc < GUI_ICON_COUNT; ++sc)
-            for (y = 0; y < 16; ++y)
-                for (x = 0; x < 16; ++x)
-                    assert(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + SNX_UI_ICONS_X + sc * 16 + x] ==
-                           (gui_icon_font[(sc * 2 + x / 8) * 16 + y] & (0x80 >> x % 8) ? 0xFFFFFFFFu : 0));
+        for (y = 0; y < 4; ++y)
+            for (x = 0; x < 4; ++x) assert(a[(SNX_UI_WHITE_Y + y) * w + SNX_UI_WHITE_X + x] == 0xFFFFFFFFu);
+        /* nothing else is drawn: every texel is 0 or opaque white, and the white ones are the glyphs' bits and the
+           block */
+        for (y = 0; y < h; ++y)
+            for (x = 0; x < w; ++x) {
+                assert(!a[y * w + x] || a[y * w + x] == 0xFFFFFFFFu);
+                white += !!a[y * w + x];
+            }
+        {
+            int bits = 0, b;
+            for (sc = 0; sc < 256 * 16; ++sc)
+                for (b = 0; b < 8; ++b) bits += gui_vga_font[sc] >> b & 1;
+            assert(white == bits + 16);
+        }
+        reset_list();
+        ui_fill(&list, 10, 20, 30, 40, 0x11223344u);
+        assert(list.n == 1 && list.q[0].u == SNX_UI_WHITE_X + 1 && list.q[0].v == SNX_UI_WHITE_Y + 1 &&
+               list.q[0].uw == 2 && list.q[0].vh == 2 && list.q[0].rgba == 0x11223344u);
+        assert(ui_text(&list, 0, 0, 2, "A B", 0xFFu) == 3 * 16.0f && list.n == 3); /* a space draws no quad */
+        assert(list.q[1].u == SNX_UI_FONT_X + 'A' % 16 * 8 && list.q[1].v == SNX_UI_FONT_Y + 'A' / 16 * 16 &&
+               list.q[1].uw == 8 && list.q[1].vh == 16 && list.q[1].w == 16.0f && list.q[1].h == 32.0f);
+        assert(list.q[2].x == 2 * 16.0f && list.q[2].u == SNX_UI_FONT_X + 'B' % 16 * 8);
+        reset_list();
+        ui_atlas_make(); /* made again: the old one freed, the version counted */
+        assert(ui_atlas(&w, &h, &version) && version == 2);
         ui_atlas_done();
-        assert(!ui_atlas(&w, &h, &version) && version == 1);
-        free(sprites);
+        assert(!ui_atlas(&w, &h, &version) && version == 2);
     }
-    /* a fatal error's panel: the menu's, centred on its own rows; the head, the game's name, the error in the
-       failure's colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's
-       bytes, and on a short picture the last paragraphs give up rows so the panel stays on it, what Share Log did last */
+    /* a fatal error's panel: a dialog centred on its own rows; the head, the game's name, the error in the failure's
+       colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's bytes, and
+       on a short picture the last paragraphs give up rows so the panel stays on it, what Share Log did last */
     {
         float top, row_h;
         int total, i, close_band = -1, share_band = -1;
         unsigned plain, focused;
         SnxOverlayError panel = panel_of("ENDER MAGNOLIA", "vulkan: the GPU device was lost (driver reset or crash)",
                                          "Share Log sends the game's log, which has what ran last.", NULL, NULL);
-        list.n = 0;
+        reset_list();
         overlay_error_draw(&list, SW, SH, &panel);
         overlay_place(SW, SH, &px, &py, &s);
         row_h = 16.0f * (float)s;
@@ -674,78 +433,7 @@ int main(void) {
         assert(!fatal_log_url("", url, sizeof url) && !*url);
         assert(!fatal_log_url("/tmp/a.log", NULL, 0));
     }
-    /* the user playing on the head's band: Player, without users.ini, and Wimsy, as the YoRHa theme has it (square),
-       in the atlas under the sprites; on the right of the band, its frame in the page colour and the nickname before
-       it; none on a stopped game's panel */
-    {
-        char why[256];
-        u32* sprites = calloc((size_t)SNX_CONTROLS_ATLAS_WIDTH * SNX_CONTROLS_ATLAS_HEIGHT, 4);
-        const u32* a;
-        int w, h, i, pictures = 0, frames = 0, white = 0;
-        u32 version;
-        float right, band;
-        SnxOverlayError e = panel_of("Game", "It stopped", "Look at the log", NULL, NULL);
-        assert(sprites && !snx_users_load("/nonexistent/users", 1, why, sizeof why));
-        assert(g_user_count == 1 && !strcmp(snx_users_selected()->nickname, "Player"));
-        assert(SNX_GUI_THEME_YORHA_PICTURE == 1); /* square: the frame is the fills' */
-        ui_atlas_set(sprites, SNX_CONTROLS_ATLAS_WIDTH, SNX_CONTROLS_ATLAS_HEIGHT);
-        a = ui_atlas(&w, &h, &version);
-        assert(a && h == SNX_CONTROLS_ATLAS_HEIGHT + SNX_UI_PICTURE);
-        for (y = 0; y < SNX_UI_PICTURE; ++y)
-            for (x = 0; x < SNX_UI_PICTURE; ++x) {
-                u32 p = snx_le32(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]); /* the GPU's bytes R G B A */
-                assert(p >> 24 == 0xFF);                                      /* square: every texel opaque */
-                white += p == 0xFFFFFFFFu;
-            }
-        assert(a[SNX_CONTROLS_ATLAS_HEIGHT * w] == 0xFFFFFFFFu && white < SNX_UI_PICTURE * SNX_UI_PICTURE * 9 / 10);
-        { /* texel for texel the picture drawn ARGB, R G B A from the low byte: Wimsy has texels whose red and blue
-             differ, which the order would swap */
-            static u32 argb[SNX_UI_PICTURE * SNX_UI_PICTURE];
-            int unlike = 0;
-            assert(!snx_splash_picture(NULL, 0, SNX_UI_PICTURE, SNX_GUI_THEME_YORHA_PICTURE == 2, argb,
-                                       SNX_UI_PICTURE * 4));
-            for (y = 0; y < SNX_UI_PICTURE; ++y)
-                for (x = 0; x < SNX_UI_PICTURE; ++x) {
-                    u32 p = argb[y * SNX_UI_PICTURE + x];
-                    unlike += (p >> 16 & 0xFFu) != (p & 0xFFu);
-                    assert(snx_le32(a[(SNX_CONTROLS_ATLAS_HEIGHT + y) * w + x]) ==
-                           ((p & 0xFF00FF00u) | (p >> 16 & 0xFFu) | (p & 0xFFu) << 16));
-                }
-            assert(unlike > 0);
-        }
-        ui_atlas_done();
-        free(sprites);
-        if (!overlay_shown()) overlay_toggle();
-        while (overlay_back() != OVERLAY_CLOSE) {} /* the first page */
-        assert(overlay_shown());
-        draw();
-        band = (float)py;
-        right = (float)(px + C * 8 * s) - 8.0f * (float)s; /* a column in from the panel's right */
-        {
-            float edge = (float)s, side = 12.0f * (float)s, boxw = 8.0f * 8.0f * (float)s + side + 2 * edge;
-            float boxx = right - boxw;
-            for (i = 0; i < list.n; ++i) {
-                const SnxUiQuad* q = &list.q[i];
-                if (q->v == SNX_CONTROLS_ATLAS_HEIGHT && q->uw == SNX_UI_PICTURE && q->vh == SNX_UI_PICTURE) {
-                    ++pictures;
-                    assert(q->y == band + 2 * edge && q->h == side && q->w == side && q->sample == UI_BLEND);
-                    assert(q->x + q->w == right - 2 * edge);
-                }
-                frames += q->rgba == LIGHT_RGBA && q->sample == UI_SHARP && (q->w == edge || q->h == edge) &&
-                          q->x >= boxx && q->x < right && q->y >= band && q->y < band + 16.0f * (float)s;
-                if (q->u == SNX_CONTROLS_FONT_X + 'P' % 16 * 8 && q->v == SNX_CONTROLS_FONT_Y + 'P' / 16 * 16 &&
-                    q->y == band && q->x > boxx)
-                    assert(q->x == boxx + 8.0f * (float)s); /* the nickname a column into the box */
-            }
-        }
-        assert(pictures == 1 && frames == 4 && shows("Player"));
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &e);
-        for (i = 0, pictures = 0; i < list.n; ++i) pictures += list.q[i].v == SNX_CONTROLS_ATLAS_HEIGHT;
-        assert(!pictures && !shows("Player"));
-    }
     keyboard_box();
-    puts("overlay: placing, pages, taps, keys, values, scrolling, look, the error's panel, the atlas, the user and the "
-         "keyboard's box passed");
+    puts("overlay: placing, the toast, the error's panel, the atlas and the keyboard's box passed");
     return 0;
 }

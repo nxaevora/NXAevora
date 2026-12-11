@@ -19,10 +19,6 @@ if(NX) # the app's desktop entry, and its AppStream metainfo, which software cen
          "${DATADIR}/metainfo/io.github.scarletnx.scarletnx.metainfo.xml")
     list(APPEND from "scarletnx.desktop" "io.github.scarletnx.scarletnx.metainfo.xml")
 endif()
-if(GUI AND NOT NX) # with the Switch runtime the menu is part of it
-    list(APPEND want "${DATADIR}/applications/scarletnx-gui.desktop")
-    list(APPEND from "scarletnx-gui.desktop")
-endif()
 file(GLOB_RECURSE got RELATIVE "${PREFIX}" "${PREFIX}/*")
 set(sorted_want ${want})
 list(SORT got)

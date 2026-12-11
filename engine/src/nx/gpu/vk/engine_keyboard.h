@@ -52,7 +52,6 @@ bool EngineKeyboardToggleShift(bool shift);
 // The layer switch flips between letters and symbols.
 int EngineKeyboardToggleLayer(int layer);
 
-int EngineKeyboardUtf8Length(unsigned char lead);
 int EngineKeyboardPrevBoundary(const char* text, int pos);
 int EngineKeyboardNextBoundary(const char* text, int pos);
 // The line in the game's units (UTF-16) and in characters (code points).

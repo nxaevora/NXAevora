@@ -45,8 +45,6 @@ typedef struct {
     uint32_t glsl;    /* the GLSL.std.450 import, 0 until it is made */
     SpvKnown* known;
     size_t known_count, known_capacity;
-    uint32_t* interface; /* the Input and Output variables spv_emit_variable made, for the entry point */
-    size_t interface_count, interface_capacity;
     uint32_t* nonuniform; /* ids decorated NonUniform: texture array elements and what is made from them */
     size_t nonuniform_count, nonuniform_capacity;
     uint32_t block; /* the OpLabels emitted so far: values an emitter's user keeps are good within one block */
@@ -361,7 +359,6 @@ void spv_emit_float16_capability(SpvEmitter* e);
 void spv_emit_demote_extension(SpvEmitter* e);
 void spv_emit_shader_clock_extension(SpvEmitter* e);
 void spv_emit_float64_capability(SpvEmitter* e);
-void spv_emit_draw_parameters_capability(SpvEmitter* e);
 void spv_emit_layer_capability(SpvEmitter* e);
 void spv_emit_clip_distance_capability(SpvEmitter* e);
 uint32_t spv_emit_layer_output(SpvEmitter* e, uint32_t i32_type);
@@ -530,7 +527,6 @@ uint32_t spv_emit_bool_not(SpvEmitter* e, uint32_t bool_type, uint32_t value);
 uint32_t spv_emit_bool_binary(SpvEmitter* e, uint32_t bool_type, uint32_t op, uint32_t left, uint32_t right);
 uint32_t spv_emit_fdiv(SpvEmitter* e, uint32_t f32_type, uint32_t left, uint32_t right);
 uint32_t spv_emit_fnegate(SpvEmitter* e, uint32_t f32_type, uint32_t value);
-uint32_t spv_emit_derivative(SpvEmitter* e, uint32_t f32_type, uint32_t value, int y_axis);
 uint32_t spv_emit_glsl_unary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t value);
 uint32_t spv_emit_glsl_binary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t left,
                               uint32_t right);
@@ -610,8 +606,6 @@ void spv_emit_extension(SpvEmitter* e, const char* name);
 uint32_t spv_emit_type_int(SpvEmitter* e, uint32_t width, int is_signed);
 uint32_t spv_emit_type_float(SpvEmitter* e, uint32_t width);
 uint32_t spv_emit_type_vector(SpvEmitter* e, uint32_t component, uint32_t count);
-/* an array of length (a number, made a constant here) */
-uint32_t spv_emit_type_array(SpvEmitter* e, uint32_t element, uint32_t length);
 uint32_t spv_emit_type_pointer(SpvEmitter* e, uint32_t storage, uint32_t type);
 uint32_t spv_emit_type_function(SpvEmitter* e, uint32_t result, const uint32_t* params, size_t count);
 /* OpTypeImage: dim an SPV_DIM_*, sampled 1 for an image sampled through a sampler, 2 for a storage image (with its
@@ -619,30 +613,11 @@ uint32_t spv_emit_type_function(SpvEmitter* e, uint32_t result, const uint32_t* 
 uint32_t spv_emit_type_image(SpvEmitter* e, uint32_t sampled_type, uint32_t dim, int depth, int arrayed,
                              int multisampled, uint32_t sampled, uint32_t format);
 uint32_t spv_emit_type_sampled_image(SpvEmitter* e, uint32_t image);
-/* a struct of its own each time (structs are decorated, as blocks): members with their byte offsets */
-uint32_t spv_emit_type_struct(SpvEmitter* e, const uint32_t* members, const uint32_t* offsets, size_t count);
 
-/* constants, made once each: 32-bit unsigned and signed integers, 32-bit floats, booleans, composites */
+/* constants, made once each: 32-bit unsigned integers */
 uint32_t spv_emit_const_u32(SpvEmitter* e, uint32_t value);
-uint32_t spv_emit_const_i32(SpvEmitter* e, int32_t value);
-uint32_t spv_emit_const_f32(SpvEmitter* e, float value);
-uint32_t spv_emit_const_bool(SpvEmitter* e, int value);
-uint32_t spv_emit_const_composite(SpvEmitter* e, uint32_t type, const uint32_t* parts, size_t count);
 
 void spv_emit_decorate(SpvEmitter* e, uint32_t id, uint32_t decoration, const uint32_t* operands, size_t count);
-void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uint32_t decoration,
-                              const uint32_t* operands, size_t count);
-/* a module-scope variable of type (the pointer is made here); an Input or Output one is kept in interface, the
-   entry point's */
-uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type);
-/* a Private (or Output) one that starts as zeros: a variable without an initializer holds undefined values until
-   written, which drivers give differently */
-uint32_t spv_emit_variable_zeroed(SpvEmitter* e, uint32_t storage, uint32_t type);
-/* a decorated resource: a Uniform block or a UniformConstant image or sampler at set and binding */
-uint32_t spv_emit_resource(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t set, uint32_t binding);
-/* an Input or Output at a location, or a built-in */
-uint32_t spv_emit_location(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t location);
-uint32_t spv_emit_builtin(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t builtin);
 
 /* a function: its id (made beforehand to call it before it is written, or 0 for a new one), its result and parameter
    types. Parameters come back in params; the first block's label is placed. spv_emit_function_end ends it */

@@ -272,6 +272,83 @@ bool FieldLeaveCases() {
     return true;
 }
 
+// The progress bar and prepare fade rules (the p75-r3a-1 brief): the
+// fraction clamp, the indeterminate span and the fade alpha.
+bool ProgressCases() {
+    // A fraction below 0 or a NaN gives 0, above 1 gives 1, and a value inside
+    // stays as it is.
+    if (!Near("fraction below 0", md3::ProgressFraction(-0.5f), 0.0)) return false;
+    if (!Near("fraction above 1", md3::ProgressFraction(1.5f), 1.0)) return false;
+    if (!Near("fraction NaN", md3::ProgressFraction(std::nanf("")), 0.0)) return false;
+    if (!Near("fraction inside", md3::ProgressFraction(0.25f), 0.25)) return false;
+
+    // The span stays inside 0..1, start <= end, and one period later it is the
+    // same.
+    for (float seconds = 0.0f; seconds < md3::kProgressPeriodSeconds; seconds += 0.05f) {
+        const md3::ProgressSpan span = md3::IndeterminateSpan(seconds);
+        if (!(span.start >= 0.0f && span.start <= 1.0f && span.end >= 0.0f && span.end <= 1.0f &&
+              span.start <= span.end)) {
+            std::printf("FAIL indeterminate span at %.2f s: %.4f..%.4f\n", seconds, span.start, span.end);
+            return false;
+        }
+        const md3::ProgressSpan later = md3::IndeterminateSpan(seconds + md3::kProgressPeriodSeconds);
+        if (!Near("span one period later start", later.start, span.start) ||
+            !Near("span one period later end", later.end, span.end)) {
+            return false;
+        }
+    }
+
+    // The span has a width above 0 and moves between two times in one period.
+    const md3::ProgressSpan span_a = md3::IndeterminateSpan(0.0f);
+    const md3::ProgressSpan span_b = md3::IndeterminateSpan(0.5f);
+    if (!(span_a.end - span_a.start > 0.0f) || !(span_b.end - span_b.start > 0.0f)) {
+        std::printf("FAIL indeterminate span has no width\n");
+        return false;
+    }
+    if (!(std::fabs(span_a.start - span_b.start) > 0.0)) {
+        std::printf("FAIL indeterminate span does not move between 0.0 s and 0.5 s\n");
+        return false;
+    }
+
+    // The fade: 1 at the start, 0 at and after 300 ms, and 0 at once with
+    // reduce motion on.
+    if (!Near("fade start", md3::PrepareFadeAlpha(0, false), 1.0)) return false;
+    if (!Near("fade mid", md3::PrepareFadeAlpha(150, false), 0.5)) return false;
+    if (!Near("fade at end", md3::PrepareFadeAlpha(300, false), 0.0)) return false;
+    if (!Near("fade after end", md3::PrepareFadeAlpha(400, false), 0.0)) return false;
+    if (!Near("fade reduce motion", md3::PrepareFadeAlpha(0, true), 0.0)) return false;
+    return true;
+}
+
+// The toast's fade (the p75-r3a-2 brief): linear in over 150 ms, linear out
+// over the last 150 ms, and 1 for all of it with reduce motion on.
+bool ToastCases() {
+    if (!Near("toast start", md3::ToastAlpha(0, 3000, false), 0.0)) return false;
+    if (!Near("toast 75 in", md3::ToastAlpha(75, 2925, false), 0.5)) return false;
+    if (!Near("toast middle", md3::ToastAlpha(1500, 1500, false), 1.0)) return false;
+    if (!Near("toast 75 left", md3::ToastAlpha(2925, 75, false), 0.5)) return false;
+    if (!Near("toast end", md3::ToastAlpha(3000, 0, false), 0.0)) return false;
+    if (!Near("toast reduce motion start", md3::ToastAlpha(0, 3000, true), 1.0)) return false;
+    if (!Near("toast reduce motion end", md3::ToastAlpha(3000, 0, true), 1.0)) return false;
+    return true;
+}
+
+// The bar follow (the p75-r3a-1-follow-up bar fix): one step moves
+// 1 - exp(-dt / tau) of the gap, so a target that changes each frame still
+// moves.
+bool FollowCases() {
+    if (!Near("follow one step", md3::FollowStep(0.0f, 1.0f, 0.1f, 0.1f), 0.6321205588285577)) return false;
+    if (!Near("follow no time", md3::FollowStep(0.2f, 0.9f, 0.0f, 0.1f), 0.2)) return false;
+    if (!Near("follow no tau", md3::FollowStep(0.2f, 0.9f, 0.1f, 0.0f), 0.9)) return false;
+    float value = 0.0f;
+    for (int i = 0; i < 200; ++i) value = md3::FollowStep(value, 1.0f, 0.05f, 0.1f);
+    if (!(value > 0.999)) {
+        std::printf("FAIL follow does not reach its target: %.6f\n", value);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +363,9 @@ int main() {
     }
     if (!FieldEditCases()) return 1;
     if (!FieldLeaveCases()) return 1;
+    if (!ProgressCases()) return 1;
+    if (!ToastCases()) return 1;
+    if (!FollowCases()) return 1;
 
     std::printf("md3_layout_test: all cases passed\n");
     return 0;

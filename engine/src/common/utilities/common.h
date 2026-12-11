@@ -58,14 +58,6 @@ char* snx_os_error(char* out, size_t size);
 char* snx_path_join(const char* a, const char* b);
 char* snx_dirname(const char* path);
 char* snx_absolute(const char* path);
-/* the last part of a path, after its last '/' or '\\' (either, on any host: names from other systems' paths too) */
-const char* snx_path_leaf(const char* path);
-/* the full path of a game's folder: outdir/title when outdir is given, else title's folder under recompiled/ in repo
-   or, without one, in the data folder beside the program argv0 names (snx_data_dir); made first when make is set.
-   NULL when it cannot be resolved (or made), the reason in errno (snx_os_error). The caller's to free */
-char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, const char* title, int make);
-/* a run length in seconds from text ("90", "2.5"): above zero, at most 1e9, nothing after the number. 0 otherwise */
-int snx_parse_seconds(const char* text, double* seconds);
 /* whether path is a full one, from a root (a drive's or a share's on Windows), not one relative to a working folder */
 int snx_path_is_full(const char* path);
 char* snx_executable(const char* argv0);
@@ -88,19 +80,11 @@ int snx_copy_tree(const char* src, const char* dst);
 /* dst a second name of the file src, on the same disk: nonzero when dst is there already, or the disk or system takes
    none (another volume, FAT), for the caller to copy instead */
 int snx_link_file(const char* src, const char* dst);
-/* link a symbolic link to target, which it names as given: nonzero when it cannot be made (on Windows, without the
-   right to make one: developer mode or an administrator) */
-int snx_symlink(const char* target, const char* link);
 int snx_path_within(const char* path, const char* parent);
 int snx_replace(const char* src, const char* dst);
 int snx_list_dir(const char* path, char*** names, size_t* count);
 void snx_free_strings(char** strings, size_t count);
 unsigned char* snx_read_file(const char* path, size_t* size);
-/* Whether the file at path holds a record of size bytes, its first magic_size bytes magic, that accept takes: it is
-   given each such record in the file, at any offset, until it takes one. What a compiled module was compiled for,
-   read from its descriptor in the file before the module is loaded */
-int snx_file_has_record(const char* path, const void* magic, size_t magic_size, size_t size,
-                        int (*accept)(const unsigned char* record, const void* context), const void* context);
 int snx_write_file(const char* path, const void* data, size_t size);
 /* Writes size bytes to a file that must not be there yet: the file is made exclusively, so two writers cannot take one
    name. A failed write deletes the file, and when that delete also fails the file stays and the error says so. 0; 1
@@ -149,10 +133,6 @@ char* snx_menu_kind_default(const char* folder, int kind);
 /* 1 while what an older build left at old is still there, for the caller to say each run where it is and that this
    build keeps it at now. Nothing is moved: the player does that */
 int snx_left_behind(const char* old, const char* now);
-/* 1 for a name the program has as the launcher, not as a game's copy: nxaevora-engine, nxaevora-engine-switch, the
-   AppImage's (ScarletNX-x86_64), in any case, without .exe or .AppImage. Started bare under another name it is a
-   game's copy, which says what is missing and never opens the menu */
-int snx_launcher_name(const char* name);
 /* A game's own files in its folder, where an older build kept them, and the kind of folder this one keeps each in: its
    log and threads.txt, its settings, its pipeline cache. A name starting with '.' follows the game's name; the others
    the folder has once, for all its games. The runtime says so for a game it runs, the menu for every game */
@@ -199,7 +179,6 @@ int snx_refuse_encrypted_dump(const char* path);
 /* Why folder cannot take what the drivers write there, and with run the games run from it: "is not there", "is not a
    folder", "cannot be written" or "is on a disk that runs no programs (noexec)"; NULL when it can */
 const char* snx_folder_unfit(const char* folder, int run);
-SnxU64 snx_free_space(const char* path);
 /* The disk path is on: its bytes free to this user and its size. 0, or -1 with the system's reason (snx_os_error) */
 int snx_disk_room(const char* path, SnxU64* free_bytes, SnxU64* total);
 /* 1 when a and b are on one disk (one file system), each a folder or one still to be made under the nearest folder
@@ -268,12 +247,6 @@ FILE* snx_fopen(const char* path, const char* mode);
    ("2026-10-25 11:30:02 [4242] "), in one write: two programs appending at once keep each line whole and named, and a
    text without an ending newline gets one. 0, or -1 with errno set */
 int snx_log_lines(const char* path, const char* text);
-/* An exclusive lock on the file at path, made when it is not there and left as it is, held until snx_unlock_file: 0
-   with *lock set, 1 when another holder has it (another program, or another lock of this one), -1 with errno. The
-   file's bytes stay free to be read and written by anyone: POSIX's flock, which only other locks see, and on Windows a
-   lock of one byte past any end the file reaches */
-int snx_lock_file(const char* path, intptr_t* lock);
-void snx_unlock_file(intptr_t lock);
 /* f to offset from its start, past 2 GiB too (fseek takes a long, 32 bits on Windows); 0, or nonzero */
 int snx_seek(FILE* f, SnxU64 offset);
 
@@ -299,22 +272,11 @@ int snx_title_parse(const char* text, SnxU64* id);
 int snx_addon_name(const char* base, const char* name, SnxU64* id);
 /* 1 when entry is an add-on entry of the game, its title ID in *id when id is not NULL */
 int snx_addon_entry_id(SnxU64 game, const char* entry, SnxU64* id);
-/* no version known: an update made before versions were kept, or from a dump without a content meta */
-#define SNX_NO_VERSION (~(SnxU64)0)
-/* the entry of the game's add-on id, an update's of version (SNX_NO_VERSION for none) */
-void snx_addon_entry(SnxU64 game, SnxU64 id, SnxU64 version, char entry[32]);
-/* the version an update's entry names, SNX_NO_VERSION for none */
-SnxU64 snx_addon_version(const char* entry);
 enum { SNX_ADDON_NONE, SNX_ADDON_UPDATE, SNX_ADDON_DLC };
 /* what the title id is to the game: SNX_ADDON_UPDATE for its patch (its ID with 0x800, as the console makes every
    patch's), SNX_ADDON_DLC for any other, SNX_ADDON_NONE for the game's own (or 0) */
 int snx_addon_kind(SnxU64 game, SnxU64 id);
-/* the game an add-on's ID would belong to by the usual numbering, for a dump without a content meta to name it: a
-   patch's ID less 0x800, add-on content's below its 0x1000 */
-SnxU64 snx_addon_guess(SnxU64 id);
 /* the ID a game's add-on content is numbered from, its control.nacp's AddOnContentBaseId (aoc:u's base ID): a DLC's
    data ID is it plus the DLC's index, 1 to 2047. The SDK's default for application when nacp is NULL or sets none */
 SnxU64 snx_nacp_aoc_base(const unsigned char* nacp, size_t size, SnxU64 application);
-/* the display version in a control.nacp ("1.2.0"), printable ASCII into version: 1, or 0 for none */
-int snx_nacp_version(const unsigned char* nacp, size_t size, char* version, size_t version_size);
 #endif

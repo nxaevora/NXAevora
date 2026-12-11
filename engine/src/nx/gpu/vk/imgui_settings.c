@@ -53,15 +53,14 @@ static const Preset PRESETS[] = {
 
 /* keyboard_map and gamepad_map have their own rows in place of a text field. mouse_native_address is the guest address
    of a word that a code patch of the game reads: a value that is not 8 aligned and mapped breaks the mouse look, so
-   only the launcher that installs the patch sets it. imgui and legacy_menu have no row: the engine menu reads them at
-   the start of the run. The showcase and the stats overlay have their rows on the Debug page, so the Display page
-   leaves them out */
+   only the launcher that installs the patch sets it. imgui has no row: it switches the debug windows, not the menu.
+   The showcase and the stats overlay have their rows on the Debug page, so the Display page leaves them out */
 /* A text setting that holds a whole number of megabytes: the window shows it as a number field */
 static const char* const NUMBER_TEXT[] = {"heap_max_mb"};
 enum { NUMBER_TEXT_MAX = 1048576 };
 
 static const char* const HIDDEN[] = {"keyboard_map", "mouse_native_address", "gamepad_map", "showcase",
-                                     "showcase_corner", "stats", "stats_corner", "imgui", "legacy_menu"};
+                                     "showcase_corner", "stats", "stats_corner", "imgui"};
 
 /* The rows of each player (gamepad_p1_device and the like) are left out: the window edits the settings every player
    shares and their button map */

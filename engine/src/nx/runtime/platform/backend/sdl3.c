@@ -19,6 +19,7 @@
 #include "nx/gpu/vk/engine_menu.h"
 #include "nx/gpu/vk/engine_menu_game.h"
 #include "nx/gpu/vk/engine_keyboard.h"
+#include "nx/gpu/vk/crash_view.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/gpu/vk/imgui_input.h"
 #include "nx/runtime/platform/log.h"
@@ -35,7 +36,6 @@
 #include "nx/runtime/platform/input_capture.h"
 #include "nx/runtime/platform/input_mode.h"
 #include "common/utilities/pad_sdl.h"
-#include "common/utilities/pad_screen.h"
 #include "common/utilities/exit_codes.h"
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +47,6 @@
 #include <time.h>
 #include "common/utilities/common.h"
 #include "common/utilities/window_icon.h"
-#include "nx/runtime/platform/controls_png.h"
 #include "common/utilities/build_info.h"
 
 /* the mode of this moment: the frontend resolves it after gamepad_scan and on a change of input_mode, and the renderer
@@ -94,13 +93,6 @@ static u64 g_menu_held_extra[SNX_GAMEPADS - 1];
 static int g_fullscreen;
 static void set_fullscreen(int on);
 static int g_shot_req;
-/* SDL's text input for the keyboard's box (overlay.h): the box it is on for (0: off), the system's keyboard asked for
-   again (a tap on the box's line), and the box's line SDL was last given, in window points */
-static struct {
-    u32 ticket;
-    int again;
-    SDL_Rect area;
-} g_typing;
 static int g_audio_ready;
 static int g_hidden;      /* the app is in the background */
 static int g_given_up;    /* the window went to a fatal error's screen: the renderer presents nothing more */
@@ -231,7 +223,7 @@ static void touch_set(int how, u64 id, const int picture[4], float px, float py)
 
 /* the touch screen's setting changed (the .ini's setter, on the main thread): the fingers or the mouse it no longer
    takes are lifted by the next video_poll, under the input_lock it holds already. Not here: the in-game menu sets it
-   from inside video_poll (overlay_controls), where taking the lock again would hang the thread */
+   under the UI's lock, where taking the lock again would hang the thread */
 static int g_touch_lift;
 void backend_touch_mode_set(const IniOpt* o, const char* v) {
     (void)o;
@@ -331,22 +323,6 @@ void backend_keyboard_hide(u32 ticket) {
     ui_unlock();
 }
 
-/* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the renderer uploads */
-static void controls_atlas(void) {
-    SDL_Surface* png = SDL_LoadPNG_IO(SDL_IOFromConstMem(snx_controls_png, snx_controls_png_size), true);
-    SDL_Surface* rgba = png ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : NULL;
-    u32* px = rgba ? malloc((size_t)rgba->w * (size_t)rgba->h * 4) : NULL;
-    if (px) {
-        for (int y = 0; y < rgba->h; y++)
-            memcpy(px + (size_t)y * (size_t)rgba->w, (const u8*)rgba->pixels + (size_t)y * (size_t)rgba->pitch,
-                   (size_t)rgba->w * 4);
-        ui_atlas_set(px, rgba->w, rgba->h);
-    } else
-        WARN("input: the on-screen controls' image could not be read: %s\n", SDL_GetError());
-    free(px);
-    SDL_DestroySurface(rgba);
-    SDL_DestroySurface(png);
-}
 /* a gamepad's motors are no buzz for a finger */
 static void buzzer_open(void) {
 }
@@ -390,7 +366,6 @@ void video_init(const char* title, const char* addons) {
     if (!g_win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
     snx_window_icon(g_win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
-    controls_atlas();
     vpad_set_store(ini_set);
     buzzer_open();
     SDL_GetWindowSizeInPixels(g_win, &w, &h);
@@ -439,7 +414,7 @@ static const char* HELP =
     "  Right stick  the mouse\n\n"
     "Runtime keys:\n"
     "  F1  this help\n"
-    "  F2  open or close the game's menu (arrows move, Enter or Space picks, Esc or Backspace goes back)\n"
+    "  F2  open or close the game's menu\n"
     "  F3  take a screenshot\n"
     "  F4  turn the FPS limit off or back on\n"
     "  F5  write every thread's state to the log\n"
@@ -582,22 +557,11 @@ static int g_padmap_pending; /* g_padmap_next waits to be applied */
 /* gamepad_map as it will be: the map that waits, else the one in use. Under ui_lock */
 static SnxPadMap padmap_own(void) { return g_padmap_pending ? g_padmap_next : gamepad_config()->own; }
 
-/* the map the player sees (the button in each control's place under what gamepad_map names, A and B swapped) */
-static SnxPadMap padmap_shown(const SnxPadMap* own) {
-    SnxPadScreen s;
-    SnxPadMap shown;
-    snx_pad_screen_start(&s);
-    s.own = *own;
-    s.swap_ab = g_settings.swap_a_b;
-    snx_pad_screen_map(&s, &shown);
-    return shown;
-}
-
 void backend_padmap_view(BackendPadMap* v) {
     ui_lock();
     SnxPadMap own = padmap_own();
     ui_unlock();
-    SnxPadMap shown = padmap_shown(&own);
+    SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
     v->custom = 0;
     for (int c = 0; c < BACKEND_PADMAP_CONTROLS; ++c) {
         v->bit[c] = shown.bit[c];
@@ -615,7 +579,7 @@ void backend_padmap_request(int control, int bit) {
     if (all) {
         snx_pad_map_unset(&own);
     } else {
-        SnxPadMap shown = padmap_shown(&own);
+        SnxPadMap shown = snx_pad_map_resolve(&own, g_settings.swap_a_b);
         refused = snx_pad_map_assign(&shown, control, bit);
         if (g_settings.swap_a_b) snx_pad_map_swap_ab(&shown); /* own is kept without the swap, which goes over it */
         own = shown;
@@ -823,11 +787,11 @@ static void set_fullscreen(int on) {
 }
 /* ---- a fatal error's box (plat.c's fatal): the game's menu panel (overlay.c) with the error, what it means and what
    to do, until the player closes it. The game's renderer lets go of the window first (its device may be what was
-   lost), and an SDL renderer of its own draws the panel's quads from the same atlas ---- */
+   lost), and a second ImGui context on an SDL renderer draws the MD3 C2 page (gpu/vk/crash_view.h) ---- */
 static char* g_fatal_left; /* an error another thread left for the main thread to show */
 static int g_fatal_taken;  /* the main thread is showing it */
 
-/* ui.h's quads, as the Vulkan renderer draws them (gpu/vk/ui.c): the atlas's premultiplied texels times their colour */
+/* ui.h's quads: the atlas's premultiplied texels times their colour */
 static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, const SnxUiList* l) {
     static const int corners[6] = {0, 1, 2, 0, 2, 3};
     int i;
@@ -845,7 +809,6 @@ static void ui_draw_sdl(SDL_Renderer* r, SDL_Texture* atlas, int aw, int ah, con
         SDL_RenderGeometry(r, atlas, v, 4, corners, 6);
     }
 }
-/* 0 when no box could be shown (no window, the renderer didn't let go, no renderer or atlas here) */
 /* Share Log, as the launcher's: scarletnx.log beside the game's log; its
    path in saved once written (else left as it was), what it did in said */
 static void fatal_share(const char* msg, const char* game_log, char* saved, size_t saved_size, char* said,
@@ -865,30 +828,43 @@ static void fatal_copy(const char* path, char* said, size_t size) {
     else
         snprintf(said, size, "The path could not be copied: %s", SDL_GetError());
 }
-enum { FATAL_LINK = SNX_OVERLAY_ERROR_ITEMS, FATAL_OUT }; /* past the items: the log's link, and the rest */
-/* what a press at x, y is on: an item, the link or the rest */
-static int fatal_at(const SnxOverlayError* panel, float x, float y) {
-    int i;
-    if (overlay_error_hit(&panel->link, x, y)) return FATAL_LINK;
-    for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i)
-        if (overlay_error_hit(&panel->items[i], x, y)) return i;
-    return FATAL_OUT;
+/* the log plat.c writes, in the state folder. Beside the game that is argv[0]'s folder, which may be relative (./
+   for ./MyGame): the page's link and file URI need an absolute path */
+static void fatal_log_path(char* out, size_t size) {
+    char* full;
+    snprintf(out, size, "%s%s.log", g_statedir, g_exename);
+    full = snx_absolute(out);
+    if (full && strlen(full) < size) memcpy(out, full, strlen(full) + 1);
+    free(full);
 }
+/* Share Log and Copy path for the C2 page (crash_view.h): the same as the old panel's items */
+typedef struct {
+    const char* msg;
+    const char* log_path;
+    char saved[1300];
+} FatalActions;
+static void fatal_share_action(void* user, SnxCrashModel* model) {
+    FatalActions* actions = user;
+    char said[SNX_CRASH_SAID];
+    fatal_share(actions->msg, actions->log_path, actions->saved, sizeof actions->saved, said, sizeof said);
+    snprintf(model->said, sizeof model->said, "%s", said);
+}
+static void fatal_copy_action(void* user, SnxCrashModel* model) {
+    FatalActions* actions = user;
+    char said[SNX_CRASH_SAID];
+    fatal_copy(actions->saved[0] ? actions->saved : actions->log_path, said, sizeof said);
+    snprintf(model->said, sizeof model->said, "%s", said);
+}
+/* 0 when the page could not start (no window, the renderer didn't let go, no renderer, no SDL3 or ImGui context) */
 static int fatal_screen(const char* msg) {
-    static const char* const how = "The game's log has what ran last: ";
-    char log_url[3608];
-    static SnxUiQuad quads[4096]; /* as many as the renderer's list: a long message's rows on a wide window */
-    SnxUiList l = {quads, 0, 4096};
-    char name[256], what[1400], log_path[1200], said[1400], saved[1300] = "", *full;
-    SnxOverlayError panel;
-    SDL_FingerID finger = 0;
-    int pointer = 0, pressed = FATAL_OUT, button = -1; /* pointer: 1 the left button, 2 a finger, 3 another button */
+    SnxCrashModel model;
+    SnxCrashHandlers handlers;
+    FatalActions actions;
+    char name[SNX_CRASH_GAME_NAME], log_path[SNX_CRASH_LOG_PATH], log_url[SNX_CRASH_LOG_URL];
+    const char* hint;
     SDL_Renderer* r;
-    SDL_Texture* atlas = NULL;
-    const u32* px;
-    int aw = 0, ah = 0, done = 0, i;
-    u32 version;
-    Uint64 since;
+    float display_scale;
+    int link;
     if (!g_win) return 0;
     __atomic_store_n(&g_given_up, 1, __ATOMIC_RELEASE);
     if (g_renderer_up && g_renderer->release_window && !g_renderer->release_window()) return 0;
@@ -896,147 +872,32 @@ static int fatal_screen(const char* msg) {
     r = SDL_CreateRenderer(g_win, "vulkan");
     if (!r) r = SDL_CreateRenderer(g_win, NULL);
     if (!r) {
-        LOG("video: no renderer for the error's box: %s\n", SDL_GetError());
+        LOG("video: no renderer for the error's page: %s\n", SDL_GetError());
         return 0;
     }
-    controls_atlas(); /* the renderer freed its copy once it had it */
-    ui_lock();
-    px = ui_atlas(&aw, &ah, &version);
-    if (px) {
-        SDL_Surface* image = SDL_CreateSurfaceFrom(aw, ah, SDL_PIXELFORMAT_RGBA32, (void*)px, aw * 4);
-        if (image) atlas = SDL_CreateTextureFromSurface(r, image);
-        SDL_DestroySurface(image);
+    {
+        const size_t wrote = snx_crash_upper_utf8(name, sizeof name, g_title);
+        snprintf(name + wrote, sizeof name - wrote, " \xC2\xB7 NXAevora");
     }
-    ui_unlock();
-    if (!atlas) {
-        LOG("video: no atlas for the error's box: %s\n", SDL_GetError());
+    fatal_log_path(log_path, sizeof log_path);
+    log_url[0] = 0;
+    /* a link only to a log that is there: plat.c makes it once the game's code has loaded, so an error before that has
+       none, and the path stays plain text */
+    link = snx_is_file(log_path) && fatal_log_url(log_path, log_url, sizeof log_url);
+    hint = fatal_hint(msg);
+    snx_crash_model_fill(&model, name, msg, hint, log_path, log_url, link, "");
+    actions.msg = msg;
+    actions.log_path = log_path;
+    actions.saved[0] = 0;
+    handlers.share = fatal_share_action;
+    handlers.copy = fatal_copy_action;
+    handlers.user = &actions;
+    display_scale = SDL_GetWindowDisplayScale(g_win);
+    if (display_scale <= 0) display_scale = 1.0f;
+    if (!snx_crash_screen_run(g_win, r, &model, &handlers, display_scale)) {
         SDL_DestroyRenderer(r);
         return 0;
     }
-    SDL_SetTextureBlendMode(atlas, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-    SDL_SetTextureScaleMode(atlas, SDL_SCALEMODE_NEAREST);
-    for (i = 0; g_title[i] && i < (int)sizeof name - 1; ++i)
-        name[i] = g_title[i] >= 'a' && g_title[i] <= 'z' ? (char)(g_title[i] - 32) : g_title[i];
-    name[i] = 0;
-    memset(&panel, 0, sizeof panel);
-    panel.name = name;
-    panel.msg = msg;
-    panel.how = what;
-    panel.focus = SNX_OVERLAY_ERROR_CLOSE;
-    /* the log plat.c writes, in the state folder. Beside the game that is argv[0]'s folder, which may be relative (./
-       for ./MyGame): Share Log and a file URI need an absolute path */
-    snprintf(log_path, sizeof log_path, "%s%s.log", g_statedir, g_exename);
-    full = snx_absolute(log_path);
-    if (full && strlen(full) < sizeof log_path) memcpy(log_path, full, strlen(full) + 1);
-    free(full);
-    /* a link only to a log that is there: plat.c makes it once the game's code has loaded, so an error before that has
-       none, and the path stays plain text */
-    if (snx_is_file(log_path) && fatal_log_url(log_path, log_url, sizeof log_url)) {
-        snprintf(what, sizeof what, "%s", how);
-        panel.log = log_path;
-    } else
-        snprintf(what, sizeof what, "%s%s", how, log_path);
-    since = SDL_GetTicks();
-    while (!done) {
-        SDL_Event e;
-        int w = 0, h = 0, item = -1, at;
-        float x, y;
-        SDL_GetRenderOutputSize(r, &w, &h);
-        l.n = 0;
-        overlay_error_draw(&l, w, h, &panel);
-        while (SDL_PollEvent(&e)) {
-            switch (e.type) {
-                case SDL_EVENT_QUIT:
-                case SDL_EVENT_WINDOW_CLOSE_REQUESTED: done = 1; break;
-                /* a press made on this box: not a key held from the game, nor one that came as the error did. Up and
-                   Down move between the items, Enter and Space do the one in focus, any other key closes */
-                case SDL_EVENT_KEY_DOWN:
-                    if (e.key.repeat || SDL_GetTicks() - since <= 500) break;
-                    if (e.key.key == SDLK_UP)
-                        panel.focus = (panel.focus + SNX_OVERLAY_ERROR_ITEMS - 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.key.key == SDLK_DOWN || e.key.key == SDLK_TAB)
-                        panel.focus = (panel.focus + 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE)
-                        item = panel.focus;
-                    else
-                        done = 1;
-                    break;
-                /* a gamepad's the same: the D-pad moves, A does the item in focus, any other button closes */
-                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: button = e.gbutton.button; break;
-                case SDL_EVENT_GAMEPAD_BUTTON_UP:
-                    if (e.gbutton.button != button) break;
-                    button = -1;
-                    if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP)
-                        panel.focus = (panel.focus + SNX_OVERLAY_ERROR_ITEMS - 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN)
-                        panel.focus = (panel.focus + 1) % SNX_OVERLAY_ERROR_ITEMS;
-                    else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
-                        item = panel.focus;
-                    else
-                        done = 1;
-                    break;
-                /* a click or a tap does what it is let go on, if it went down there: an item, the log's link (which
-                   opens it), anywhere else closes. Any other mouse button closes, as before there were items */
-                case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                    if (e.button.which == SDL_TOUCH_MOUSEID || pointer) break;
-                    pointer = e.button.button == SDL_BUTTON_LEFT ? 1 : 3;
-                    pressed = SDL_RenderCoordinatesFromWindow(r, e.button.x, e.button.y, &x, &y)
-                                  ? fatal_at(&panel, x, y)
-                                  : FATAL_OUT;
-                    break;
-                case SDL_EVENT_FINGER_DOWN:
-                    if (pointer) break;
-                    pointer = 2;
-                    finger = e.tfinger.fingerID;
-                    pressed = fatal_at(&panel, e.tfinger.x * (float)w, e.tfinger.y * (float)h);
-                    break;
-                case SDL_EVENT_MOUSE_BUTTON_UP:
-                case SDL_EVENT_FINGER_UP:
-                    if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                        if ((pointer != 1 && pointer != 3) || e.button.which == SDL_TOUCH_MOUSEID) break;
-                        at = pointer == 3 ? FATAL_OUT
-                             : SDL_RenderCoordinatesFromWindow(r, e.button.x, e.button.y, &x, &y)
-                                 ? fatal_at(&panel, x, y)
-                                 : FATAL_OUT;
-                    } else {
-                        if (pointer != 2 || e.tfinger.fingerID != finger) break;
-                        at = fatal_at(&panel, e.tfinger.x * (float)w, e.tfinger.y * (float)h);
-                    }
-                    if (pointer == 3 || (at == pressed && at == FATAL_OUT))
-                        done = 1;
-                    else if (at == pressed && at == FATAL_LINK) {
-                        if (!SDL_OpenURL(log_url)) LOG("video: could not open the log: %s\n", SDL_GetError());
-                    } else if (at == pressed)
-                        item = at;
-                    pointer = 0;
-                    pressed = FATAL_OUT;
-                    break;
-                case SDL_EVENT_FINGER_CANCELED:
-                    if (pointer == 2 && e.tfinger.fingerID == finger) {
-                        pointer = 0;
-                        pressed = FATAL_OUT;
-                    }
-                    break;
-            }
-            if (item == SNX_OVERLAY_ERROR_CLOSE) done = 1;
-            if (item == SNX_OVERLAY_ERROR_SHARE || item == SNX_OVERLAY_ERROR_COPY) {
-                panel.focus = item;
-                if (item == SNX_OVERLAY_ERROR_SHARE)
-                    fatal_share(msg, log_path, saved, sizeof saved, said, sizeof said);
-                else
-                    fatal_copy(saved[0] ? saved : log_path, said, sizeof said);
-                panel.said = said;
-            }
-            item = -1;
-        }
-        /* where the game's picture was: the device that drew it may be gone */
-        SDL_SetRenderDrawColor(r, 0x14, 0x14, 0x16, 255);
-        SDL_RenderClear(r);
-        ui_draw_sdl(r, atlas, aw, ah, &l);
-        SDL_RenderPresent(r);
-        SDL_Delay(16);
-    }
-    SDL_DestroyTexture(atlas);
     SDL_DestroyRenderer(r);
     return 1;
 }
@@ -1065,6 +926,8 @@ void win_fatal_log(const char* msg) {
    the log and on stderr. Nothing for an unattended run, where nobody would close it */
 void win_fatal_box(const char* msg) {
     if (g_opt_headless || unattended_active()) return;
+    /* a host exception showed its own box in the crash report: no SDL and no ImGui on a heap that may be broken */
+    if (snx_crash_report_boxed()) return;
     if (SDL_IsMainThread()) {
         /* an error another thread left first: this one followed from it */
         char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);
@@ -1228,92 +1091,32 @@ static u64 finger_id(const SDL_TouchFingerEvent* f) {
     return (u64)f->fingerID | (f->touchID == SDL_PEN_TOUCHID ? 1ull << 63 : 0);
 }
 static u64 g_menu_pointer_finger; /* the finger that drives the engine menu's pointer, 0 when none */
-static void menu_open(int open) {
-    if (overlay_shown() != open) overlay_toggle();
-    vpad_release();
-    keys_release_all();
-    /* a finger or button down before this (Home on the on-screen controls opened it) lifts without a tap */
-    overlay_pointers_reset();
-}
-/* The menu of this run: the legacy overlay, the engine menu while the Dear ImGui windows run, or none. */
-static int engine_choice(void) {
-    return engine_menu_choice(__atomic_load_n(&g_settings.imgui, __ATOMIC_RELAXED),
-                              __atomic_load_n(&g_settings.legacy_menu, __ATOMIC_RELAXED), imgui_input_running());
-}
+/* The menu of this run: the engine menu while the Dear ImGui windows run, else none. */
+static int engine_choice(void) { return engine_menu_choice(imgui_input_running()); }
 /* One line, once per run: an opener found no menu because the engine menu's windows did not start. */
 static void menu_unavailable(void) {
     LOG_LIMIT(1, "engine menu: not available, the ImGui windows did not start\n");
 }
-/* Opens or closes the menu of the run, with the releases that a menu takes (the legacy menu's, in menu_open). */
+/* Opens or closes the engine menu, with the releases that a menu takes. */
 static void game_menu_toggle(void) {
-    int choice = engine_choice();
-    if (choice == ENGINE_MENU_ENGINE) {
-        int was = engine_menu_active();
-        engine_menu_toggle();
-        if (!was) g_menu_pointer_finger = 0; /* a new open starts with no finger */
-        vpad_release();
-        keys_release_all();
-        overlay_pointers_reset();
-        keycap_cancel();
-    } else if (choice == ENGINE_MENU_LEGACY) {
-        menu_open(!overlay_shown());
-    } else {
+    if (engine_choice() != ENGINE_MENU_ENGINE) {
         menu_unavailable();
+        return;
     }
+    int was = engine_menu_active();
+    engine_menu_toggle();
+    if (!was) g_menu_pointer_finger = 0; /* a new open starts with no finger */
+    vpad_release();
+    keys_release_all();
+    keycap_cancel();
 }
-/* The on-screen controls' menu button: it opens the engine menu, or the legacy one where that opens. */
-static void game_menu_press(void) {
-    int choice = engine_choice();
-    if (choice == ENGINE_MENU_ENGINE)
-        game_menu_toggle();
-    else if (choice == ENGINE_MENU_LEGACY && overlay_menu_opens())
-        menu_open(1);
-    else if (choice == ENGINE_MENU_NONE)
-        menu_unavailable();
-}
-/* the menu of the run closed on the frontend's thread: the engine menu's windows, which replace the legacy menu, or
-   the legacy overlay. A load from the Game page calls this first */
+/* the menu of the run closed on the frontend's thread: a load from the Game page calls this first */
 void overlay_menu_close(void) {
-    if (engine_menu_active()) {
-        engine_menu_close();
-        vpad_release();
-        keys_release_all();
-        overlay_pointers_reset();
-        keycap_cancel();
-    }
-    if (overlay_shown()) menu_open(0);
-}
-static void overlay_do(int action) {
-    if (action == OVERLAY_TYPE) g_typing.again = 1; /* a tap on the box's line: the system's keyboard again */
-    if (action == OVERLAY_CLOSE) menu_open(0);
-}
-/* the keyboard's box, under no menu: the text typed, Backspace, Return and Esc, a paste (Ctrl+V, the system key's V
-   on a Mac), and no other key, which would reach the game or a hotkey; Alt+Return still switches fullscreen */
-static int keyboard_event(const SDL_Event* e) {
-    if (e->type == SDL_EVENT_TEXT_INPUT) {
-        overlay_keyboard_type(e->text.text);
-        return 1;
-    }
-    switch (e->key.key) {
-        case SDLK_BACKSPACE: overlay_keyboard_key(OVERLAY_KEY_BACKSPACE); break;
-        case SDLK_RETURN:
-        case SDLK_KP_ENTER:
-            if (e->key.mod & SDL_KMOD_ALT) return 0;
-            if (!e->key.repeat) overlay_keyboard_key(OVERLAY_KEY_ENTER);
-            break;
-        case SDLK_ESCAPE:
-            if (!e->key.repeat) overlay_keyboard_key(OVERLAY_KEY_CANCEL);
-            break;
-        case SDLK_V:
-            if (e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) {
-                char* paste = SDL_GetClipboardText();
-                if (paste) overlay_keyboard_type(paste);
-                SDL_free(paste);
-            }
-            break;
-        default: break;
-    }
-    return 1;
+    if (!engine_menu_active()) return;
+    engine_menu_close();
+    vpad_release();
+    keys_release_all();
+    keycap_cancel();
 }
 /* One finger on the engine menu's pointer: the first finger drives it as the mouse's left button does. */
 static void menu_pointer_event(const SDL_Event* e) {
@@ -1337,8 +1140,6 @@ static void menu_pointer_event(const SDL_Event* e) {
     }
 }
 static int menu_event(const SDL_Event* e) {
-    int w, h;
-    float d;
     int choice = engine_choice();
     int mode = input_mode_current();
     /* F2 is an engine hotkey, so it opens and closes the menu in both modes; the back key is a key, the pad's Guide a
@@ -1357,45 +1158,37 @@ static int menu_event(const SDL_Event* e) {
                 game_menu_toggle();
             return 1;
         }
-        if (choice == ENGINE_MENU_NONE) {
-            menu_unavailable();
-            return 0;
-        }
-        if (overlay_menu_opens()) {
-            if (vpad_editing())
-                vpad_edit(0);
-            else
-                menu_open(!overlay_shown());
-            return 1;
-        }
+        menu_unavailable();
+        return 0;
     }
     if (vpad_editing() && e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE) {
         vpad_edit(0);
         return 1;
     }
-    if (!overlay_shown() && overlay_keyboard_shown() && overlay_windows_run()) {
-        /* the ImGui dialog takes the box's gamepad, fingers and keys before the menu's own gate; the legacy kb_pad
-           stays idle */
+    if (!engine_menu_active() && overlay_keyboard_shown()) {
+        /* the box has the input while it shows; the ImGui dialog gets the gamepad and the fingers when it runs */
         if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             /* a button's start is the mode's, its end always passes */
-            if (e->type == SDL_EVENT_GAMEPAD_BUTTON_UP || input_mode_accept(mode, INPUT_CLASS_GAMEPAD))
+            if (overlay_windows_run() &&
+                (e->type == SDL_EVENT_GAMEPAD_BUTTON_UP || input_mode_accept(mode, INPUT_CLASS_GAMEPAD)))
                 engine_keyboard_gamepad_button(e->gbutton.button, e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
             return 1;
         }
         if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             /* a stick back to center is an end: it always passes */
-            if (e->gaxis.value == 0 || input_mode_accept(mode, INPUT_CLASS_GAMEPAD))
+            if (overlay_windows_run() && (e->gaxis.value == 0 || input_mode_accept(mode, INPUT_CLASS_GAMEPAD)))
                 engine_keyboard_gamepad_axis(e->gaxis.axis, (int)e->gaxis.value);
             return 1;
         }
         if (e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_MOTION ||
             e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
-            menu_pointer_event(e);
+            if (overlay_windows_run()) menu_pointer_event(e);
             return 1;
         }
-        /* the keys and the text are already in the ImGui queue (imgui_sdl_event): they must not reach the game */
-        if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP ||
-            e->type == SDL_EVENT_TEXT_INPUT)
+        /* the keys, the text and the mouse are the dialog's: they must not reach the game */
+        if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_TEXT_INPUT ||
+            e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP ||
+            e->type == SDL_EVENT_MOUSE_MOTION || e->type == SDL_EVENT_MOUSE_WHEEL)
             return 1;
     }
     if (choice == ENGINE_MENU_ENGINE) {
@@ -1430,74 +1223,7 @@ static int menu_event(const SDL_Event* e) {
         }
         return 0;
     }
-    if (!overlay_shown() && !overlay_keyboard_shown()) return 0;
-    if (!overlay_shown() && (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_TEXT_INPUT)) {
-        int key_class = e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE ? INPUT_CLASS_HOTKEY
-                                                                                  : INPUT_CLASS_KEY;
-        if (!input_mode_menu_accept(mode, key_class, input_mode_pad_connected())) return 1;
-        return keyboard_event(e);
-    }
-    if (e->type == SDL_EVENT_KEY_DOWN &&
-        input_mode_accept(mode, e->key.key == SDLK_ESCAPE ? INPUT_CLASS_HOTKEY : INPUT_CLASS_KEY)) {
-        switch (e->key.key) {
-            case SDLK_UP: overlay_move(-1); break;
-            case SDLK_DOWN: overlay_move(1); break;
-            case SDLK_LEFT: overlay_side(-1); break;
-            case SDLK_RIGHT: overlay_side(1); break;
-            case SDLK_RETURN:
-            case SDLK_SPACE:
-                if (!e->key.repeat) overlay_do(overlay_select());
-                break;
-            case SDLK_ESCAPE:
-            case SDLK_BACKSPACE:
-                if (!e->key.repeat) overlay_do(overlay_back());
-                break;
-            default: break;
-        }
-    } else if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && input_mode_accept(mode, INPUT_CLASS_GAMEPAD)) {
-        /* the pads' presses act on the menu from the poll: a button stays out of the game while it shows */
-    } else if (e->type == SDL_EVENT_MOUSE_WHEEL && input_mode_accept(mode, INPUT_CLASS_MOUSE)) {
-        /* a notch up is a row up, as the system turns the wheel */
-        if (overlay_shown()) overlay_scroll(-e->wheel.integer_y);
-    } else if (e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_MOTION ||
-               e->type == SDL_EVENT_FINGER_UP) {
-        /* a finger on an on-screen control stays the controls': their presses move the menu */
-        int safe[4];
-        float x, y;
-        backend_window_size(&w, &h);
-        backend_window_safe(&safe[0], &safe[1], &safe[2], &safe[3]);
-        x = e->tfinger.x * (float)w;
-        y = e->tfinger.y * (float)h;
-        if (e->type == SDL_EVENT_FINGER_DOWN)
-            overlay_pointer_down(finger_id(&e->tfinger), x, y, safe);
-        else if (e->type == SDL_EVENT_FINGER_MOTION)
-            overlay_pointer_move(finger_id(&e->tfinger), x, y, safe);
-        else
-            overlay_do(overlay_pointer_up(finger_id(&e->tfinger), x, y, w, h));
-    } else if (input_mode_accept(mode, INPUT_CLASS_MOUSE) &&
-               (((e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-                 e->button.which != SDL_TOUCH_MOUSEID && e->button.button == SDL_BUTTON_LEFT) ||
-                (e->type == SDL_EVENT_MOUSE_MOTION && e->motion.which != SDL_TOUCH_MOUSEID))) {
-        /* the mouse's left button as one more finger, as touch_mouse makes it while the menu is closed */
-        int safe[4];
-        float x = e->type == SDL_EVENT_MOUSE_MOTION ? e->motion.x : e->button.x,
-              y = e->type == SDL_EVENT_MOUSE_MOTION ? e->motion.y : e->button.y;
-        backend_window_size(&w, &h);
-        backend_window_safe(&safe[0], &safe[1], &safe[2], &safe[3]);
-        d = SDL_GetWindowPixelDensity(g_win);
-        if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
-            overlay_pointer_down(SNX_TOUCH_MOUSE, x * d, y * d, safe);
-        else if (e->type == SDL_EVENT_MOUSE_MOTION)
-            overlay_pointer_move(SNX_TOUCH_MOUSE, x * d, y * d, safe);
-        else
-            overlay_do(overlay_pointer_up(SNX_TOUCH_MOUSE, x * d, y * d, w, h));
-    } else if (e->type == SDL_EVENT_FINGER_CANCELED) {
-        overlay_pointer_cancel(finger_id(&e->tfinger));
-        return 0; /* the game's touch screen lets it go too */
-    } else if (e->type != SDL_EVENT_FINGER_MOTION && e->type != SDL_EVENT_MOUSE_BUTTON_DOWN &&
-               e->type != SDL_EVENT_MOUSE_BUTTON_UP && e->type != SDL_EVENT_MOUSE_MOTION)
-        return 0; /* the window's events, and keys let go: the game still has them */
-    return 1;
+    return 0;
 }
 static int overlay_event(const SDL_Event* e) {
     int taken;
@@ -1725,7 +1451,7 @@ static void press_pads_held(void) {
    mode is over the screen, they take what they would take over the game, and nothing presses */
 static int press_event(const SDL_Event* e) {
     u32* held;
-    int bit, listening = g_press.listening && !overlay_shown() && !vpad_editing() && !engine_menu_active();
+    int bit, listening = g_press.listening && !vpad_editing() && !engine_menu_active();
     switch (e->type) {
         case SDL_EVENT_GAMEPAD_REMOVED:
             for (bit = 0; bit < SNX_GAMEPADS; ++bit)
@@ -1801,49 +1527,15 @@ static int press_event(const SDL_Event* e) {
     }
     return 0;
 }
-/* SDL's text input on while the keyboard's box shows with no menu over it, for the kind of text it asks, at its line:
-   where an input method puts its window, and what the system's keyboard leaves in view. The box's answer goes to am
-   once no lock of the UI's is held, as am shows the box under its own */
+/* The keyboard's box answer goes to am once no lock of the UI's is held, as am shows the box under its own. The
+   dialog's text input is the ImGui window's (imgui_sdl.c) */
 static void keyboard_sync(void) {
     char text[OVERLAY_KB_TEXT];
-    OverlayTyping t;
     u32 ticket = 0;
-    int shown, answer, w, h;
-    backend_window_size(&w, &h);
+    int answer;
     ui_lock();
-    shown = !overlay_shown() && overlay_keyboard_typing(w, h, &t);
     answer = overlay_keyboard_take(&ticket, text, sizeof text);
     ui_unlock();
-    if (shown) {
-        float d = SDL_GetWindowPixelDensity(g_win);
-        SDL_Rect r;
-        if (d <= 0) d = 1;
-        r.x = (int)(t.line.x / d);
-        r.y = (int)(t.line.y / d);
-        r.w = (int)(t.line.w / d);
-        r.h = (int)(t.line.h / d);
-        if (r.x != g_typing.area.x || r.y != g_typing.area.y || r.w != g_typing.area.w || r.h != g_typing.area.h) {
-            SDL_SetTextInputArea(g_win, &r, 0);
-            g_typing.area = r;
-        }
-    }
-    if (shown && (t.ticket != g_typing.ticket || g_typing.again)) {
-        SDL_PropertiesID props = SDL_CreateProperties();
-        SDL_TextInputType type = t.numbers && t.password ? SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN
-                                 : t.numbers             ? SDL_TEXTINPUT_TYPE_NUMBER
-                                 : t.password            ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
-                                                         : SDL_TEXTINPUT_TYPE_TEXT;
-        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, type);
-        SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false); /* Return gives the line */
-        if (!SDL_StartTextInputWithProperties(g_win, props))
-            WARN_LIMIT(4, "input: SDL could not start text input for the keyboard's box: %s\n", SDL_GetError());
-        SDL_DestroyProperties(props);
-        g_typing.ticket = t.ticket;
-        g_typing.again = 0;
-    } else if (!shown && g_typing.ticket) {
-        SDL_StopTextInput(g_win);
-        g_typing.ticket = 0;
-    }
     if (answer >= 0) am_keyboard_answered(ticket, answer, text);
 }
 /* the picture's pixels for each point of the window: the windows work in pixels, SDL's mouse in points */
@@ -1867,7 +1559,7 @@ void video_poll(void) {
     }
     /* the menu, or the keyboard's box, had the controls when this poll began: the press that closes it (B, or A that
        gives the box's line) is in this poll's state */
-    int menu_had = overlay_shown() || vpad_editing() || overlay_keyboard_shown() || engine_menu_active();
+    int menu_had = vpad_editing() || overlay_keyboard_shown() || engine_menu_active();
     window_changes_apply();
     /* the window's change and an .ini reload both set g_settings.input_mode: resolve it again when it changed, before
        the first gate of this poll */
@@ -1879,7 +1571,7 @@ void video_poll(void) {
            give it to the dialog as text, so the paste follows the same insert rule as the typed text */
         if (input_mode_menu_accept(input_mode_current(), INPUT_CLASS_KEY, input_mode_pad_connected()) &&
             e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_V &&
-            (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && !overlay_shown() &&
+            (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && !engine_menu_active() &&
             overlay_keyboard_shown() && overlay_windows_run()) {
             char* paste = SDL_GetClipboardText();
             if (paste != NULL) {
@@ -1889,8 +1581,7 @@ void video_poll(void) {
         }
         if (keycap_event(&e)) continue; /* a key capture is the user's explicit action: it works in both modes */
         if (imgui_sdl_event(&e, imgui_density(), g_mouse_captured,
-                            engine_menu_active() || overlay_keyboard_shown() ||
-                                (!overlay_shown() && !prepare_screen_shown()),
+                            engine_menu_active() || overlay_keyboard_shown() || !prepare_screen_shown(),
                             engine_menu_active(), overlay_keyboard_shown() && overlay_windows_run()))
             continue;
         if (press_event(&e)) continue;
@@ -1964,7 +1655,6 @@ void video_poll(void) {
                 g_alt_held = 0;
                 ui_lock();
                 vpad_release();
-                overlay_pointers_reset(); /* lifts that come without their presses don't tap the menu */
                 ui_unlock();
                 /* SDL leaves a held mouse button to the system's implicit grab, whose release may go to the window
                    that took the focus: the game's touch from the mouse lifts now (a later release finds it up) */
@@ -1991,8 +1681,8 @@ void video_poll(void) {
        scripted too, but the stick keys (40..47) are no npad buttons */
     static u64 script_was; /* the scripted buttons of the last poll: a Home press opens or closes the menu */
     if (!g_opt_headless) {
-        imgui_sdl_text_input(g_win, g_typing.ticket != 0, imgui_density());
-        mouse_capture_update(overlay_shown() || vpad_editing() || overlay_keyboard_shown() || engine_menu_active() ||
+        imgui_sdl_text_input(g_win, imgui_density());
+        mouse_capture_update(vpad_editing() || overlay_keyboard_shown() || engine_menu_active() ||
                              imgui_input_wants().release);
     }
     int mode = input_mode_current();
@@ -2090,10 +1780,7 @@ void video_poll(void) {
         ui_lock();
         vpad_state(&vb, vs);
         acts = vpad_actions();
-        if ((acts & SNX_VPAD_DO_MENU) && (engine_choice() == ENGINE_MENU_ENGINE || overlay_menu_opens()))
-            game_menu_press();
-        /* with the menu open, the pads move it: the on-screen controls' and the connected ones', sticks too */
-        overlay_do(overlay_controls(vb | pb | (s & 0xFFFFFull), vs[0] || vs[1] ? vs : pad, SDL_GetTicks()));
+        if (acts & SNX_VPAD_DO_MENU) game_menu_toggle();
         ui_unlock();
         nonpad |= vb;
         if (vs[0] || vs[1]) {
@@ -2114,7 +1801,7 @@ void video_poll(void) {
         for (int i = 0; i < SNX_GAMEPADS - 1; i++) g_menu_held_extra[i] |= g_hle.hid.pad_extra[i].buttons;
     }
     /* the game's menu, the controls' edit mode, the keyboard's box or the engine menu has them */
-    if (menu_had || overlay_shown() || vpad_editing() || overlay_keyboard_shown() || engine_menu_active()) {
+    if (menu_had || vpad_editing() || overlay_keyboard_shown() || engine_menu_active()) {
         g_menu_held = nonpad;
         g_menu_held_pad0 = g_hle.hid.pad1.buttons;
         b = 0;
@@ -2195,7 +1882,7 @@ void frontend_frame(void) {
     /* the controls and the menu stay on the window while the game shows nothing new, and so does its last frame while
        it is paused */
     if (g_renderer->refresh &&
-        (overlay_shown() || overlay_keyboard_shown() || vpad_shown() || engine_menu_active() || game_paused() ||
+        (overlay_keyboard_shown() || vpad_shown() || engine_menu_active() || game_paused() ||
          overlay_toasting(plat_ns()) || __atomic_load_n(&g_settings.showcase, __ATOMIC_RELAXED) ||
          __atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED) || imgui_input_refresh_wanted()))
         g_renderer->refresh();

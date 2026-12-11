@@ -107,8 +107,6 @@ void snx_link_names_free(SnxLinkNames* names) {
 
 void snx_link_put32(unsigned char* p, uint32_t value) { snx_st_le32(p, value); }
 
-void snx_link_put64(unsigned char* p, uint64_t value) { snx_st_le64(p, value); }
-
 int snx_link_rel32(unsigned char* p, uint64_t target, uint64_t place) {
     /* in unsigned arithmetic, then read as signed: the difference wraps where a signed one would overflow */
     uint64_t difference = target - place;

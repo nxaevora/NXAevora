@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-// The engine menu's pure rules (src/nx/gpu/vk/engine_menu.cpp): the menu of a run from imgui, legacy_menu and whether
-// the ImGui windows run, the SDL gamepad control to ImGui key mapping, and one finger as the pointer. Every expected
-// value comes from the decisions: the legacy menu without the Dear ImGui windows or with legacy_menu, the engine menu
-// only with imgui=1 and legacy_menu=0 and the windows running, no menu when they did not start, the physical face
-// positions (south = activate, east = back), and only the first finger driving the pointer.
+// The engine menu's pure rules (src/nx/gpu/vk/engine_menu.cpp): the menu of a run from whether the ImGui windows run,
+// the SDL gamepad control to ImGui key mapping, and one finger as the pointer. Every expected value comes from the
+// decisions: the engine menu when the windows run, no menu when they did not start, the physical face positions
+// (south = activate, east = back), and only the first finger driving the pointer.
 // The capture rule (src/nx/gpu/vk/engine_menu_input.cpp): a capture stays while its page draws in each frame and the
 // menu is open, stops in the first frame after a frame without the page or when the menu is not open, a reset stops
 // it, and a new start clears the note that the last key has no name. A button map row's chip names the control that
@@ -36,8 +35,8 @@ void Check(bool ok, const char* what) {
     std::exit(1);
 }
 
-void CheckChoice(int imgui, int legacy_menu, int running, int expected, const char* what) {
-    Check(engine_menu_choice(imgui, legacy_menu, running) == expected, what);
+void CheckChoice(int running, int expected, const char* what) {
+    Check(engine_menu_choice(running) == expected, what);
 }
 
 void CheckPointer(EngineMenuPointer p, int action, float x, float y, const char* what) {
@@ -174,9 +173,9 @@ void CheckPadClearLookup() {
     Check(snx_pad_map_find(&map, 2) == SNX_PAD_NONE, "a button on no control has no lookup result");
 }
 
-// The keys of the Debug section of settings.txt, but imgui, legacy_menu and
-// imgui_test, which the page does not show. The list is written here because
-// the test has no settings.txt: each key must appear in the page once.
+// The keys of the Debug section of settings.txt, but imgui and imgui_test,
+// which the page does not show. The list is written here because the test has
+// no settings.txt: each key must appear in the page once.
 const char* const kDebugKeys[] = {
     "log",         "log_max",          "auto_stub_ipc",     "diag",            "vk_validation",
     "native_astc", "native_bc",        "native_etc2",       "slp_vectorizer",  "fpsr_flags",
@@ -204,9 +203,8 @@ void CheckDebugPage() {
         Check(found == 1, kDebugKeys[k]);
     }
 
-    // imgui, legacy_menu and the deleted imgui_test are not on the page.
+    // imgui and the deleted imgui_test are not on the page.
     Check(EngineMenuDebugEntryOfKey("imgui") == nullptr, "imgui stays off the page");
-    Check(EngineMenuDebugEntryOfKey("legacy_menu") == nullptr, "legacy_menu stays off the page");
     Check(EngineMenuDebugEntryOfKey("imgui_test") == nullptr, "imgui_test is gone");
     Check(EngineMenuDebugEntryOfKey(nullptr) == nullptr, "a null key is not on the page");
 
@@ -473,14 +471,8 @@ void CheckControllersPage() {
 } // namespace
 
 int main() {
-    CheckChoice(0, 0, 0, ENGINE_MENU_LEGACY, "imgui=0 uses the legacy menu");
-    CheckChoice(0, 0, 1, ENGINE_MENU_LEGACY, "imgui=0 with the windows running uses the legacy menu");
-    CheckChoice(0, 1, 0, ENGINE_MENU_LEGACY, "imgui=0 with legacy_menu=1 uses the legacy menu");
-    CheckChoice(0, 1, 1, ENGINE_MENU_LEGACY, "imgui=0 with legacy_menu=1 and the windows running uses the legacy menu");
-    CheckChoice(1, 0, 0, ENGINE_MENU_NONE, "imgui=1 without legacy_menu and the windows not running has no menu");
-    CheckChoice(1, 0, 1, ENGINE_MENU_ENGINE, "imgui=1 without legacy_menu uses the engine menu");
-    CheckChoice(1, 1, 0, ENGINE_MENU_LEGACY, "legacy_menu=1 with the windows not running uses the legacy menu");
-    CheckChoice(1, 1, 1, ENGINE_MENU_LEGACY, "legacy_menu=1 uses the legacy menu");
+    CheckChoice(1, ENGINE_MENU_ENGINE, "the windows running use the engine menu");
+    CheckChoice(0, ENGINE_MENU_NONE, "the windows not running have no menu");
 
     {
         uint64_t first = 0;

@@ -111,36 +111,6 @@ int SnapToStep(int value, int min, int max, int step) {
     return std::clamp(snapped, min, max);
 }
 
-void EncodeUtf8(uint32_t codepoint, char out[5]) {
-    if (codepoint < 0x80u) {
-        out[0] = static_cast<char>(codepoint);
-        out[1] = 0;
-    } else if (codepoint < 0x800u) {
-        out[0] = static_cast<char>(0xC0u | (codepoint >> 6));
-        out[1] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[2] = 0;
-    } else if (codepoint < 0x10000u) {
-        out[0] = static_cast<char>(0xE0u | (codepoint >> 12));
-        out[1] = static_cast<char>(0x80u | ((codepoint >> 6) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[3] = 0;
-    } else {
-        out[0] = static_cast<char>(0xF0u | (codepoint >> 18));
-        out[1] = static_cast<char>(0x80u | ((codepoint >> 12) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | ((codepoint >> 6) & 0x3Fu));
-        out[3] = static_cast<char>(0x80u | (codepoint & 0x3Fu));
-        out[4] = 0;
-    }
-}
-
-int Utf8Length(unsigned char lead) {
-    if ((lead & 0x80u) == 0) return 1;
-    if ((lead & 0xE0u) == 0xC0u) return 2;
-    if ((lead & 0xF0u) == 0xE0u) return 3;
-    if ((lead & 0xF8u) == 0xF0u) return 4;
-    return 1;
-}
-
 ImVec2 TextSize(const char* text, float size) {
     ImFont* font = ImGui::GetFont();
     if (font == nullptr || text == nullptr) return ImVec2(0.0f, size);
@@ -181,7 +151,7 @@ void DrawTextWrappedAt(const char* text, ImVec2 pos, float size, ImU32 color, fl
 void DrawIcon(uint32_t codepoint, const ImRect& box, float size, ImU32 color,
               float alpha_mul = 1.0f) {
     char utf8[5];
-    EncodeUtf8(codepoint, utf8);
+    imgui_text_utf8_encode(codepoint, utf8);
     DrawTextCentered(utf8, box, size, color, alpha_mul);
 }
 
@@ -1251,7 +1221,7 @@ bool ExpandHeader(const char* id, const char* label, bool* open) {
     const ImVec2 icon_center(box.Max.x - pad - icon * 0.5f, box.Min.y + height * 0.5f);
     const int first_vertex = draw->VtxBuffer.Size;
     char utf8[5];
-    EncodeUtf8(icon::kExpandMore, utf8);
+    imgui_text_utf8_encode(icon::kExpandMore, utf8);
     DrawTextAt(utf8, ImVec2(icon_center.x - icon * 0.5f, icon_center.y - icon * 0.5f), icon,
                ToImU32(theme.scheme.on_surface_variant));
     const float angle = 3.14159265f * open_t;
@@ -1380,7 +1350,7 @@ bool ExternalTextField(const char* id, char* value, const TextFieldOptions& opti
     if (password && (options.password_shown == nullptr || !*options.password_shown)) {
         int before = 0;
         for (int i = 0; i < cursor;) {
-            i += Utf8Length(static_cast<unsigned char>(value[i]));
+            i += imgui_text_utf8_len(static_cast<unsigned char>(value[i]));
             ++before;
         }
         char prefix[kTextFieldExternalMax * 3 + 1];
@@ -1522,6 +1492,29 @@ void Chip(const char* text) {
         box.Min, box.Max, FadeColor(ToImU32(theme.scheme.surface_container_highest)),
         theme.corner_small);
     DrawTextCentered(text, box, theme.body_medium, ToImU32(theme.scheme.on_surface_variant));
+}
+
+void ProgressBar(float fraction, float seconds, float width) {
+    const Theme& theme = CurrentTheme();
+    const float height = kProgressBarHeightPx * theme.scale;
+    const float radius = height * 0.5f;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (width <= 0.0f || height <= 0.0f || draw == nullptr) return;
+    ImGui::ItemSize(ImVec2(width, height));
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
+                        FadeColor(ToImU32(theme.scheme.outline_variant)), radius);
+    float start = 0.0f;
+    float end = ProgressFraction(fraction);
+    if (fraction < 0.0f) {
+        const ProgressSpan span = IndeterminateSpan(seconds);
+        start = span.start;
+        end = span.end;
+    }
+    if (end <= start) return;
+    draw->AddRectFilled(ImVec2(origin.x + width * start, origin.y),
+                        ImVec2(origin.x + width * end, origin.y + height),
+                        FadeColor(ToImU32(theme.scheme.primary)), radius);
 }
 
 void DialogOpen(const char* id) {

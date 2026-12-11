@@ -105,4 +105,38 @@ void FieldEditEnd(FieldEdit& state, bool error);
 // close that cancels the edits.
 void FieldEditCancel(FieldEdit& state);
 
+// The MD3 progress bar's pure rules. The indeterminate span is one period long,
+// in seconds, and the span is this part of the bar's width.
+inline constexpr float kProgressPeriodSeconds = 1.5f;
+inline constexpr float kProgressSpan = 0.35f;
+
+// A determinate fraction in 0..1: a value below 0 or a NaN gives 0, a value
+// above 1 gives 1.
+float ProgressFraction(float fraction);
+
+// The moving span of an indeterminate bar at time seconds. start <= end, both
+// in 0..1, and the same value one period later.
+struct ProgressSpan {
+    float start;
+    float end;
+};
+ProgressSpan IndeterminateSpan(float seconds);
+
+// The prepare screen's fade: 1 at the start, 0 at and after kPrepareFadeMs.
+// With reduce motion on, 0 at once.
+inline constexpr int kPrepareFadeMs = 300;
+float PrepareFadeAlpha(int elapsed_ms, bool reduce_motion);
+
+// The toast's fade: linear in over the first kToastFadeInMs, linear out over
+// the last kToastFadeOutMs, the smaller of the two. With reduce motion on, 1
+// for the whole time. A time below 0 counts as 0.
+inline constexpr int kToastFadeInMs = 150;
+inline constexpr int kToastFadeOutMs = 150;
+float ToastAlpha(int since_start_ms, int left_ms, bool reduce_motion);
+
+// One first-order follow step: moves value toward target by 1 - exp(-dt / tau)
+// of the gap. dt and tau are in seconds. A dt of 0 keeps value, a tau of 0 or
+// less gives target, and a value or target that is not finite gives target.
+float FollowStep(float value, float target, float dt, float tau);
+
 } // namespace md3

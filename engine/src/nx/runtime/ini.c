@@ -284,6 +284,8 @@ static const struct {
                       {"gamepad_buttons", "now gamepad_swap_ab; gamepad_map always applies"},
                       {"cpu_fallback", "the runtime JIT compiles the code the recompiler missed"},
                       {"nvn_native", "the native NVN path is the default; nvn_legacy=1 runs the old path"},
+                      {"legacy_menu", "the engine menu is the only in-game menu"},
+                      {"imgui_test", "went with the Test window"},
                       {NULL, NULL}};
 const char* ini_deprecated(const char* k) {
     int i;

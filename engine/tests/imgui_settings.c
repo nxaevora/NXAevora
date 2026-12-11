@@ -67,7 +67,6 @@ static const IniOpt DISPLAY[] = {
 static const IniOpt DEBUG[] = {
     {"log", "1", "the log", INI_INT, 0, &g_language, 0, 2, NULL, "Log level", NULL, 0, 0, 0, NULL},
     {"imgui", "1", "the windows", INI_INT, 0, &g_fullscreen, 0, 1, NULL, "Imgui", "Off|On", 0, 0, 0, NULL},
-    {"legacy_menu", "0", "the old menu", INI_INT, 0, &g_fullscreen, 0, 1, NULL, "Legacy menu", "Off|On", 0, 0, 0, NULL},
     {"renderdoc", "", "the captures", INI_TEXT, INI_STARTUP, g_renderdoc_text, 0, 0, NULL, "RenderDoc captures",
      NULL, 0, 0, sizeof g_renderdoc_text, NULL},
     {NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, NULL}};
@@ -219,9 +218,8 @@ int main(void) {
               !row_of("Display", "stats_corner", &r) && !row_of("Display", "language", &r) &&
               !row_of("Display", "gamepad_p1_device", &r),
           "hidden rows");
-    check(!row_of("Debug", "imgui", &r) && !row_of("Debug", "legacy_menu", &r) &&
-              !row_of("Debug", "imgui_test", &r) && row_of("Debug", "log", &r),
-          "imgui and legacy_menu are hidden, imgui_test is gone");
+    check(!row_of("Debug", "imgui", &r) && !row_of("Debug", "imgui_test", &r) && row_of("Debug", "log", &r),
+          "imgui is hidden, imgui_test is gone");
     check(imgui_settings_rows(page_of("Performance")) == 3 && !imgui_settings_row(page_of("Display"), 1, &r) &&
               !imgui_settings_row(-1, 0, &r),
           "the end of a page");

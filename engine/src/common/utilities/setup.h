@@ -15,9 +15,8 @@
 enum { SNX_SETUP_LANGUAGE, SNX_SETUP_INSTALL, SNX_SETUP_FOLDERS, SNX_SETUP_USER, SNX_SETUP_STEPS };
 extern const int snx_setup_since[SNX_SETUP_STEPS]; /* the version each step came in */
 /* what an older version did that this one does otherwise, on the systems it says: what, where it was, where it is now,
-   and words of its row in docs/DEPRECATIONS.md's table, which lists it in full. The first three in English, those with
-   words marked for scripts/build-languages.py: the launcher shows them in its language (gui/i18n.h), the terminal as
-   they are */
+   and words of its row in docs/DEPRECATIONS.md's table, which lists it in full. The driver shows them in a terminal, in
+   English as they are; SNX_TR_NOOP marks a word a translation could take */
 #ifndef SNX_TR_NOOP
 #define SNX_TR_NOOP(s) s
 #endif

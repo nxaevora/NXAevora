@@ -925,7 +925,6 @@ static void land_reason(int reason) {
     if (g_gfx_any && !g_out_landing) wait_finish(reason);
     vk_unlock();
 }
-void vk_buf_land(void) { land_reason(WB_SIGNAL); }
 void vk_buf_land_syncwait(void) { land_reason(WB_SYNCWAIT); }
 void vk_buf_land_map(void) { land_reason(WB_MAP); }
 /* Two GPU virtual ranges can name the same guest pages. Mapping changes land pending output while holding vk_lock,

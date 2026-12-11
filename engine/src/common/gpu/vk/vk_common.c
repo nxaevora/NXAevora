@@ -24,17 +24,6 @@ const char* snx_vk_result_str(VkResult r) {
     }
 }
 
-bool snx_vk_has_layer(const char* name) {
-    uint32_t n = 0;
-    if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || !n) return false;
-    VkLayerProperties* l = calloc(n, sizeof *l);
-    if (!l) return false;
-    bool found = false;
-    if (vkEnumerateInstanceLayerProperties(&n, l) >= 0)
-        for (uint32_t i = 0; i < n && !found; i++) found = !strcmp(l[i].layerName, name);
-    free(l);
-    return found;
-}
 bool snx_vk_has_instance_extension(const char* name) {
     uint32_t n = 0;
     if (vkEnumerateInstanceExtensionProperties(NULL, &n, NULL) != VK_SUCCESS || !n) return false;
@@ -214,11 +203,6 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
     }
     return VK_SUCCESS;
 }
-void snx_vk_instance_free(SnxVkInstance* instance) {
-    if (instance->messenger) vkDestroyDebugUtilsMessengerEXT(instance->instance, instance->messenger, NULL);
-    if (instance->instance) vkDestroyInstance(instance->instance, NULL);
-    *instance = (SnxVkInstance){0};
-}
 
 bool snx_vk_device_extensions(VkPhysicalDevice phys, SnxVkExtensions* out) {
     *out = (SnxVkExtensions){0};
@@ -278,22 +262,6 @@ static VkPhysicalDevice* physical_devices(VkInstance instance, uint32_t* count) 
     free(devices);
     return NULL;
 }
-bool snx_vk_first_device(VkInstance instance, uint32_t api_version, VkQueueFlags flags, VkSurfaceKHR surface,
-                         SnxVkMake make, void* user) {
-    uint32_t count = 0;
-    VkPhysicalDevice* devices = physical_devices(instance, &count);
-    bool made = false;
-    for (uint32_t i = 0; i < count && !made; ++i) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (p.apiVersion < api_version) continue;
-        for (uint32_t f = snx_vk_queue_family(devices[i], flags, surface, 0); f != UINT32_MAX && !made;
-             f = snx_vk_queue_family(devices[i], flags, surface, f + 1))
-            made = make(devices[i], f, user);
-    }
-    free(devices);
-    return made;
-}
 VkPhysicalDevice snx_vk_best_device(VkInstance instance, uint32_t api_version, SnxVkScore score, void* user) {
     uint32_t count = 0;
     VkPhysicalDevice* devices = physical_devices(instance, &count);
@@ -313,22 +281,6 @@ VkPhysicalDevice snx_vk_best_device(VkInstance instance, uint32_t api_version, S
     return best;
 }
 
-VkResult snx_vk_device_create(VkPhysicalDevice phys, uint32_t family, const void* features,
-                              const char* const* extensions, uint32_t extension_count, VkDevice* out) {
-    float priority = 1.0f;
-    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                  .queueFamilyIndex = family,
-                                  .queueCount = 1,
-                                  .pQueuePriorities = &priority};
-    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                             .pNext = features,
-                             .queueCreateInfoCount = 1,
-                             .pQueueCreateInfos = &qi,
-                             .enabledExtensionCount = extension_count,
-                             .ppEnabledExtensionNames = extensions};
-    return vkCreateDevice(phys, &di, NULL, out);
-}
-
 void* snx_vk_chain(void* const* links, size_t count) {
     void* head = NULL;
     /* from the last one back, each pointing at the one after it: pNext is written as bytes at its offset, which every
@@ -339,11 +291,4 @@ void* snx_vk_chain(void* const* links, size_t count) {
         head = links[i];
     }
     return head;
-}
-
-uint32_t snx_vk_memory_type(const VkPhysicalDeviceMemoryProperties* memory, uint32_t bits,
-                            VkMemoryPropertyFlags properties) {
-    for (uint32_t i = 0; i < memory->memoryTypeCount; ++i)
-        if ((bits >> i & 1) && (memory->memoryTypes[i].propertyFlags & properties) == properties) return i;
-    return UINT32_MAX;
 }

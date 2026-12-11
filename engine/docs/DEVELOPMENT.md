@@ -41,14 +41,12 @@ python3 tools/disasm.py "$work/Game" cf34240 cf343c0
 build/nxaevora-engine --scan-log ~/.local/state/nxaevora/recompiled/<id>/<id>.log [--format markdown]
 ```
 
-- `--scan-log` (`src/common/utilities/logscan.c`, also built as `build/snx-logscan`): a log, or the launcher's Share
-  log file (the game log in it), as a summary: the build, title ID, game version and GPU from the log's header, how
+- `--scan-log` (`src/common/utilities/logscan.c`, also built as `build/snx-logscan`): a log, or a `logs export` zip (the game log in it), as a summary: the build, title ID, game version and GPU from the log's header, how
   the run ended, the game function it is pinned on (for `svcBreak`, the first frame past the SDK's abort), the service
   commands the runtime doesn't implement, warnings, the frames over 50 ms (how many, the slowest, and what the
   slowest did, from the renderer's frame lines), and a signature that is the same for every log failing the same way.
   JSON (a line a log, versioned by `schema`) or a markdown summary for an issue. Paths are shortened to `~`, and the
-  crash report's code and memory dumps are left out. The launcher's Share Log puts the same summary at the top of
-  `scarletnx.log`. A log is read once, a line at a time, in fixed memory: a gigabyte takes about two seconds.
+  crash report's code and memory dumps are left out. A log is read once, a line at a time, in fixed memory: a gigabyte takes about two seconds.
 - `nxaevora-engine --mcp [--data DIR]` (`src/nx/runtime/driver/mcp.c`): an MCP server over stdio for an agent looking into a
   failure on this machine, built into the program so a player's agent has it too. `.mcp.json` starts it for agents
   opened in the checkout (`build/nxaevora-engine --mcp --data .`). Its tools: `scan_log` (the summary above), `read_log`
@@ -86,8 +84,7 @@ build/nxaevora-engine --scan-log ~/.local/state/nxaevora/recompiled/<id>/<id>.lo
 The game's `[Debug]` settings ([USAGE.md](USAGE.md#settings--input)) are for investigating. Each is also given for one run as
 `--key=value` on the game's command line. One not at its default, and the GDB stub, is said at the top of the game's
 picture while it runs (`Debug on: log=2, gdbstub`, a text setting by its key alone), in the log's header
-(`debug: log=2 (default 1), gdbstub`), and in the launcher, as `(Debug on)` on the game's row and its Play and the list
-beside it:
+(`debug: log=2 (default 1), gdbstub`):
 
 - `--log_max=MiB` (1 to 1024, default 16): the game log's size. Past it the log keeps the run's start (its first
   64 KiB) and its last lines, half of `log_max` in all, with a line saying how much went between them
@@ -107,7 +104,7 @@ beside it:
 The profiler is not part of the ordinary runtime: `SNX_TRACY` defaults to OFF, so `nxaevora-engine` carries the pinned
 Tracy 0.14.1 client only in a build that asks for it — `cmake --preset tracy -B build/tracy && cmake --build
 build/tracy`, or `-DSNX_TRACY=ON` in a build of your own.
-The client starts only when profiling is requested: the launcher setting, `--tracy-capture`, `--tracy`, or `F10`.
+The client starts only when profiling is requested: the `tracy_profiler` setting, `--tracy-capture`, `--tracy`, or `F10`.
 Without one, a run does not connect.
 
 A game runs profiled from the terminal, the runtime's own flags and nothing else:
@@ -119,10 +116,10 @@ build/tracy/nxaevora-engine --game="$games/<id>" --tracy           # a run for t
 build/tracy/nxaevora-engine --game="$games/<id>" --tracy-capture --script=script --shot=shot  # a test's run, profiled
 ```
 
-The short way is the launcher: turn on `Settings > Debug > Tracy profiler` and start the game. The client comes up
+The short way is the `tracy_profiler` setting: turn it on and start the game. The client comes up
 with the run; connect the Tracy GUI to `127.0.0.1:8086` when it is up. Broadcast discovery is off, so the GUI's
 *connect to the next instrumented process* does not find it. A run recorded to a file needs no GUI at all:
-`Settings > Launch > Tracy capture` records it and opens the trace in the profiler when the game ends.
+`--tracy-capture` records it. The `Tracy open trace` setting opens the trace in the profiler when the game ends.
 
 `--tracy` starts the client without recording a file. The client off, an emission is one atomic load; the client up
 but nothing attached, a zone is a couple of loads on the emitting thread (a thread that is not attached asks at every
@@ -149,13 +146,11 @@ switches need the tracefs and so root.
   profiled run.
 - `tracy-csvexport` writes a trace out as CSV, without the GUI.
 
-In the launcher, `Settings > Launch > Tracy capture` turns on a capture for each Switch run. The runtime starts
-`tracy-capture` (from `Settings > Debug > Tracy capture tool` (`tracy_capture_tool`), beside the game, or on `PATH`)
-and writes `captures/tracy_<game>_<date>.tracy` beside the game when the run ends. It passes `Settings > Debug >
-Tracy port` (`tracy_port`) on when the setting names one. With the setting off, the runtime does not start the
+With `--tracy-capture`, a capture is made for each Switch run. The runtime starts
+`tracy-capture` (from the `tracy_capture_tool` setting, beside the game, or on `PATH`)
+and writes `captures/tracy_<game>_<date>.tracy` beside the game when the run ends. It passes the `tracy_port` setting on when the setting names one. With the setting off, the runtime does not start the
 client; use `--tracy` for a
-GUI-only run, or the launcher's `Settings > Debug > Tracy profiler`, which starts the run with the client up for
-the GUI to attach to. `--tracy-capture` also needs Tracy 0.14.1's `tracy-capture`; a runtime built with
+GUI-only run, or the `tracy_profiler` setting, which starts the run with the client up for the GUI to attach to. `--tracy-capture` also needs Tracy 0.14.1's `tracy-capture`; a runtime built with
 `-DSNX_TRACY=OFF` refuses both flags.
 A capture that cannot start, or one whose handshake the loading game missed three times, leaves the run going
 without a capture and says why in the log: a setting does not cost the game its launch. A capture gets a port of its
@@ -204,7 +199,7 @@ shows against the CPU's work that waited for it. The timestamps come from the gr
 must have; they are taken when the runtime is profiled (a GUI connected or a capture running) or when
 `SNX_VK_GPU_PROFILE=1` asks for them, which also logs what the GPU's time went to every 10 s. The binary is
 not deployed beside every game the way an ordinary build is, so a game it is not run through the profiled driver for
-keeps the runtime it already had: run it through the profiled driver once, and launcher rows work from then.
+keeps the runtime it already had: run it through the profiled driver once.
 `SNX_TRACY=OFF` leaves the client out. The Windows-only `profile=1` sampler is separate.
 
 The guest's own file I/O is in the trace too: a read or a write is a zone with the file's name and the bytes, and

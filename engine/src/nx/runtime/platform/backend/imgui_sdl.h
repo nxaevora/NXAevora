@@ -13,6 +13,6 @@
 int imgui_sdl_event(const SDL_Event* e, float density, int captured, int owned, int menu, int keyboard_box);
 /* releases the keys and the buttons that the windows hold: a lost focus, or a change of the input mode */
 void imgui_sdl_release_all(void);
-/* turns the window's text input on while a text field is active, unless the game's keyboard box has it (keyboard_box) */
-void imgui_sdl_text_input(SDL_Window* win, int keyboard_box, float density);
+/* turns the window's text input on while a text field is active */
+void imgui_sdl_text_input(SDL_Window* win, float density);
 #endif

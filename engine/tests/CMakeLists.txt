@@ -51,11 +51,10 @@ if(SNX_TEST_SANITIZERS)
         scarletnx snx_core snx_kernel snx_hle snx_video snx_gpu snx_platform snx_shader snx_vk
         # the Switch driver's entry, which scarletnx runs as it runs the others
         snx_switch_program
-        # the menu, its splash, icon and pads
-        scarletnx-gui snx_gui_support snx_gui_ui snx_i18n snx_gui_languages snx_gui_languages_test snx_splash snx-test-splash
-        snx_window_icon snx-test-window-icon snx_pad_sdl snx_gui_pad
+        # the icon, pads and the user picture's drawing
+        snx_window_icon snx-test-window-icon snx_pad_sdl snx_picture snx-test-picture
         # the code generators, which tests run on files they refuse
-        snx-swipc snx-svcgen snx-shaderdec snx-settingsgen snx-uigen snx-a64dec)
+        snx-swipc snx-svcgen snx-shaderdec snx-settingsgen snx-a64dec)
 endif()
 # one Python for the scripted tests: without it they are left out
 find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -66,19 +65,9 @@ else()
     set(snx_test_x86 OFF)
 endif()
 
-# On Windows a sanitized test needs the sanitizer runtime's DLLs on PATH. Each folder that adds tests (this one, the
-# top level, src/nx, src/gui) calls this for the ones it has added (the others don't mind the DLLs)
-function(snx_sanitizer_path)
-    if(NOT (SNX_TEST_SANITIZERS AND WIN32))
-        return()
-    endif()
-    execute_process(COMMAND "${CMAKE_C_COMPILER}" -print-resource-dir
-        OUTPUT_VARIABLE resource OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    get_property(tests DIRECTORY PROPERTY TESTS)
-    if(tests)
-        set_tests_properties(${tests} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${resource}/lib/windows")
-    endif()
-endfunction()
+# On Windows a sanitized test needs the sanitizer runtime's DLLs on PATH. src/common defines snx_sanitizer_path before
+# this folder and calls it for the tests it adds (the picture, the window icon and the icons); each other folder that
+# adds tests calls it for its own (this one at its end)
 # cpu_helpers.c built as the game's helpers are (snx_rtlib_flags in src/common/cpu/recompiler/llvm/CMakeLists.txt),
 # with -mcx16 on x86-64: its 16-byte compare-and-swap is then lock cmpxchg16b, not a libatomic call
 function(snx_cpu_helpers_flags target)
@@ -468,14 +457,14 @@ if(TARGET OpenSSL::SSL)
     set_tests_properties(ssl_service PROPERTIES TIMEOUT 60)
 endif()
 
-# mm:u and the smaller services, hid's IHidServer and acc (misc.c, hid.c, acc.c, whose user picture snx_splash draws),
+# mm:u and the smaller services, hid's IHidServer and acc (misc.c, hid.c, acc.c, whose user picture snx_picture draws),
 # with the kernel objects stubbed
 if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-misc-service misc_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_touch.c"
         "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/frame_log.c")
     snx_test_target(snx-test-misc-service 23)
         snx_service_swipc(snx-test-misc-service hle/services/hid.swipc hle/services/misc.swipc hle/services/acc.swipc)
-    target_link_libraries(snx-test-misc-service PRIVATE OpenSSL::Crypto snx_splash scarletnx-common)
+    target_link_libraries(snx-test-misc-service PRIVATE OpenSSL::Crypto snx_picture scarletnx-common)
     if(NOT WIN32)
         target_link_libraries(snx-test-misc-service PRIVATE m)
     endif()
@@ -509,7 +498,7 @@ if(NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-acc-service acc_service.c)
     snx_test_target(snx-test-acc-service 23)
     snx_service_swipc(snx-test-acc-service hle/services/acc.swipc)
-    target_link_libraries(snx-test-acc-service PRIVATE snx_splash scarletnx-common)
+    target_link_libraries(snx-test-acc-service PRIVATE snx_picture scarletnx-common)
     target_include_directories(snx-test-acc-service SYSTEM PRIVATE "${plutovg_SOURCE_DIR}/include")
     target_compile_definitions(snx-test-acc-service PRIVATE PLUTOVG_BUILD_STATIC)
     set_target_properties(snx-test-acc-service PROPERTIES LINKER_LANGUAGE CXX)
@@ -562,10 +551,24 @@ add_executable(snx-test-overlay overlay.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-overlay 11)
-target_link_libraries(snx-test-overlay PRIVATE scarletnx-common snx_splash m)
-include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
-target_include_directories(snx-test-overlay PRIVATE "${PROJECT_BINARY_DIR}/generated")
+target_link_libraries(snx-test-overlay PRIVATE scarletnx-common m)
 add_test(NAME overlay COMMAND snx-test-overlay)
+
+# The prepare screen's state copy and pure model (src/nx/runtime/platform/prepare_screen.c), with no ImGui.
+add_executable(snx-test-prepare-screen prepare_screen.c
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/prepare_screen.c")
+snx_test_target(snx-test-prepare-screen 11)
+add_test(NAME prepare_screen COMMAND snx-test-prepare-screen)
+
+# The crash page's pure builders (src/nx/gpu/vk/crash_view.h): the host exception's text and the view model fill.
+add_executable(snx-test-crash-view crash_view.c)
+snx_test_target(snx-test-crash-view 11)
+add_test(NAME crash_view COMMAND snx-test-crash-view)
+
+# The test stop switches' parse (src/nx/runtime/test_stop.c): its seconds, and every value outside 1 to 600.
+add_executable(snx-test-test-stop test_stop.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/test_stop.c")
+snx_test_target(snx-test-test-stop 11)
+add_test(NAME test_stop COMMAND snx-test-test-stop)
 
 add_executable(snx-test-imgui-input imgui_input.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/imgui_input.c")
 snx_test_target(snx-test-imgui-input 11)
@@ -975,14 +978,14 @@ add_executable(snx-test-vpad vpad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platfo
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-vpad 11)
-target_link_libraries(snx-test-vpad PRIVATE scarletnx-common snx_splash m)
+target_link_libraries(snx-test-vpad PRIVATE scarletnx-common m)
 target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME vpad COMMAND snx-test-vpad)
 
 add_executable(snx-test-hud hud.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/hud.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
 snx_test_target(snx-test-hud 11)
-target_link_libraries(snx-test-hud PRIVATE scarletnx-common snx_splash m)
+target_link_libraries(snx-test-hud PRIVATE scarletnx-common m)
 target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
 add_test(NAME hud COMMAND snx-test-hud)
 
@@ -990,7 +993,7 @@ add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/plat
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-stats 11)
-target_link_libraries(snx-test-stats PRIVATE scarletnx-common snx_splash m)
+target_link_libraries(snx-test-stats PRIVATE scarletnx-common m)
 target_include_directories(snx-test-stats PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
 add_test(NAME stats COMMAND snx-test-stats)
 
@@ -1002,16 +1005,12 @@ add_executable(snx-test-pad-map pad_map.c)
 snx_test_target(snx-test-pad-map 11)
 target_link_libraries(snx-test-pad-map PRIVATE scarletnx-common)
 add_test(NAME pad_map COMMAND snx-test-pad-map)
-add_executable(snx-test-pad-screen pad_screen.c)
-snx_test_target(snx-test-pad-screen 11)
-target_link_libraries(snx-test-pad-screen PRIVATE scarletnx-common)
-add_test(NAME pad_screen COMMAND snx-test-pad-screen)
 
 include("${PROJECT_SOURCE_DIR}/cmake/pad_sdl.cmake")
 add_executable(snx-test-gamepad gamepad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/gamepad.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-gamepad 11)
-target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl snx_splash m)
+target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl m)
 target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME gamepad COMMAND snx-test-gamepad)
 
@@ -1031,13 +1030,7 @@ add_executable(snx-test-result-macros result_macros.c)
 snx_test_target(snx-test-result-macros 99)
 add_test(NAME result_macros COMMAND snx-test-result-macros)
 
-# generated and checked in (the controls' atlas, their shaders): their sources must still make them
 if(Python3_Interpreter_FOUND)
-    add_test(NAME controls_atlas_current
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-controls.py" --check)
-    add_test(NAME ui_shaders_current
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-ui-shaders.py" --check)
-    add_test(NAME generators_crlf COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/generators_crlf.py")
     # every 3D method that acts is marked in the fast path's table (engines.c g_m3d_group)
     add_test(NAME m3d_acts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/m3d_acts_test.py")
     # no keys, dumps, stray binaries, piracy sites or the console maker's name in prose among the tracked files: the
@@ -1149,10 +1142,6 @@ add_executable(snx-test-link-file link_file.c)
 snx_test_target(snx-test-link-file 99)
 target_link_libraries(snx-test-link-file PRIVATE snx_test_common)
 add_test(NAME link_file COMMAND snx-test-link-file)
-add_executable(snx-test-launcher-name launcher_name.c)
-snx_test_target(snx-test-launcher-name 99)
-target_link_libraries(snx-test-launcher-name PRIVATE scarletnx-common)
-add_test(NAME launcher_name COMMAND snx-test-launcher-name)
 add_executable(snx-test-game-title game_title.c)
 snx_test_target(snx-test-game-title 99)
 target_link_libraries(snx-test-game-title PRIVATE scarletnx-common)
@@ -1491,11 +1480,6 @@ add_executable(snx-test-slp-vectorizer slp_vectorizer.c)
 snx_test_target(snx-test-slp-vectorizer 11)
 target_link_libraries(snx-test-slp-vectorizer PRIVATE snx_llvm)
 add_test(NAME slp_vectorizer COMMAND snx-test-slp-vectorizer)
-# the launcher's AOT pack action: the cache's path and header, and the optimization the AOT build must share
-add_executable(snx-test-aot-pack aot_pack.c "${PROJECT_SOURCE_DIR}/src/gui/aot.c")
-snx_test_target(snx-test-aot-pack 11)
-target_link_libraries(snx-test-aot-pack PRIVATE scarletnx-common)
-add_test(NAME aot_pack COMMAND snx-test-aot-pack)
 # the runtime JIT (jit_service.c): misses compiled, published and shared between threads, on that loader
 add_executable(snx-test-jit-service jit_service.c)
 snx_test_target(snx-test-jit-service 11)
@@ -1866,7 +1850,7 @@ if(NOT WIN32)
     include(GNUInstallDirs)
     add_test(NAME dist_install COMMAND "${CMAKE_COMMAND}" -DBUILD=${PROJECT_BINARY_DIR}
         -DPREFIX=${CMAKE_CURRENT_BINARY_DIR}/dist-install -DDATADIR=${CMAKE_INSTALL_DATADIR} -DNX=${SNX_BUILD_NX}
-        -DGUI=${SNX_BUILD_GUI} -DDIST=${PROJECT_SOURCE_DIR}/dist -P "${CMAKE_CURRENT_SOURCE_DIR}/dist_install.cmake")
+        -DDIST=${PROJECT_SOURCE_DIR}/dist -P "${CMAKE_CURRENT_SOURCE_DIR}/dist_install.cmake")
 endif()
 include(architecture.cmake)
 

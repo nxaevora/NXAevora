@@ -13,6 +13,10 @@
 extern "C" {
 #endif
 
+#include "nx/runtime/platform/prepare_screen.h"
+#include "nx/runtime/platform/overlay.h"
+#include "nx/runtime/platform/vpad.h"
+
 typedef struct {
     VkInstance instance;
     VkPhysicalDevice phys;
@@ -28,6 +32,9 @@ typedef struct {
 } ImguiGlueInit;
 
 int imgui_glue_init(const ImguiGlueInit* in); /* 1 when ready */
+/* Adds in's fonts to the current ImGui context, which may be another one than the engine's (the crash page's): 1 when
+   every font loaded; a font that cannot be read leaves the built-in one */
+int imgui_glue_add_fonts(const ImguiGlueInit* in);
 void imgui_glue_shutdown(void);               /* the device is idle */
 int imgui_glue_ready(void);
 int imgui_glue_vk_failed(void); /* the backend got a Vulkan error since init: the caller shuts it down */
@@ -72,24 +79,23 @@ typedef struct {
     int scaling_filter; /* the setting: 0 bilinear, 1 bicubic */
     const char* fps_limit;  /* the setting's text: game, 0 or a number */
     const unsigned char* gpu_uuid; /* the rendering device: 16 bytes */
-    const char* gpu_name;          /* the rendering device's name */
-    const char* system_os;         /* the OS and version, read once */
-    const char* system_cpu;        /* the CPU's name, read once */
-    unsigned long long system_ram_bytes; /* the total physical memory, read once */
     int upscaler;                  /* what ran in this frame: IMGUI_UPSCALER_* */
     int upscaling_quality;         /* IMGUI_UPSCALING_* */
     int upscaler_in_w, upscaler_in_h;   /* the size the upscaler took, 0 when it did not scale */
     int upscaler_out_w, upscaler_out_h; /* the size the upscaler made, 0 when unknown */
     ImguiKeyboard kb;
+    SnxPrepareCopy prepare; /* the shader prepare screen's state, under ui_lock (imgui.c) */
+    SnxOverlayToastCopy toast; /* the toast's state, under ui_lock (imgui.c), for toast_view.cpp */
+    SnxVpadCopy vpad;          /* the on-screen controls' state, under ui_lock (imgui.c), for vpad_view.cpp */
 } ImguiFrame;
 int imgui_glue_frame(ImguiFrame* f); /* the keyboard's answer goes in f->kb */
 /* what the renderer's upscaler did for the next frame: vk_imgui_draw copies it to ImguiFrame */
 void imgui_frame_upscaler(int upscaler, int quality, int in_w, int in_h, int out_w, int out_h);
 void imgui_glue_unwanted(void); /* the windows are off: they want no input */
-/* The frame's draw data into cb, inside a rendering scope on the picture, in two parts: the overlay windows first,
-   then every other window. Only the first recorded part updates the textures. A new texture is uploaded first, on the
-   queue, which the caller keeps idle for it (vk_rec_sync) */
-int imgui_glue_overlay_count(void); /* the overlay lists of this frame */
+/* The frame's draw data into cb, inside a rendering scope on the picture, in two parts: the direct swapchain part
+   first (the background draw list, then the overlay windows), then every other window. Only the first recorded part
+   updates the textures. A new texture is uploaded first, on the queue, which the caller keeps idle for it (vk_rec_sync) */
+int imgui_glue_overlay_count(void); /* the direct part's lists of this frame (the background and the overlays) */
 void imgui_glue_record_overlays(VkCommandBuffer cb);
 void imgui_glue_record_rest(VkCommandBuffer cb);
 

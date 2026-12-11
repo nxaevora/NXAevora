@@ -14,13 +14,11 @@
 extern "C" {
 #endif
 
-/* Which menu a run uses: none when the engine menu is chosen but its windows did not start. */
-enum { ENGINE_MENU_LEGACY, ENGINE_MENU_ENGINE, ENGINE_MENU_NONE };
+/* Which menu a run uses: none when the engine menu's windows did not start. */
+enum { ENGINE_MENU_ENGINE, ENGINE_MENU_NONE };
 
-/* The menu of a run from its settings and whether the ImGui windows run: the legacy menu without the windows
-   (imgui=0) or when legacy_menu is 1, the engine menu with imgui=1, legacy_menu=0 and running=1, and no menu with
-   imgui=1, legacy_menu=0 and running=0. Pure. */
-int engine_menu_choice(int imgui, int legacy_menu, int running);
+/* The menu of a run from whether the ImGui windows run: the engine menu when they do, else none. Pure. */
+int engine_menu_choice(int running);
 
 /* One gamepad control to push to the ImGui queue. key is an ImGuiKey value. */
 enum { ENGINE_MENU_PAD_BUTTON, ENGINE_MENU_PAD_AXIS };

@@ -14,22 +14,8 @@ extern "C" {
 namespace debug_overlay {
 namespace {
 
-constexpr double kBytesPerGigabyte = 1024.0 * 1024.0 * 1024.0;
-constexpr int kEllipsizeTextMax = 256;
 const char kMiddleDot[] = "\xC2\xB7";
-const char kEllipsis[] = "...";
 const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
-
-// The bytes of the UTF-8 character at s: 1 for an ASCII byte, up to 4 for a
-// lead byte, and 1 for a byte that is not a lead byte.
-size_t Utf8CharBytes(const char* s) {
-    const unsigned char c = static_cast<unsigned char>(*s);
-    if ((c & 0x80u) == 0u) return 1;
-    if ((c & 0xE0u) == 0xC0u) return 2;
-    if ((c & 0xF0u) == 0xE0u) return 3;
-    if ((c & 0xF8u) == 0xF0u) return 4;
-    return 1;
-}
 
 bool IsTop(int corner) { return corner == kCornerTopLeft || corner == kCornerTopRight; }
 
@@ -58,7 +44,7 @@ int PerfRowCount(int level, int upscaler_row) {
     case kLevelStandard:
         return 3;
     case kLevelDetailed:
-        return 17 + (upscaler_row ? 1 : 0);
+        return 9 + (upscaler_row ? 1 : 0);
     default:
         return 0;
     }
@@ -120,53 +106,6 @@ void FormatUpscalerValue(char* out, size_t size, int upscaler, int quality) {
         std::snprintf(out, size, "%s", name);
     else
         std::snprintf(out, size, "%s %s %s", name, kMiddleDot, quality_name);
-}
-
-void FormatRamGigabytes(char* out, size_t size, unsigned long long bytes) {
-    if (out == nullptr || size == 0) return;
-    if (bytes == 0) {
-        std::snprintf(out, size, "%s", kUnknownValue);
-        return;
-    }
-    std::snprintf(out, size, "%.1f GB", static_cast<double>(bytes) / kBytesPerGigabyte);
-}
-
-void EllipsizeText(const char* text, float max_width, float (*measure)(const char* text, void* ctx), void* ctx,
-                   char* out, size_t size) {
-    if (out == nullptr || size == 0) return;
-    out[0] = '\0';
-    if (text == nullptr) return;
-    if (measure == nullptr) {
-        std::snprintf(out, size, "%s", text);
-        return;
-    }
-    if (measure(text, ctx) <= max_width) {
-        std::snprintf(out, size, "%s", text);
-        return;
-    }
-    const float ellipsis_width = measure(kEllipsis, ctx);
-    char prefix[kEllipsizeTextMax];
-    size_t length = std::strlen(text);
-    if (length >= sizeof prefix) length = sizeof prefix - 1;
-    std::memcpy(prefix, text, length);
-    prefix[length] = '\0';
-    /* when even the ellipsis does not fit, the longest prefix that fits is given with no ellipsis */
-    const float extra = ellipsis_width <= max_width ? ellipsis_width : 0.0f;
-    size_t cut = 0;
-    for (size_t i = 0; prefix[i] != '\0';) {
-        const size_t step = Utf8CharBytes(prefix + i);
-        const size_t next = i + step <= length ? i + step : length;
-        char trial[kEllipsizeTextMax];
-        std::memcpy(trial, prefix, next);
-        trial[next] = '\0';
-        if (measure(trial, ctx) + extra > max_width) break;
-        i = next;
-        cut = i;
-    }
-    if (extra > 0.0f)
-        std::snprintf(out, size, "%.*s%s", static_cast<int>(cut), prefix, kEllipsis);
-    else
-        std::snprintf(out, size, "%.*s", static_cast<int>(cut), prefix);
 }
 
 int HudWrapText(const char* list, float max_width, float (*measure)(const char* text, void* ctx), void* ctx,

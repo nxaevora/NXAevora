@@ -131,7 +131,7 @@ Asset-free native tests (LLVM SDK required, and SDL3, which CMake fetches):
 
 ```sh
 cmake -S . -B build/arm11 -DSNX_BUILD_NX=OFF \
-  -DSNX_BUILD_GUI=OFF -DSNX_TEST_ARM_AOT=ON
+  -DSNX_TEST_ARM_AOT=ON
 cmake --build build/arm11
 ctest --test-dir build/arm11 --output-on-failure
 ```

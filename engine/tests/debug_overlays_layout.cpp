@@ -169,8 +169,10 @@ void Rows() {
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelOff, 0) == 0);
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) == 1);
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0) == 3);
-    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 0) == 17);
-    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 1) == 18);
+    // Detailed: Load, Memory, Prep/busy, Waits/uploads, Render, Scaling, Anti-aliasing,
+    // Frame limit, V-sync (the Upscaler row adds one while it shows).
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 0) == 9);
+    assert(debug_overlay::PerfRowCount(debug_overlay::kLevelDetailed, 1) == 10);
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelMinimal, 0) <
            debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0));
     assert(debug_overlay::PerfRowCount(debug_overlay::kLevelStandard, 0) <
@@ -233,23 +235,6 @@ void UpscalerText() {
     debug_overlay::FormatUpscalerValue(out, sizeof out, debug_overlay::kFrameUpscalerNone,
                                        debug_overlay::kFrameQualityNative);
     assert(out[0] == '\0');
-    // RAM text: 32 GiB is written with one tenth.
-    debug_overlay::FormatRamGigabytes(out, sizeof out, 34359738368ull);
-    assert(std::strcmp(out, "32.0 GB") == 0);
-    // RAM text: a failed query gives the unknown value.
-    debug_overlay::FormatRamGigabytes(out, sizeof out, 0);
-    assert(std::strcmp(out, "\xE2\x80\x94") == 0);
-    // A long name is cut with an ellipsis at the column width.
-    debug_overlay::EllipsizeText("ABCDEFGHIJ", 80.0f, TenPxPerByte, nullptr, out, sizeof out);
-    assert(std::strcmp(out, "ABCDE...") == 0);
-    debug_overlay::EllipsizeText("ABC", 80.0f, TenPxPerByte, nullptr, out, sizeof out);
-    assert(std::strcmp(out, "ABC") == 0);
-    // A text shorter than the ellipsis and wider than the maximum gives its longest prefix that fits.
-    debug_overlay::EllipsizeText("AB", 15.0f, TenPxPerByte, nullptr, out, sizeof out);
-    assert(std::strcmp(out, "A") == 0);
-    // A maximum narrower than the ellipsis with a long text gives its longest prefix that fits, no ellipsis.
-    debug_overlay::EllipsizeText("ABCDEFGHIJ", 20.0f, TenPxPerByte, nullptr, out, sizeof out);
-    assert(std::strcmp(out, "AB") == 0);
 }
 
 void HudWrap() {

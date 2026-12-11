@@ -30,8 +30,7 @@ The build makes one program. `engine/src/multicall/main.c` holds the only `main`
 1. The setup options of `snx_setup_options`.
 2. The CLI translation of `snx_command_translate`.
 3. The `--mcp` mode, when the first argument is `--mcp`.
-4. In a build with the GUI, the `--migrate` mode, when the first argument is `--migrate` or `--migrate=`.
-5. `snx_driver` in `engine/src/nx/runtime/driver/driver.c`.
+4. `snx_driver` in `engine/src/nx/runtime/driver/driver.c`.
 6. `snx_main` in `engine/src/nx/runtime/main.c`, which runs one game.
 
 The path from a decrypted folder to a running game:
@@ -85,7 +84,7 @@ On POSIX, a driver stage that cannot be prepared exits 126 and one that cannot b
 
 The game's settings file is `<g_confdir><g_exename>.ini`. `snx_main` opens it with `ini_open`. `g_confdir` is beside the game, or the config folder of an installed build (`engine/src/nx/runtime/main.h`).
 
-`engine/src/nx/runtime/settings.txt` is the one schema for every setting of the runtime, the launcher and the recompiler. The build reads it and generates the `Settings` struct, `g_settings` and the `IniOpt` tables. `engine/cmake/settings.cmake` runs that step. A row with scope `recompile` also enters `g_recompile_game_ini`.
+`engine/src/nx/runtime/settings.txt` is the one schema for every setting of the runtime and the recompiler. The build reads it and generates the `Settings` struct, `g_settings` and the `IniOpt` tables. `engine/cmake/settings.cmake` runs that step. A row with scope `recompile` also enters `g_recompile_game_ini`.
 
 A `--KEY=VALUE` argument overrides a value for one run. `ini_poll` reloads a changed file while the game runs. When the file is absent, the recompile makes it with a header and `[Display] language=1`. The runtime writes the file back at a start, at a reload and when the game's menu changes a setting, but not while the last read found a key that the store cannot keep (more than 256 keys, a key of 64 bytes or more, or a value of 2048 bytes or more). In such a run the changes stay in memory only, and the log warns once. A reload of a complete file lets the writes start again.
 
@@ -111,7 +110,6 @@ The game's `.ini` holds the settings of the runtime only. The Arceus timing swit
 | `nx/loader/` | Decoding and module build, `loader.h`, `module_llvm.c` and `module_variants.c`. |
 | `nx/memory/` | The guest address space, `mem.h`. |
 | `nx/runtime/` | Startup, CLI, settings, driver, platform layer, the Arceus layer and save states. |
-| `gui/` | The in-engine launcher menu only. It is not in this set of documents. |
 | `multicall/` | The one `main` of the program. |
 
 ### The NXAevora changes by area
@@ -143,7 +141,6 @@ Each engine change gets a row in [runtime-changes.md](../../build/runtime-change
 - The Arceus timing layer supports only the `main` module of build 1.1.1. Another build is refused with one log line and installs nothing.
 - The input is a decrypted folder. An encrypted dump is refused.
 - The recompiler has no interpreter. A guest pc that neither the AOT module nor the JIT can run ends the game.
-- The in-engine GUI is a launcher menu. It is not in this set of documents. The launcher specification comes later.
 
 ## The four engine documents
 

@@ -157,8 +157,8 @@ setting Stats
     default 0
     words Off|Minimal|Standard|Detailed
     help The performance overlay's level: 0 off, 1 the frames a second and the last frame's time, 2 also the load, the
-    help memory and a graph of the last 120 frames, 3 also the temperature, the power, the frame costs and the display
-    help settings. F12 or the game's menu steps it
+    help memory and a graph of the last 120 frames, 3 also the frame costs and the display settings. F12 or the game's
+    help menu steps it
     help The performance overlay, the input display and the debug line draw only with imgui at 1
 setting Stats corner
     key stats_corner
@@ -1171,16 +1171,9 @@ setting Imgui
     int 0 1
     default 1
     words Off|On
-    help 1 = the windows of Dear ImGui: a menu bar at the top of the picture, shown when the cursor is there (hold Alt
-    help to free the cursor from the mouse look). 0 = none, and they take no input
-    help The performance overlay, the input display and the debug line draw only with imgui at 1
-setting Legacy menu
-    key legacy_menu
-    int 0 1
-    default 0
-    words Off|On
-    help 1 = the game's old menu (F2, Back, Home) opens even while the Dear ImGui windows run. It has pages that the
-    help windows do not have yet: the gamepads' button map and the save states. 0 = only the windows
+    help 1 = the debug windows of Dear ImGui: a menu bar at the top of the picture, shown when the cursor is there
+    help (hold Alt to free the cursor from the mouse look), the performance overlay, the input display and the debug
+    help line. 0 = those debug windows off. The in-game menu and its software keyboard always draw
 setting RenderDoc captures
     key renderdoc
     text 1024

@@ -81,10 +81,7 @@ int PadAxis(int control, int value, EngineMenuPadEvent out[2]) {
 
 } // namespace
 
-extern "C" int engine_menu_choice(int imgui, int legacy_menu, int running) {
-    if (!imgui || legacy_menu) return ENGINE_MENU_LEGACY;
-    return running ? ENGINE_MENU_ENGINE : ENGINE_MENU_NONE;
-}
+extern "C" int engine_menu_choice(int running) { return running ? ENGINE_MENU_ENGINE : ENGINE_MENU_NONE; }
 
 extern "C" int engine_menu_pad_events(int kind, int control, int value, EngineMenuPadEvent out[2]) {
     out[0] = {-1, 0, 0.0f};

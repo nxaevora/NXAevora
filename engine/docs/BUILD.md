@@ -302,8 +302,6 @@ cmake --preset default -B build -DSNX_FFMPEG_ASM=OFF && cmake --build build
 - `-DSNX_DEPS_CACHE=/path`: reuse and publish finished FFmpeg and OpenSSL builds there (default: the environment's
   `SNX_DEPS_CACHE`, else none).
 - `-DSNX_BUILD_NX=OFF`: omit the Switch runtime (default ON).
-- `-DSNX_BUILD_GUI=OFF`: omit the SDL3 launcher. The default is ON when `SNX_BUILD_NX` is on and `SNX_TOOLS_ONLY`
-  is not, OFF otherwise.
 - `-DSNX_TOOLS_ONLY=ON`: build the extraction/recompilation driver without the runtime, see below (default OFF).
 - `-DSNX_RECOMPILER_SHARED=ON`, `-DSNX_RECOMPILER_INSTALL=ON`: also build the recompiler as a shared library, and
   install the library, see [LIBRARY.md](LIBRARY.md) (defaults OFF and the value of `SNX_TOOLS_ONLY`).
@@ -324,8 +322,8 @@ Test options, read when `BUILD_TESTING` is on (CTest's default), all OFF by defa
 - `-DSNX_TEST_ARM_AOT=ON`, `-DSNX_TEST_ARM_DIFF=ON`: the A57/Thumb witnesses and the A32 unicorn comparison.
 
 ```sh
-# Build without the GUI launcher; SDL3 remains required by the runtime:
-cmake --preset default -B build/headless-vk -DSNX_BUILD_GUI=OFF -DSNX_DEPLOY=OFF &&
+# SDL3 remains required by the runtime:
+cmake --preset default -B build/headless-vk -DSNX_DEPLOY=OFF &&
 cmake --build build/headless-vk
 # Recompile a game folder, then run Vulkan without a display server, a surface or a swapchain:
 ./build/headless-vk/nxaevora-engine -r "/path/to/game folder" --outdir recompiled
@@ -341,7 +339,7 @@ All NX builds use SDL3 and support `-H` at runtime. Omit the flag to run with a 
 Offscreen integration test, with an installed Vulkan 1.3 ICD (lavapipe works):
 
 ```sh
-cmake --preset default -B build/headless-vk -DSNX_BUILD_GUI=OFF \
+cmake --preset default -B build/headless-vk \
   -DSNX_DEPLOY=OFF -DSNX_TEST_VULKAN=ON && cmake --build build/headless-vk
 # Set VK_DRIVER_FILES to your lavapipe manifest to force CPU rendering.
 ctest --test-dir build/headless-vk -R vulkan_headless --output-on-failure
@@ -379,8 +377,7 @@ running full runtime; the tools-only build creates one in its checkout's `build/
 (`~/.local/share/nxaevora`, `%APPDATA%\nxaevora` on Windows), and on Linux the XDG config, state and cache folders
 hold its settings, logs and caches ([USAGE](USAGE.md#folders)). `--data DIR` before the command names another data
 folder, `--build-dir DIR` another build tree.
-The menu (`SNX_BUILD_GUI`) needs Python 3 to build its languages (`scripts/build-languages.py`,
-[GUI](GUI.md#languages)). Python ≥3.12 is optional for `tools/*.py` diagnostics.
+Python ≥3.12 is optional for `tools/*.py` diagnostics.
 
 ## Install / AppImage
 
@@ -414,7 +411,7 @@ and with `SNX_SYSROOT` set it cross-builds for another architecture. `SNX_A64_DI
 and the program, when the driver is on (`SNX_BUILD_NX`), runs the one its name says, so LLVM, SDL and
 the code it shares are in it once. `nxaevora-engine-switch` is a link to it on Linux, made in the build folder
 and installed. Windows, whose zips keep no links, installs `nxaevora-engine.exe` alone, which takes the driver's name as
-its first argument (`nxaevora-engine.exe nxaevora-engine-switch ...`, how the launcher runs it); its build folder has a hard
+its first argument (`nxaevora-engine.exe nxaevora-engine-switch ...`); its build folder has a hard
 link of that name, for the tests.
 
 [Licenses/credits](CREDITS.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](../../ROADMAP.md).

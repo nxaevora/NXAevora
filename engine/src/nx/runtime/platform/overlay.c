@@ -1,98 +1,40 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/platform/overlay.h"
-#include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/fatal_screen.h"
-#include "nx/runtime/platform/prepare_screen.h"
-#include "nx/runtime/platform/vpad.h"
-#include "gui_theme_colors.h"
-#include "gui/icons.h"
-#include "common/utilities/users.h"
+#include "nx/runtime/platform/log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { FIRST = 3, VISIBLE = OVERLAY_ROWS - FIRST - 1 }; /* the items' first row, and how many show at once */
-enum { PAGE_MAIN };
-enum { M_STATS, M_COUNT }; /* the first page's items */
-static int shown, page, focus, top; /* top: the first item showing */
+enum { VISIBLE = OVERLAY_ROWS - 4 }; /* the items of a dialog that show at once */
 static char toast[OVERLAY_COLS_MAX + 1];
 static u64 toast_until;
-/* the YoRHa menu's colours, from its theme.ini (gui_theme_colors.h), as R G B A bytes; the page hides the game under
-   it, whose text would show through its letters */
+/* the fatal dialog's YoRHa colours, 0xRRGGBB, and as R G B A bytes */
+#define YORHA_INK                0x45413Au
+#define YORHA_SOFT               0x8A8676u
+#define YORHA_PAGE               0xDAD6BEu
+#define YORHA_FAILURE            0xA5473Cu
 #define SNX_OVERLAY_RGBA(rgb, a) ((u32)(a) << 24 | ((rgb) & 0xFFu) << 16 | ((rgb) & 0xFF00u) | ((rgb) >> 16 & 0xFFu))
-#define INK                      SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_INK, 0xFFu)
-#define SOFT                     SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_SOFT, 0xFFu)
-#define LIGHT                    SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_PAGE, 0xFFu)
-#define FAILURE                  SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_FAILURE, 0xFFu)
-#define PANEL                    SNX_OVERLAY_RGBA(SNX_GUI_THEME_YORHA_SOFT, 0x40u) /* the page a little darker */
+#define INK                      SNX_OVERLAY_RGBA(YORHA_INK, 0xFFu)
+#define SOFT                     SNX_OVERLAY_RGBA(YORHA_SOFT, 0xFFu)
+#define LIGHT                    SNX_OVERLAY_RGBA(YORHA_PAGE, 0xFFu)
+#define FAILURE                  SNX_OVERLAY_RGBA(YORHA_FAILURE, 0xFFu)
 
-/* a page's items */
-static int items(void) { return M_COUNT; }
-static void page_open(int p) {
-    page = p;
-    focus = top = 0;
-}
-static void keep_in_view(void) {
-    if (focus < top) top = focus;
-    if (focus >= top + VISIBLE) top = focus - VISIBLE + 1;
-}
-static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-/* the setting an item is, NULL for an action */
-static const IniOpt* setting(int i) { return page == PAGE_MAIN && i == M_STATS ? ini_find(g_display_ini, "stats") : NULL; }
-/* a number, stepped by the arrows around it, not a word */
-static int arrows(const IniOpt* o) { return o && (!o->words || strchr(o->words, '#')); }
-/* an item's text, and its value at the right */
-static void label(int i, char* text, size_t size, char* value, size_t vsize) {
-    const IniOpt* o = setting(i);
-    *value = 0;
-    if (o) {
-        char word[OVERLAY_COLS];
-        snprintf(text, size, "%s", o->name);
-        ini_word(o, *(const int*)o->var, word, sizeof word);
-        snprintf(value, vsize, arrows(o) ? "< %s >" : "%s", word);
-        return;
-    }
-    if (page == PAGE_MAIN) {
-        static const char* const main_items[M_COUNT] = {"Stats"};
-        snprintf(text, size, "%s", main_items[i]);
-        snprintf(value, vsize, ">");
-    }
-}
-static void user_draw(SnxUiList* l, float left, float right, float y, int s);
-/* the item i done, or its value stepped (step -1 or 1; 0 for a select, which steps up) */
-static int act(int i, int step) {
-    const IniOpt* o = setting(i);
-    if (o) {
-        int* v = (int*)o->var;
-        int to = ini_step(o, *v, step ? step : 1);
-        __atomic_store_n(v, to, __ATOMIC_RELAXED); /* stats: the renderer's thread reads it */
-        vpad_store_opt(o);
-    }
-    return OVERLAY_NONE;
-}
-
-int overlay_shown(void) { return __atomic_load_n(&shown, __ATOMIC_ACQUIRE); }
 void overlay_toast(const char* text, u64 now_ns) {
     snprintf(toast, sizeof toast, "%s", text);
     toast_until = now_ns + (u64)SNX_OVERLAY_TOAST_MS * 1000000u;
 }
 int overlay_toasting(u64 now_ns) { return toast[0] && now_ns < toast_until; }
-void overlay_toggle(void) {
-    if (!shown) page_open(PAGE_MAIN);
-    __atomic_store_n(&shown, !shown, __ATOMIC_RELEASE);
-}
-/* the panel's rows: the page's items under the head, a blank row under them */
-static int rows(void) { return FIRST + (items() < VISIBLE ? items() : VISIBLE) + 1; }
 static int display_percent = 100; /* set on the event thread, read by the renderer's */
 void overlay_set_display_scale(float scale) {
     __atomic_store_n(&display_percent, scale > 0.0f ? (int)(scale * 100.0f) : 100, __ATOMIC_RELAXED);
 }
 int overlay_display_percent(void) { return __atomic_load_n(&display_percent, __ATOMIC_RELAXED); }
 void overlay_place(int sw, int sh, int* x, int* y, int* scale) {
-    /* the tallest page sets the scale, so the letters keep their size from page to page: half the picture, or twice
-       the display's scale as the menu's UI scale Auto (src/gui) if that is more, within three quarters of it. A
-       phone's short picture held its letters at 2x by the half alone */
+    /* the tallest dialog sets the scale, so the letters keep their size: half the picture, or twice the display's
+       scale as the menu's UI scale Auto (src/gui) if that is more, within three quarters of it. A phone's short
+       picture held its letters at 2x by the half alone */
     int w = OVERLAY_COLS * 8, h = OVERLAY_ROWS * 16;
     int s = sw / 2 / w < sh / 2 / h ? sw / 2 / w : sh / 2 / h;
     int dense = 2 * __atomic_load_n(&display_percent, __ATOMIC_RELAXED) / 100;
@@ -101,13 +43,13 @@ void overlay_place(int sw, int sh, int* x, int* y, int* scale) {
     if (s > sh * 3 / 4 / h) s = sh * 3 / 4 / h;
     *scale = s < 1 ? 1 : s;
     *x = (sw - overlay_cols(sw, *scale) * 8 * *scale) / 2;
-    *y = (sh - rows() * 16 * *scale) / 2;
+    *y = (sh - 16 * *scale) / 2;
 }
 int overlay_cols(int sw, int scale) {
     int cols = sw * 3 / 4 / (8 * (scale < 1 ? 1 : scale));
     return cols < OVERLAY_COLS ? OVERLAY_COLS : cols > OVERLAY_COLS_MAX ? OVERLAY_COLS_MAX : cols;
 }
-/* ---- a dialog over the game: the menu's pages and a stopped game's panel, laid out and drawn as one ---- */
+/* ---- a dialog over the game: a stopped game's panel, laid out and drawn ---- */
 enum { DIALOG_PARAS = 6, DIALOG_LINES = 12 };
 typedef struct {
     const char* text; /* UTF-8, wrapped to the box; NULL for none */
@@ -115,58 +57,30 @@ typedef struct {
     int link; /* underlined: its rows are a target (DialogDrawn's link) */
     int on;   /* right under the paragraph before it, no blank row between */
     int cut;  /* on a short picture the lowest gives up its rows first; 0 never does */
-    /* a line typed into: cut as it is, its last DIALOG_FIELD_ROWS rows, on a panel (DialogDrawn's field) */
-    int field;
 } DialogPara;
-enum { DIALOG_FIELD_ROWS = 4 };
 typedef struct {
     const char* title;
-    int user; /* the user playing at the head's right, by their nickname: the menu's pages */
     DialogPara para[DIALOG_PARAS];
     int paras;
     const char* label[VISIBLE];   /* the items showing, from top on */
-    unsigned icon[VISIBLE];       /* beside them, gui/icons.h's; GUI_ICON_NONE for none */
     const char* value[VISIBLE];   /* at their right; NULL for none */
     int items, top, shown, focus; /* all the items, the first showing, how many show, the one in focus */
 } Dialog;
 typedef struct {
     SnxOverlayRect box, link, item[VISIBLE];
-    SnxOverlayRect field; /* the field paragraph's panel, empty without one */
     int cols, scale;
 } DialogDrawn;
-/* the user playing on the head's band, against right, past left: a box framed as the launcher's are, in the band's
-   colours swapped, holding their nickname and their picture at its right, two of the box's pixels in. Without room
-   for the nickname, the picture alone; without room for that, nothing. None when the theme shows no picture */
-static void user_draw(SnxUiList* l, float left, float right, float y, int s) {
-    const char* name = g_user_count ? snx_users_selected()->nickname : "";
-    float cw = 8.0f * (float)s, ch = 16.0f * (float)s, edge = (float)s, side = ch - 4 * edge;
-    float box = cw + cw * (float)strlen(name) + cw + side + 2 * edge, x = right - box;
-    if (!g_user_count || !SNX_GUI_THEME_YORHA_PICTURE) return;
-    if (x < left) { /* the picture alone */
-        box = side + 4 * edge;
-        x = right - box;
-        name = "";
-    }
-    if (x < left) return;
-    ui_picture(l, right - 2 * edge - side, y + 2 * edge, side);
-    if (*name) ui_text(l, x + cw, y, s, name, LIGHT);
-    ui_fill(l, x, y, box, edge, LIGHT);
-    ui_fill(l, x, y + ch - edge, box, edge, LIGHT);
-    ui_fill(l, x, y, edge, ch, LIGHT);
-    ui_fill(l, x + box - edge, y, edge, ch, LIGHT);
-}
 /* the rows paragraphs wrap into: each thread that lays a dialog out has its own */
 typedef char DialogRows[DIALOG_PARAS][DIALOG_LINES][FATAL_ROW];
 /* the keyboard's box's answer */
 enum { KB_WAITING, KB_GIVEN, KB_CANCELLED };
 /* The keyboard's box: what the game asked, the line as typed (kb.text) and its UTF-16 units, whether it shows (the
    renderer and the backend read it), Enter pressed short of the least (said until the line changes), and the answer
-   until it is taken. The event thread's rows, for its taps and the line's place */
+   until it is taken */
 static struct {
     OverlayKeyboard kb;
     u32 units;
     int kb_shown, refused, answer;
-    DialogRows event_rows;
 } g_overlay;
 /* d on a picture sw x sh, into l (NULL: only where it all goes, in out): the head, each paragraph after a blank row,
    a blank row, the items and a blank row; overlay_cols wide, in the middle */
@@ -183,8 +97,6 @@ static void dialog_draw(SnxUiList* l, int sw, int sh, const Dialog* d, DialogRow
     for (k = 0; k < d->paras; ++k) {
         if (!d->para[k].text)
             n[k] = 0;
-        else if (d->para[k].field) /* where the player types: its end */
-            n[k] = fatal_cut(d->para[k].text, cols - 2, rows_of[k], DIALOG_FIELD_ROWS);
         else
             n[k] = fatal_wrap(d->para[k].text, cols - 2, rows_of[k], DIALOG_LINES);
         if (n[k] > DIALOG_LINES) n[k] = DIALOG_LINES;
@@ -214,20 +126,12 @@ static void dialog_draw(SnxUiList* l, int sw, int sh, const Dialog* d, DialogRow
         ui_fill(l, x, y, w, ch * (float)total, LIGHT);
         ui_fill(l, x, y, w, ch, INK);
         ui_text(l, x + cw, y, s, d->title, LIGHT);
-        if (d->user) user_draw(l, x + cw * (float)(strlen(d->title) + 2), x + w - cw, y, s);
     }
     row = 1;
     for (k = 0, last = -1; k < d->paras; ++k) {
         if (!n[k]) continue;
         if (last >= 0 && !(d->para[k].on && last == k - 1)) ++row;
         last = k;
-        if (d->para[k].field) { /* half a column wider than its letters at each side */
-            out->field.x = x + cw / 2;
-            out->field.y = y + ch * (float)row;
-            out->field.w = w - cw;
-            out->field.h = ch * (float)n[k];
-            if (l) ui_fill(l, out->field.x, out->field.y, out->field.w, out->field.h, PANEL);
-        }
         for (i = 0; i < n[k]; ++i, ++row) {
             float width, at = y + ch * (float)row;
             fatal_cp437(rows_of[k][i], line, sizeof line);
@@ -252,14 +156,8 @@ static void dialog_draw(SnxUiList* l, int sw, int sh, const Dialog* d, DialogRow
         at->h = ch;
         if (!l) continue;
         if (on) ui_fill(l, x, at->y, w, ch, INK);
-        if (d->icon[i]) { /* the marker, the icon's two cells and one, then the label */
-            ui_text(l, x + cw, at->y, s, "\xFE", on ? LIGHT : INK);
-            ui_icon(l, x + 3 * cw, at->y, s, d->icon[i], on ? LIGHT : INK);
-            ui_text(l, x + 6 * cw, at->y, s, d->label[i], on ? LIGHT : INK);
-        } else {
-            snprintf(line, sizeof line, "\xFE %s", d->label[i]);
-            ui_text(l, x + cw, at->y, s, line, on ? LIGHT : INK);
-        }
+        snprintf(line, sizeof line, "\xFE %s", d->label[i]);
+        ui_text(l, x + cw, at->y, s, line, on ? LIGHT : INK);
         if (d->value[i])
             ui_text(l, x + cw * (float)(cols - 1 - (int)strlen(d->value[i])), at->y, s, d->value[i], on ? LIGHT : INK);
     }
@@ -295,7 +193,17 @@ static void kb_add(const char* text) {
     g_overlay.kb.text[at] = 0;
 }
 void overlay_keyboard_show(const OverlayKeyboard* k) {
+    if (!k) return;
     g_overlay.kb = *k;
+    if (!overlay_windows_run()) { /* no window to draw the box: the request is cancelled */
+        LOG_LIMIT(1, "overlay: the software keyboard needs the ImGui windows, which did not start: the request is "
+                     "cancelled\n");
+        g_overlay.units = 0;
+        g_overlay.refused = 0;
+        g_overlay.answer = KB_CANCELLED;
+        __atomic_store_n(&g_overlay.kb_shown, 0, __ATOMIC_RELEASE);
+        return;
+    }
     if (!g_overlay.kb.max || g_overlay.kb.max > OVERLAY_KB_UNITS) g_overlay.kb.max = OVERLAY_KB_UNITS;
     if (g_overlay.kb.min > g_overlay.kb.max) g_overlay.kb.min = g_overlay.kb.max;
     g_overlay.kb.text[0] = 0;
@@ -309,15 +217,13 @@ void overlay_keyboard_hide(u32 ticket) {
     if (g_overlay.kb.ticket == ticket) __atomic_store_n(&g_overlay.kb_shown, 0, __ATOMIC_RELEASE);
 }
 int overlay_keyboard_shown(void) { return __atomic_load_n(&g_overlay.kb_shown, __ATOMIC_ACQUIRE); }
-/* the window of Dear ImGui draws the box: this file's own drawing and taps stay out */
+/* the window of Dear ImGui draws the box, whatever the setting imgui says of its debug windows */
 static int (*g_external)(void);
 void overlay_keyboard_external_set(int (*running)(void)) { __atomic_store_n(&g_external, running, __ATOMIC_RELEASE); }
 int overlay_windows_run(void) {
     int (*running)(void) = __atomic_load_n(&g_external, __ATOMIC_ACQUIRE);
-    return __atomic_load_n(&g_settings.imgui, __ATOMIC_RELAXED) && running && running();
+    return running && running();
 }
-static int kb_external(void) { return overlay_windows_run(); }
-int overlay_menu_opens(void) { return !overlay_windows_run() || __atomic_load_n(&g_settings.legacy_menu, __ATOMIC_RELAXED); }
 int overlay_keyboard_view(OverlayKeyboardView* v) {
     const OverlayKeyboard* k = &g_overlay.kb;
     if (!g_overlay.kb_shown) return 0;
@@ -344,11 +250,6 @@ int overlay_keyboard_apply(u32 ticket, const char* text, int key) {
     }
     if (key >= 0) overlay_keyboard_key(key);
     return 1;
-}
-void overlay_keyboard_type(const char* text) {
-    if (!g_overlay.kb_shown) return;
-    kb_add(text);
-    g_overlay.refused = 0;
 }
 static int kb_answer(int answer) {
     g_overlay.answer = answer;
@@ -382,222 +283,19 @@ int overlay_keyboard_take(u32* ticket, char* out, size_t size) {
     snprintf(out, size, "%s", g_overlay.kb.text);
     return 0;
 }
-/* the texts the box's dialog points at */
-typedef struct {
-    char line[OVERLAY_KB_TEXT + 3]; /* the line and its cursor */
-    char count[96], ok[sizeof g_overlay.kb.ok], hint[sizeof g_overlay.kb.ok + 40];
-} KbTexts;
-/* the box as a dialog: the game's header, sub and guide texts, the line with its cursor at the end (each character an
-   asterisk for a password), how many characters it holds against the game's limits, what the keys do, and the game's
-   OK, in focus as Enter and A give it, and Cancel */
-static void kb_dialog(Dialog* d, KbTexts* t) {
-    const OverlayKeyboard* k = &g_overlay.kb;
-    const char* ok = k->ok[0] ? k->ok : "OK";
-    size_t n = 0;
-    const char* c;
-    memset(d, 0, sizeof *d);
-    d->title = "SCARLETNX  /  KEYBOARD";
-    d->user = 1;
-    if (k->password)
-        for (c = k->text; *c && n < OVERLAY_KB_UNITS; c += kb_step(c)) t->line[n++] = '*';
-    else
-        for (; k->text[n]; ++n) t->line[n] = k->text[n];
-    memcpy(t->line + n, "\xE2\x96\x8C", 4); /* the cursor, the font's left half block */
-    if (g_overlay.refused) {
-        u32 more = k->min - g_overlay.units; /* Enter was short of the least */
-        snprintf(t->count, sizeof t->count, "%u more character%s needed, %u at least.", (unsigned)more,
-                 more == 1 ? "" : "s", (unsigned)k->min);
-    } else if (k->min)
-        snprintf(t->count, sizeof t->count, "%u of %u characters, %u at least.", (unsigned)g_overlay.units,
-                 (unsigned)k->max, (unsigned)k->min);
-    else
-        snprintf(t->count, sizeof t->count, "%u of %u characters.", (unsigned)g_overlay.units, (unsigned)k->max);
-    snprintf(t->hint, sizeof t->hint, "Enter or A: %s. Esc or B: Cancel.", ok);
-    fatal_cp437(ok, t->ok, sizeof t->ok); /* the items are drawn in the font's bytes */
-    {
-        /* on a short picture the hint gives up its rows first, then the guide, the sub and the header text; never the
-           line or its count */
-        const DialogPara para[DIALOG_PARAS] = {{k->header, INK, 0, 0, 4, 0},
-                                               {k->sub, SOFT, 0, 1, 3, 0},
-                                               {k->guide, SOFT, 0, 0, 2, 0},
-                                               {t->line, INK, 0, 0, 0, 1},
-                                               {t->count, g_overlay.refused ? FAILURE : SOFT, 0, 1, 0, 0},
-                                               {t->hint, SOFT, 0, 0, 1, 0}};
-        memcpy(d->para, para, sizeof para);
-    }
-    d->paras = DIALOG_PARAS;
-    d->label[0] = t->ok;
-    d->label[1] = "Cancel";
-    d->items = d->shown = 2;
-}
-/* a tap on the box: OK and Cancel do as Enter and Esc, the line asks for the system's keyboard again */
-static int kb_tap(float x, float y, int sw, int sh) {
-    KbTexts t;
-    Dialog d;
-    DialogDrawn at;
-    if (kb_external()) return OVERLAY_NONE;
-    kb_dialog(&d, &t);
-    dialog_draw(NULL, sw, sh, &d, g_overlay.event_rows, &at);
-    if (overlay_error_hit(&at.field, x, y)) return OVERLAY_TYPE;
-    if (overlay_error_hit(&at.item[0], x, y)) return overlay_keyboard_key(OVERLAY_KEY_ENTER);
-    if (overlay_error_hit(&at.item[1], x, y)) return overlay_keyboard_key(OVERLAY_KEY_CANCEL);
-    return OVERLAY_NONE;
-}
-/* a button pressed on the box (one HidNpadButton bit): A gives the line, B cancels. The ImGui dialog takes its own
-   gamepad events (engine_keyboard.h), so this path does nothing while the windows run */
-static int kb_pad(u64 button) {
-    if (kb_external()) return OVERLAY_NONE;
-    if (button == 1ull << 0) return overlay_keyboard_key(OVERLAY_KEY_ENTER);
-    if (button == 1ull << 1) return overlay_keyboard_key(OVERLAY_KEY_CANCEL);
-    return OVERLAY_NONE;
-}
-int overlay_keyboard_typing(int sw, int sh, OverlayTyping* t) {
-    KbTexts texts;
-    Dialog d;
-    DialogDrawn at;
-    if (!g_overlay.kb_shown || kb_external()) return 0;
-    kb_dialog(&d, &texts);
-    dialog_draw(NULL, sw, sh, &d, g_overlay.event_rows, &at);
-    t->ticket = g_overlay.kb.ticket;
-    t->password = g_overlay.kb.password;
-    t->numbers = g_overlay.kb.numbers;
-    t->line = at.field;
-    return 1;
-}
-
-int overlay_select(void) { return act(focus, 0); }
-void overlay_move(int rows) {
-    int n = items();
-    focus = ((focus + rows) % n + n) % n;
-    keep_in_view();
-}
-void overlay_scroll(int rows) {
-    focus = clamp(focus + rows, 0, items() - 1);
-    keep_in_view();
-}
-void overlay_side(int step) { act(focus, step); }
-int overlay_pad(u64 button) {
-    switch (button) {
-        case 1ull << 0: return overlay_select(); /* A */
-        case 1ull << 1: return overlay_back();   /* B */
-        case 1ull << 12:                         /* the D-pad's left and the left stick's */
-        case 1ull << 16: overlay_side(-1); break;
-        case 1ull << 13: /* up */
-        case 1ull << 17: overlay_move(-1); break;
-        case 1ull << 14: /* right */
-        case 1ull << 18: overlay_side(1); break;
-        case 1ull << 15: /* down */
-        case 1ull << 19: overlay_move(1); break;
-        default: break;
-    }
-    return OVERLAY_NONE;
-}
-int overlay_controls(u64 buttons, const i32 sticks[4], u64 ms) {
-    static u64 seen, next;       /* the buttons of the last call; when a held direction moves again */
-    const u64 dirs = 0xFF000ull; /* the D-pad's and the left stick's: bits 12 to 19 */
-    u64 now = buttons | (sticks[0] < -16384 ? 1ull << 16 : 0) | (sticks[1] > 16384 ? 1ull << 17 : 0) |
-              (sticks[0] > 16384 ? 1ull << 18 : 0) | (sticks[1] < -16384 ? 1ull << 19 : 0),
-        pressed = shown || g_overlay.kb_shown ? now & ~seen : 0;
-    int bit, did = OVERLAY_NONE;
-    if ((pressed & dirs) || !shown) /* a direction held as the menu opens waits as a fresh press would */
-        next = ms + SNX_OVERLAY_REPEAT_DELAY;
-    else if (shown && (now & dirs) && ms >= next) { /* held: the lowest direction again */
-        pressed |= now & dirs & (~(now & dirs) + 1);
-        next = ms + SNX_OVERLAY_REPEAT_MS;
-    }
-    seen = now;
-    for (bit = 0; bit < 20 && did == OVERLAY_NONE; ++bit)
-        if (pressed >> bit & 1) did = shown ? overlay_pad(1ull << bit) : kb_pad(1ull << bit);
-    return did;
-}
-int overlay_back(void) { return OVERLAY_CLOSE; }
-/* the page showing as a dialog: its title, its hint, the items in view, their texts in text and value */
-static void menu_dialog(Dialog* d, char (*text)[OVERLAY_COLS_MAX + 1], char (*value)[OVERLAY_COLS_MAX + 1]) {
-    static const char* const titles[] = {"SCARLETNX  /  MENU"};
-    static const char* const hints[] = {"Back or Home: back to the game."};
-    int r, n = items();
-    memset(d, 0, sizeof *d);
-    d->title = titles[page];
-    d->user = 1;
-    d->para[0].text = hints[page];
-    d->para[0].rgba = SOFT;
-    d->paras = 1;
-    d->items = n;
-    d->top = top;
-    d->focus = focus;
-    d->shown = n - top < VISIBLE ? n - top : VISIBLE;
-    for (r = 0; r < d->shown; ++r) {
-        static const unsigned main_icons[M_COUNT] = {GUI_ICON_ACTIVITY};
-        label(top + r, text[r], sizeof *text, value[r], sizeof *value);
-        d->label[r] = text[r];
-        d->icon[r] = main_icons[top + r];
-        d->value[r] = value[r];
-    }
-}
-int overlay_tap(float x, float y, int sw, int sh) {
-    char text[VISIBLE][OVERLAY_COLS_MAX + 1], value[VISIBLE][OVERLAY_COLS_MAX + 1];
-    Dialog d;
-    DialogDrawn at;
-    int r, col;
-    if (!shown && g_overlay.kb_shown) return kb_tap(x, y, sw, sh);
-    menu_dialog(&d, text, value);
-    dialog_draw(NULL, sw, sh, &d, g_overlay.event_rows, &at);
-    if (!overlay_error_hit(&at.box, x, y)) return OVERLAY_CLOSE;
-    for (r = 0; r < d.shown && !overlay_error_hit(&at.item[r], x, y); ++r) {}
-    if (r == d.shown) return OVERLAY_NONE;
-    focus = d.top + r;
-    col = (int)((x - at.box.x) / (8.0f * (float)at.scale));
-    /* a value's row: a tap on its last five columns (the right arrow's) steps it up, a tap anywhere left of them
-       down */
-    if (arrows(setting(focus))) return act(focus, col < at.cols - 5 ? -1 : 1);
-    return act(focus, 0);
-}
-static u64 tap_id;   /* what went down off the on-screen controls, */
-static int tap_down; /* whose lift taps the menu */
-void overlay_pointer_down(u64 id, float x, float y, const int safe[4]) {
-    /* the on-screen controls take no finger under the loading screen, where they aren't drawn (vk/ui.c) */
-    if (!prepare_screen_shown() && vpad_down(id, x, y, safe)) return;
-    tap_id = id;
-    tap_down = 1;
-}
-void overlay_pointer_move(u64 id, float x, float y, const int safe[4]) { vpad_move(id, x, y, safe); }
-int overlay_pointer_up(u64 id, float x, float y, int sw, int sh) {
-    if (vpad_up(id) || !tap_down || id != tap_id) return OVERLAY_NONE;
-    tap_down = 0;
-    return overlay_tap(x, y, sw, sh);
-}
-void overlay_pointer_cancel(u64 id) {
-    if (id == tap_id) tap_down = 0;
-}
-void overlay_pointers_reset(void) { tap_down = 0; }
-/* the notification: a band of one row in the picture's top left corner */
-static void toast_draw(SnxUiList* l, int sw, int sh) {
-    int px, py, s;
-    float cw, ch, w;
-    overlay_place(sw, sh, &px, &py, &s);
-    cw = 8.0f * (float)s;
-    ch = 16.0f * (float)s;
-    w = cw * (float)(strlen(toast) + 2);
-    ui_fill(l, cw, ch, w, ch, INK);
-    ui_text(l, 2 * cw, ch, s, toast, LIGHT);
-}
-void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
-    static DialogRows rows_of; /* the renderer's */
-    char text[VISIBLE][OVERLAY_COLS_MAX + 1], value[VISIBLE][OVERLAY_COLS_MAX + 1];
-    Dialog d;
-    DialogDrawn at;
-    if (!shown) { /* the keyboard's box, which the menu goes over */
-        if (g_overlay.kb_shown && !kb_external()) {
-            KbTexts t;
-            kb_dialog(&d, &t);
-            dialog_draw(l, sw, sh, &d, rows_of, &at);
-        }
-        if (overlay_toasting(now_ns)) toast_draw(l, sw, sh);
-        return;
-    }
-    menu_dialog(&d, text, value);
-    dialog_draw(l, sw, sh, &d, rows_of, &at);
-    if (overlay_toasting(now_ns)) toast_draw(l, sw, sh);
+/* the toast's state for the engine ImGui snackbar (gpu/vk/toast_view.cpp): not shown once its time is up or with no
+   text, and otherwise the time since it started and the time left */
+void overlay_toast_copy(SnxOverlayToastCopy* out, u64 now_ns) {
+    int left;
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    snprintf(out->text, sizeof out->text, "%s", toast);
+    if (!toast[0] || now_ns >= toast_until) return;
+    left = (int)((toast_until - now_ns) / 1000000u);
+    if (left > SNX_OVERLAY_TOAST_MS) left = SNX_OVERLAY_TOAST_MS;
+    out->shown = 1;
+    out->left_ms = left;
+    out->since_ms = SNX_OVERLAY_TOAST_MS - left;
 }
 int overlay_error_hit(const SnxOverlayRect* r, float x, float y) {
     return r && r->w > 0 && r->h > 0 && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
@@ -608,8 +306,8 @@ void overlay_error_draw(SnxUiList* l, int sw, int sh, SnxOverlayError* e) {
     /* on a short picture the log's label gives up rows first, then the hint, the log and the error; never the game's
        name or what Share Log or Copy path did. The log goes right under its label */
     const DialogPara para[] = {
-        {e->name, SOFT, 0, 0, 0, 0}, {e->msg, FAILURE, 0, 0, 4, 0}, {fatal_hint(e->msg), INK, 0, 0, 2, 0},
-        {e->how, SOFT, 0, 0, 1, 0},  {e->log, INK, 1, 1, 3, 0},     {e->said, SOFT, 0, 0, 0, 0}};
+        {e->name, SOFT, 0, 0, 0}, {e->msg, FAILURE, 0, 0, 4}, {fatal_hint(e->msg), INK, 0, 0, 2},
+        {e->how, SOFT, 0, 0, 1},  {e->log, INK, 1, 1, 3},     {e->said, SOFT, 0, 0, 0}};
     Dialog d;
     DialogDrawn at;
     int i;

@@ -49,9 +49,7 @@ ctest --preset linux-ppc64le-cross -j"$(nproc)"
 ```
 
 The target's `llvm-config` is a PowerPC program, so `scripts/cross-llvm-config.sh` runs it under qemu. The presets
-point pkg-config at the sysroot and set `QEMU_LD_PREFIX` for the tests. One test is skipped under the emulator:
-`gui_process_tree` reads a resident size that qemu reports as zero.
-
+point pkg-config at the sysroot and set `QEMU_LD_PREFIX` for the tests.
 ## Running a game under qemu
 
 The recompiler runs on the machine the module is for, so under qemu it takes a while (Super Haxagon: about 20
@@ -134,7 +132,7 @@ root is Debian ports' unstable:
 ```bash
 scripts/ppc64-sysroot.sh ppc64 .cache/sysroot-ppc64
 export SNX_SYSROOT=$PWD/.cache/sysroot-ppc64
-cmake --preset linux-ppc64-cross -DSNX_BUILD_GUI=OFF
+cmake --preset linux-ppc64-cross
 cmake --build --preset linux-ppc64-cross --target scarletnx
 ```
 

@@ -22,7 +22,7 @@
 * [Anti-aliasing and upscaling (Arceus)](#anti-aliasing-and-upscaling-arceus)
 
 Setup: [BUILD](BUILD.md). Checkout CWD; own game files.
-For the keyboard-controlled SDL3 menu and file drops, see [GUI](GUI.md).
+The keyboard-controlled SDL3 start menu and its file drops were removed. The commands below do its work.
 
 ## Commands
 
@@ -87,7 +87,7 @@ The old flags are aliases:
 | Play mode (`nxaevora-engine --game=PATH`, no command) | `run` |
 | `--settings` | `settings list` |
 | `--settings=recompile` | `settings list --scope=recompile` |
-| No argument | The old start GUI, until unit 5 |
+| No argument | Removed with the start GUI. With no game code beside the program, the program ends with `Cannot find the recompiled code` |
 
 ## Extract → AOT → run
 
@@ -132,7 +132,7 @@ Pass arguments to the game executable after `--`, for example:
 ```
 
 The argument boundary is retained when launching the deployed game, so game arguments
-cannot trigger launcher actions or overwrite runtime settings. This does not add a
+cannot trigger runtime actions or overwrite runtime settings. This does not add a
 homebrew-loader guest argv block.
 `-f` (or `--fullscreen`, `--fullscreen=1`) can also precede or follow the input and is forwarded to the game,
 which then starts fullscreen (not in timed test runs). `--fullscreen=0` starts it windowed. Without either, the
@@ -156,10 +156,7 @@ checks: any number of DLCs and one update at most. Each is a data folder of its 
 `exefs/` and `romfs/` replace the game's whole, a DLC's `system/` is added to the game's, and nothing else of theirs is
 used.
 
-The launcher lists a game's updates and DLCs under it: opening a game that has some shows its updates as a choice of
-one (each version installed, the newest first, by its version from its own control data, or No update) and its DLCs as
-boxes to check (`DLC 1`, numbered from the base ID the game's control data gives). Save keeps the choice in `addons=`
-without playing, Play keeps it and plays the game, and Back leaves the list as it was.
+A game's chosen updates and DLCs are kept in its `addons=` setting, which the program reads when it plays the game.
 
 - **Programs:** an update is recompiled from its own ExeFS into a program beside the game,
   `recompiled/<id>/<id>_<its title ID>v<its version>`, which runs whenever it is checked. Every version of a game's update
@@ -189,18 +186,7 @@ folder, or the folder that `romfs=` names for a game recompiled from its decrypt
 while the game runs. Nothing is copied or written into the game's folder, so turning a mod off gives back the game's
 own files at the next start.
 
-Every mod in the folder is played until it is turned off. Opening a game in the launcher lists its mods under its
-updates and DLCs, each with a box to check, and Open Mods Folder opens the folder in the file manager (it is made
-first when it isn't there). M on Games opens that box for the game in focus, one with nothing beside it too. The mods
-turned off are kept in `mods_off=` in the game's `.ini`, their folder names with a `/` between two.
-
-Add Mod, in the same box, opens the system's folder picker and copies the folder picked, whole, into the mods folder
-under its own name, the original left where it is; the mod shows checked at once, and the message says where it went.
-The copy goes into a hidden `.<name>.adding` first and takes the mod's name once every file is in, so a copy that
-stops never shows as a mod. It refuses, naming the folder: a name the mods folder has already, a folder inside the
-mods folder or one that holds it, one with neither `exefs/` nor `romfs/`, a name that starts with a dot (the mods list
-hides those), a link inside the folder; a file that
-cannot be copied is named with the system's reason.
+Every mod in the folder is played until it is turned off. The mods turned off are kept in `mods_off=` in the game's `.ini`, their folder names with a `/` between two.
 
 The box also has **Open Folder**, the game's other folders a row each: its dump's (as the recompile named it), the game's
 own, its saves (`<id>_data/save/`), its settings, its logs and its caches, each where the table below puts it. One not
@@ -211,7 +197,7 @@ folder: the pipeline cache, the translated shaders and those prepared ahead of t
 settings and dump stay. It is greyed while the game has neither.
 
 A mod's `exefs/` changes the game's code, which NXAevora Engine compiles ahead of time. The game's stamp (`<id>.abi`) records
-the mods' ExeFS files it was recompiled with, and playing it through the driver or the launcher recompiles it when the
+the mods' ExeFS files it was recompiled with, and playing it through the driver recompiles it when the
 mods played have other ones. Run directly, a game made with other mods' files runs the ExeFS it was made from, and the
 log says so.
 
@@ -225,18 +211,8 @@ in `exefs/` are not applied.
 
 A game's cheats go in the `cheats` folder of its data folder, in the Atmosphere format, a file named after the main
 module's build ID: `recompiled/<id>/<id>_data/cheats/<build id>.txt`, each cheat a `[name]` line and its codes under it.
-Every cheat in it runs once per frame shown until it is turned off. Opening a game in the launcher lists its cheats
-under its mods, each with a box to check, and Open Cheats Folder opens the folder (made first when it isn't there).
-The cheats turned off are kept in `cheats_off=` in the game's `.ini`, their names with a `|` between two; a cheat with
-a `|` in its name always runs, and the launcher says so.
-
-Add Cheats, in the same box, opens the system's file picker for a `.txt` and copies it into the cheats folder as
-`<build id>.txt`, the only name the runtime reads; the original stays where it is, and its cheats show checked at once.
-A file already named by a build ID (16 hex digits) keeps that name, in capitals, and is refused when the game plays
-with another, the message naming both. Another takes the build ID of the main module the game plays with as the box has
-it: a played mod's `exefs/main`, else the checked update's own, else the game's `exefs/main` or `main.nro`; with none
-to read, the file is refused, the message naming the module it looked for. It refuses too a name the cheats folder has
-already (files are never merged), a file that is not a `.txt`, one over 1 MiB, one with no `[name]` line.
+Every cheat in it runs once per frame shown until it is turned off. The cheats turned off are kept in `cheats_off=` in the game's `.ini`, their names with a `|` between two; a cheat with
+a `|` in its name always runs.
 
 Run the same command again to retry after a failure or interruption:
 
@@ -249,7 +225,7 @@ Run the same command again to retry after a failure or interruption:
   seen: there `-r` recompiles. The stamp's last line says how the code was made, which no check reads: `made opt=2
   aot=1 found=812345 code=1003210`, the `-O`, `aot=0` for `--jit-only` (the JIT compiles it all), and of the
   instructions in the modules' code (`code`) those the analysis found and compiled ahead of time (`found`; both 0 for a
-  32-bit game). The launcher's side panel shows them. A version from before it reads a stamp with it as another
+  32-bit game). A version from before it reads a stamp with it as another
   build's, and recompiles the game once.
 - Changing directory and running the game happen on every launch. A game failure never invalidates the build.
 
@@ -304,7 +280,7 @@ Remaining examples: POSIX.
   compiling (0 or none, one for each core). Every pass of LLVM's pipelines can be turned off for the game's code,
   `--llvm_pass_<pass>=0` (`--llvm_pass_instcombine=0`), and each option LLVM's C API sets on the pass builder and the
   target machine set, `--llvm_<option>=N` (`--llvm_inliner_threshold=50`). `nxaevora-engine --settings=recompile` lists
-  them, as the launcher's LLVM Internals page shows them: the passes are those of the pipelines the build's LLVM prints
+  them: the passes are those of the pipelines the build's LLVM prints
   for each level, and a build without an `opt` of that LLVM has none. A game with these is recompiled with them
   when it has to be, and a game made already keeps its code until `-r` recompiles it. A value a setting does not take
   (`--aot_threads=abc`) stops the recompile. The code the runtime compiles while the game runs keeps LLVM's own, but
@@ -532,7 +508,7 @@ X11 bypasses Wayland. [Licenses](CREDITS.md).
 
 The driver works in one folder, its data folder, the first of these that applies:
 
-1. the one `--data DIR` names (the menu names its own);
+1. the one `--data DIR` names;
 2. a portable copy's: `.nxaevora/` beside the AppImage, or beside the Windows zip's programs, when it is there;
 3. the user's data folder: `~/.local/share/nxaevora` on Linux, `%APPDATA%\nxaevora` on Windows.
 
@@ -554,41 +530,18 @@ list). The user's data folder and a portable copy's keep each kind of file apart
 | its pipeline cache | `recompiled/<id>/shader_cache/` | `~/.cache/nxaevora/recompiled/<id>/shader_cache/` | `cache/recompiled/<id>/shader_cache/` |
 | extractions | `work/` | `~/.cache/nxaevora/work/` | `cache/work/` |
 | the recompile's code units, `<key>.o`, every game's | `units/` of the user's cache folder | `~/.cache/nxaevora/units/` | `cache/units/` |
-| the menu's themes, `<name>/theme.ini` | - | `~/.local/share/nxaevora/themes/` | `themes/` |
-| the menu's `settings.ini`, `app.ini`, `folders.txt`, `gamecontrollerdb.txt` | - | `~/.config/nxaevora/` | `config/` |
+| `app.ini`, whose `[folders]` names the state and cache folders | - | `~/.config/nxaevora/` | `config/` |
 | the setup's `setup.ini` ([Setup](#setup)) | - | `~/.config/nxaevora/` | `config/` |
-| the menu's `recent.txt`, `last-run.log`, `last-recompile.log` (a second launcher open at once `last-run-2.log` and `last-recompile-2.log`), its log `scarletnx-console-<date>.log` (a file a day, the 14 newest kept) and fatal errors `scarletnx-error.log` ([GUI](GUI.md)) | - | `~/.local/state/nxaevora/` | `state/` |
-| the menu's Share Log, `scarletnx-logs-<date>.zip` or `scarletnx.log` | - | `~/.local/state/nxaevora/share/` | `state/share/` |
 | the console's users, `users.ini` and `<uid>.jpg` ([Users](#users)), and `online.ini`, an Eden room's password (`room`) | `users/` of the user's data folder | `~/.local/share/nxaevora/users/` | `users/` |
 
-The menu works in the user's data folder or a portable copy's, unless its Settings > App > Folders picks a data
-folder, a games folder or an extractions folder ([GUI](GUI.md)): it passes them to the driver as `--data` and `--outdir`
-and its own files stay where they are. Its Logs and Caches move the state and
-cache folders of the table: `[folders] state =` and `cache =` in `app.ini`, full paths, which the menu, the drivers
-and the games read (a game's `.folders` below names them), its files going to the same place under them
-(`recompiled/<id>/<id>.log` of the state folder); a value that is not a full path is said once and the default kept.
+The data folder is the one the table names, unless `--data DIR` or `--outdir DIR` names another. The `[folders]` section of `app.ini` moves the state and cache folders of the table: `state =` and `cache =`, full paths, which the runtime and the games read (a game's `.folders` below names them), its files going to the same place under them (`recompiled/<id>/<id>.log` of the state folder). A value that is not a full path is said once and the default kept.
 The config folder holds `app.ini`, so it moves only with `$XDG_CONFIG_HOME` or a portable copy. `~/.local/share`, `~/.config`, `~/.local/state` and `~/.cache` are the
 defaults of `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME` (a relative one is ignored).
 Each time the driver makes or starts a game of the user's data folder, it names the folders of the game's settings, log
 and caches in `recompiled/<id>/<id>.folders`, where the game reads them: started with other variables (its copy of an
 AppImage run with `--appimage-portable-config` or `--appimage-portable-home`, a shortcut), it finds them there.
 
-An older version made its games in the data folder's `games/` (`recompiled/` now, the dumps in `dumps/` beside it), and
-kept a game's files side by side in `games/` (`games/Game`, `Game_code.so`, `Game_data/`,
-`Game.ini`), the menu's in the data folder's `gui/`, outside Linux the rest in the data folder itself, a portable
-copy's in a `games/` beside the program, and a build tree's `games/`, `work/` and keys in its checkout. This one moves
-none of it by itself: as long as it is there, the menu lists each folder and where it goes now, the driver says so on
-each run, and an older game runs where it is, its run saying where its folder goes. Asked, it moves them:
-
-```
-./build/nxaevora-engine --migrate       # each entry a line and where it would go; nothing is touched
-./build/nxaevora-engine --migrate=yes   # moved, the same lines; Settings > App > Move Old Files in the menu
-```
-
-Each entry of an older folder goes into the folder this version keeps it in, the data folder's `games/` with its games'
-settings, logs and caches in the config, state and cache folders; one already there stays, and one on another disk is
-not moved, each said with both paths, the status 1. A game laid out beside the others is not moved by name: it moves
-as [DEPRECATIONS](DEPRECATIONS.md) says.
+An older version made its games in the data folder's `games/` (`recompiled/` now, the dumps in `dumps/` beside it), and kept a game's files side by side in `games/` (`games/Game`, `Game_code.so`, `Game_data/`, `Game.ini`), the start GUI's files in the data folder's `gui/`, outside Linux the rest in the data folder itself, a portable copy's in a `games/` beside the program, and a build tree's `games/`, `work/` and keys in its checkout. The migrate option of older versions is gone, so nothing moves these folders for you. The driver says so on each run, and an older game runs where it is, its run saying where its folder goes. Move each entry to the folder that [DEPRECATIONS](DEPRECATIONS.md) names for it. A game laid out beside the others is not moved by name: move it as [DEPRECATIONS](DEPRECATIONS.md) says.
 
 ## Users
 
@@ -607,35 +560,24 @@ nickname=Xuji
 ```
 
 `uid` and `nickname` are the keys; any other key, a section out of order or twice, or a line that is no key stops the
-game and says why. The launcher's Settings > User renames a user (Enter types its nickname, the rule above checked) and
-picks the one the games play as; the file's other lines stay as they are. A user's picture is `users/<uid>.jpg`, a JPEG of at most 128 KiB (256x256 as the console's), read
+game and says why. Edit a nickname by hand under the rule above, and set the `user` key of a game's `.ini` to pick the user it plays as; the file's other lines stay as they are. A user's picture is `users/<uid>.jpg`, a JPEG of at most 128 KiB (256x256 as the console's), read
 when the game starts; without one it is Wimsy. The game plays as the user its `.ini`'s `user` names (`--user=N` for one
 run): with one user, the game picks it on its own; with more, the game's user selector gets that user. Each user's
 Account saves are `save/user.<uid>` in the game's `<id>_data/`; those an older version left in `save/user`, of the uid
 `0123456789abcdeffedcba9876543210`, are played there until you move them ([DEPRECATIONS](DEPRECATIONS.md)). The game's
-menu (Home, F2) shows the user playing in a box at its head's right, their nickname and picture, and the launcher the
-one its Settings' `user` names, where a click picks another ([GUI](GUI.md)); a users.ini that lists no users is said in
-the launcher's foot.
+menu (Home, F2) shows the user playing in a box at its head's right, their nickname and picture.
 
 ## Setup
 
-The first start goes through a setup: in the launcher's window ([GUI](GUI.md#setup)), or in the terminal a game folder is
-first run from. It says first what older versions did that this one does otherwise ([DEPRECATIONS](DEPRECATIONS.md):
+The first start goes through a setup in the terminal, when a game folder is first run from. It says first what older versions did that this one does otherwise ([DEPRECATIONS](DEPRECATIONS.md):
 only said, nothing is moved), then asks:
 
-1. **Appearance**: the launcher's language (app.ini's `language`), starting on the one it has (the system's, until
-   one is picked), and in the launcher's setup its theme, UI scale, side panel and Games' view and icon size beside it;
-   the terminal's asks the language alone.
+1. **Appearance**: the language (app.ini's `language`), starting on the system's, until one is picked.
 2. **Install type**: installed, in the user's folders ([Folders](#folders)), or portable, everything in
    `.nxaevora/` beside the program (or the AppImage), which it makes.
-3. **Folders**, the launcher's: where its recompiled games go and the folders of dumps it lists (Settings > App >
-   Folders).
-4. **First user**: a `users/users.ini` there is kept, or overwritten, the one before kept as `users.ini.old`. A new one
+3. **First user**: a `users/users.ini` there is kept, or overwritten, the one before kept as `users.ini.old`. A new one
    has one user, the nickname given (`Player` by default), its uid random, of a v4 UUID's form as Ryujinx's are; or
    `0123456789abcdeffedcba9876543210`, the uid user 1 has had, while a game in `recompiled/` has saves of it.
-
-In the launcher the first page also has Skip, which takes each step as its default, what Enter on each would take
-(the nickname `Player`), and writes `setup.ini`.
 
 `setup.ini`, in the config folder, keeps how far it went:
 
@@ -654,7 +596,7 @@ printf '\n\n\n\n\nAogo\n' | ./build/nxaevora-engine --setup  # its answers a lin
 ./build/nxaevora-engine --no-setup "/path/to/game folder"    # no setup this run, nothing written
 ```
 
-A run whose stdin or stdout is no terminal (a pipe, the launcher's runs) asks nothing. With `--no-setup` nothing is
+A run whose stdin or stdout is no terminal (a pipe, a run from a script) asks nothing. With `--no-setup` nothing is
 written, so a data folder with no users.ini plays as `Player`, uid `0123456789abcdeffedcba9876543210`.
 
 ## Settings / input
@@ -662,7 +604,7 @@ written, so a data folder with no users.ini plays as `Player`, uid `0123456789ab
 `Game.ini`: help rewritten at startup, most settings hot-reload. `--key=value` overrides one run. The runtime does not write the file back in a run whose last read found a key that the store cannot keep (more than 256 keys, a key of 64 bytes or more, or a value of 2048 bytes or more), so changes made in the game are not saved. The log warns once, and a reload of a complete file lets the writes start again.
 Restart for `fullscreen`, `language`, `render_resolution`, `anisotropy`, `memory_gb`, `memory_fit`, `heap_max_mb`,
 `thread_stack_mb`, `map_limit_mb`, `map_limit_files`, `airplane_mode`, `ldn`, `room`, `pipeline_threads`, `prepare_shaders`, `jit_threads`, and the `[Debug]` settings other than `log`, `auto_stub_ipc` and `diag`.
-`nxaevora-engine --settings` prints each setting the launcher's Settings offer, one a line: its section, key, default,
+`nxaevora-engine settings list` prints each setting, one a line: its section, key, default,
 type, range and help, tab-separated. Every setting, the recompiler's too, is described once in
 `src/nx/runtime/settings.txt`, which the build generates the tables and `g_settings` from.
 
@@ -676,7 +618,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `language` | `1` | The game's language, English (US). The `.ini` lists the others, `0` to `17`. One the runtime doesn't know is English (US) |
 | `showcase` | `0` | `1` draws player 1's buttons and sticks, as the game gets them, and the frames a second in a corner of the window, for a video. F6 turns it on and off |
 | `showcase_corner` | `br` | The corner `showcase` draws in: `tl` top left, `tr` top right, `bl` bottom left, `br` bottom right |
-| `stats` | `0` | The performance overlay's level, in a corner over the game: `0` off, `1` the frames a second and the last frame's time, `2` also the processor and memory the game takes and a graph of its last 120 frames' times (guides at 60 and 30 FPS, a frame slower than 30 FPS in red), and `3` also the temperature, the power, the frame costs, the scaling and anti-aliasing, the upscaler while one runs, the frame limit, the V-sync mode, and the operating system, processor, memory and graphics card, with the build's commit on a line above the frames a second (`?` where the system does not tell). F12 or the game's menu turns it on and off |
+| `stats` | `0` | The performance overlay's level, in a corner over the game: `0` off, `1` the frames a second and the last frame's time, `2` also the processor and memory the game takes and a graph of its last 120 frames' times (guides at 60 and 30 FPS, a frame slower than 30 FPS in red), and `3` also the frame costs, the scaling and anti-aliasing, the upscaler while one runs, the frame limit and the V-sync mode, with the frames a second large at the top and the build's commit on a line at the bottom. F12 or the game's menu turns it on and off |
 | `stats_corner` | `tl` | The corner `stats` draws in, as `showcase_corner`'s; in showcase's own corner it goes beside showcase's box, toward the middle |
 | `render_resolution` | `1` | The size the game's 3D renders at: `0` 720p (1280 x 720), `1` 1080p (1920 x 1080, the console's), `2` 1440p (2560 x 1440), `3` 2160p (3840 x 2160) |
 | `shadows` | `1` | `0` skips shadow maps |
@@ -691,7 +633,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `thread_stack_mb` | `32` | The host stack of each of the game's threads, in MB, which a game's deep calls take. Less leaves address space for more threads where a device has little, and a game that calls very deep may then stop |
 | `pipeline_threads` | `0` | Threads that make the GPU's new pipelines while the game goes on, and those of earlier runs before it starts with `prepare_shaders=2`. `0` uses all the computer's threads but two, two to twelve. `1` to `32` is that many. More make a first run's new pipelines sooner, with less CPU left for the game |
 | `async_pipelines` | `0` | `1` skips what a new shader draws while its pipeline is made, where the game would otherwise pause until it is ready. The game no longer stops where a new shader first appears, and the things that shader draws show up a few frames later. `0` waits for every pipeline |
-| `prepare_shaders` | `2` | Prepares the shaders the game ships in its files and executables ahead of time, so the game's draws needn't make them and it stutters less. They are prepared again after NXAevora Engine, the GPU or its driver is updated. `0` (Off) makes each shader only when the game first draws with it. `1` (While playing) prepares them in the background, and the game uses them once all are ready. `2` (Before starting) prepares them behind a loading screen in the launcher theme's look, which also waits for the shader cache of earlier sessions, so an opening movie doesn't stutter. A key that types, an arrow or the keypad, a gamepad button other than Home, or a tap starts the game at once, and the rest is prepared while it runs. Esc quits. F2 or a gamepad's Home opens the menu, and F11 or Alt+Enter switches fullscreen, without starting the game. The screen shows only when the wait passes a quarter second, its words are in English, and a timed run (`--seconds`) starts its clock after it |
+| `prepare_shaders` | `2` | Prepares the shaders the game ships in its files and executables ahead of time, so the game's draws needn't make them and it stutters less. They are prepared again after NXAevora Engine, the GPU or its driver is updated. `0` (Off) makes each shader only when the game first draws with it. `1` (While playing) prepares them in the background, and the game uses them once all are ready. `2` (Before starting) prepares them behind a loading screen in the built-in YoRHa look, which also waits for the shader cache of earlier sessions, so an opening movie doesn't stutter. A key that types, an arrow or the keypad, a gamepad button other than Home, or a tap starts the game at once, and the rest is prepared while it runs. Esc quits. F2 or a gamepad's Home opens the menu, and F11 or Alt+Enter switches fullscreen, without starting the game. The screen shows only when the wait passes a quarter second, its words are in English, and a timed run (`--seconds`) starts its clock after it |
 | `jit_threads` | `0` | Threads compiling the game code the recompiler missed, which a thread waits for when it reaches it. `0` uses every CPU the game may run on but two, at most 4. They run below the game's threads |
 | `network` | `0` | `0` reports offline and lets the game reach only loopback, which is not a network sandbox. `1` uses the computer's connection, and the resolver blocks known console service domains. Local wireless works either way (`ldn`) |
 | `airplane_mode` | `0` | `1` is the console in airplane mode: offline whatever `network` says, no local wireless, as the game hears it, and in no Eden room |
@@ -751,12 +693,8 @@ Keyboard and on-screen controls also drive player one.
 `gamepad_joycon_pair=1` makes SDL combine a left and right Joy-Con. Set it to `0` to expose them separately and
 restart the game after changing it.
 
-For a joystick that SDL detects but does not recognize as a gamepad, put SDL mapping lines in
-`gamecontrollerdb.txt` beside the launcher's `settings.ini` ([Folders](#folders)). A game in the launcher's
-`recompiled/` reads the same file; any other game, the user's. To use a file
-elsewhere, set
-`SDL_GAMECONTROLLERCONFIG_FILE` to its path before starting the launcher or game. A mapping line starts with the
-joystick GUID shown in the game log or the launcher's Controllers page, which names the file too, followed by a name
+For a joystick that SDL detects but does not recognize as a gamepad, set `SDL_GAMECONTROLLERCONFIG_FILE` to a file of SDL mapping lines before starting the game. A mapping line starts with the
+joystick GUID shown in the game log, followed by a name
 and SDL button and axis bindings. For example:
 
 ```text
@@ -806,10 +744,7 @@ On Windows a save state cannot be loaded yet, because the load needs memory view
 build does not have yet. Saves work. The refusal comes before anything in the game changes: F8 shows a message that
 loading save states isn't available on Windows yet, the game goes on, and the card's Load button is disabled.
 
-In the launcher, S on Games lists the save states of the game in focus, the newest first, with the picture of the one
-in focus beside them. Enter plays the game from that state, and Del deletes it after asking. A state this version
-can't load is shown in the failure colour, and Enter on it says why. `--state_load=0:FILE` plays a game from the
-state FILE the same way. On Windows a load is refused here too, as the paragraph above says.
+`--state_load=0:FILE` plays a game from the state FILE. On Windows a load is refused as the paragraph above says.
 
 In the game's menu the arrows move between the items of a page, Enter selects, and Escape goes back; a gamepad's D-pad or left stick, A and B do the same, the on-screen controls' too, and a direction held goes on after a moment. The pages change with LB and RB on a gamepad, with Ctrl+Tab on a keyboard (Ctrl+Shift+Tab goes back one page), or with a click on a rail item. The rail on the left takes no focus of its own, so the arrows never stop on it.
 
@@ -825,12 +760,6 @@ and `swkbd_text` answers in its place. With no window to show it in (`-H`), the 
 nickname of the user playing when the game gives none, and the log says which. The mode rules are in [Input
 mode](../../docs/dev/ui/engine-menu.md#input-mode).
 
-A game that stops on an error shows a panel with **Share Log**, **Copy path** and **Close**. Share Log saves
-`scarletnx.log` (the build, the error and the game's log) beside the game's log, as the menu's does; Copy path copies that file's path once it is saved, else the game's log's. The panel says
-what each did. Up and Down move between the items, Enter or A does the one in focus, and any other key or button
-closes it. On a desktop the game's log path is
-underlined once the log exists: a click opens it in the system's viewer, the panel staying open.
-
 ### On-screen controls
 
 A pad drawn over the game, with rEden's buttons and sizes, laid out as the console's two controllers hold them:
@@ -844,7 +773,7 @@ shown, a stick's middle where the finger lands, a D-pad a finger slides on, the 
 screen, and *Reset layout*. The game's `.ini` keeps them: `controls`, `controls_scale`, `controls_opacity`,
 `controls_snap`, `controls_rel_center`, `controls_dpad_slide`, `controls_haptics`, a control's place once it
 was moved (`controls_a=0.930 0.470 100`: its middle across the screen and its size in percent), and whether it is
-shown once that changed (`controls_a_shown=0`). The launcher's Settings have the same, but the layout.
+shown once that changed (`controls_a_shown=0`).
 Beside the executable: `Game.log`, `threads.txt` (15 s refresh), `captures/` (screenshots); an installed copy on Linux
 keeps the first two in its state folder ([Folders](#folders)). `Game.log` is this run's: the 4 runs before keep theirs
 in `logs/` beside it, named by when each was last written (`2026-10-28_14-05-33.log`). Past `log_max` (MiB, 1 to

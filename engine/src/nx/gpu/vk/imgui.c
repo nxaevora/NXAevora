@@ -35,9 +35,6 @@ static int g_failed, g_hook_set; /* g_failed: the backend did not start or faile
 /* what the renderer's upscaler did for the next frame (imgui_frame_upscaler) */
 static int g_frame_upscaler, g_frame_upscaler_quality;
 static int g_frame_upscaler_in_w, g_frame_upscaler_in_h, g_frame_upscaler_out_w, g_frame_upscaler_out_h;
-/* the machine, read once at the first frame: plat_system_parts is a system call */
-static PlatSystemParts g_system;
-static int g_system_loaded;
 static int windows_running(void) { return imgui_input_running(); }
 
 void imgui_frame_upscaler(int upscaler, int quality, int in_w, int in_h, int out_w, int out_h) {
@@ -521,17 +518,22 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     static ImguiFrame frame; /* the keyboard's texts make it big */
     char limit[16];
     int drawn;
-    if (!__atomic_load_n(&g_settings.imgui, __ATOMIC_RELAXED)) {
-        g_last_ns = 0;
-        imgui_input_running_set(0);
-        if (imgui_glue_ready()) imgui_glue_unwanted();
-        return;
-    }
     g_last_ns = now;
     if (!ready() || !(view = vk_ui_swapchain_view(sc))) return;
     fps_limit_text(g_opt_fps, limit, sizeof limit);
     frame = (ImguiFrame){0};
     keyboard_view(&frame.kb);
+    {
+        /* the clear part of the swapchain: vpad_copy's boxes count from it, and the ImGui display is the swapchain's
+           pixels (frame.w and frame.h below) */
+        int safe[4];
+        vk_ui_clear_part(safe);
+        ui_lock();
+        prepare_screen_copy(&frame.prepare);
+        overlay_toast_copy(&frame.toast, now);
+        vpad_copy(&frame.vpad, safe);
+        ui_unlock();
+    }
     frame.w = (float)g_vk.sc_extent.width;
     frame.h = (float)g_vk.sc_extent.height;
     frame.dt = dt;
@@ -545,14 +547,6 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     frame.scaling_filter = __atomic_load_n(&g_settings.scaling_filter, __ATOMIC_RELAXED);
     frame.fps_limit = limit;
     frame.gpu_uuid = gpu_uuid();
-    if (!g_system_loaded) {
-        plat_system_parts(&g_system);
-        g_system_loaded = 1;
-    }
-    frame.gpu_name = g_vk.props.deviceName;
-    frame.system_os = g_system.os;
-    frame.system_cpu = g_system.cpu;
-    frame.system_ram_bytes = g_system.ram_bytes;
     frame.upscaler = g_frame_upscaler;
     frame.upscaling_quality = g_frame_upscaler_quality;
     frame.upscaler_in_w = g_frame_upscaler_in_w;
@@ -561,9 +555,15 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h) {
     frame.upscaler_out_h = g_frame_upscaler_out_h;
     drawn = imgui_glue_frame(&frame);
     if (imgui_glue_vk_failed()) { /* the backend stays until the swapchain goes: frames may still use it */
+        int cancelled;
         g_failed = 1;
         imgui_input_running_set(0);
         LOG("imgui: the Vulkan backend reported an error, the windows are off\n");
+        /* no window can answer an open keyboard box: it ends as cancelled, or am waits for it forever */
+        ui_lock();
+        cancelled = overlay_keyboard_key(OVERLAY_KEY_CANCEL) == OVERLAY_KEYBOARD;
+        ui_unlock();
+        if (cancelled) LOG("imgui: the software keyboard's box is cancelled, the windows are off\n");
         imgui_glue_unwanted();
         return;
     }

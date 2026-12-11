@@ -11,8 +11,11 @@
 #include "nx/memory/mem.h"
 #include "nx/runtime/arm.h"
 #include "nx/runtime/loader.h"
+#include "nx/gpu/vk/crash_view.h"
+#include "nx/runtime/startup.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/platform/unattended.h"
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #include <signal.h>
@@ -184,6 +187,10 @@ static void report_place(void* host_pc) {
     WARN("  outside the game's code and the runtime (a library's)\n");
 }
 
+/* set once crash_report showed its own box: fatal's box then does nothing (the heap may be what broke) */
+static int g_crash_boxed;
+int snx_crash_report_boxed(void) { return __atomic_load_n(&g_crash_boxed, __ATOMIC_ACQUIRE); }
+
 void crash_report(void* host_pc, void* fault, int sig) {
     const char* kind = crash_kind(fault, sig);
     u8* f = (u8*)fault;
@@ -217,5 +224,25 @@ void crash_report(void* host_pc, void* fault, int sig) {
         mem_report(memory, sizeof memory);
         WARN("  memory: %s\n", memory);
     }
+#if defined(_WIN32)
+    /* the host exception's own box: the heap may be what broke, so no heap, no ImGui and no SDL here (decision 9).
+       A headless or unattended run, or one before the window is ready, must not block on the box: the same rule as
+       plat.c's fatal box (plat.c:352, sdl3.c:927) */
+    {
+        char text[1600];
+        char log_path[1400];
+        wchar_t wide[1600]; /* a UTF-8 byte is at most one wide char, so text's length is the most wide can need */
+        __atomic_store_n(&g_crash_boxed, 1, __ATOMIC_RELEASE);
+        snprintf(log_path, sizeof log_path, "%s%s.log", g_statedir, g_exename);
+        snx_crash_host_message(text, sizeof text, kind, log_path);
+        WARN("%s\n", text); /* the same text on stderr and in the log (crash mode writes both) */
+        if (!g_opt_headless && !unattended_active() && plat_window_is_ready()) {
+            if (MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, (int)(sizeof wide / sizeof wide[0])))
+                MessageBoxW(NULL, wide, L"NXAevora", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+            else
+                MessageBoxA(NULL, text, "NXAevora", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        }
+    }
+#endif
     fatal("The game crashed (%s). See the .log for details.", kind);
 }
