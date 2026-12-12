@@ -528,7 +528,7 @@ int snx_progress_child_redirect(void) {
     if (progress_on() && g_progress.private_fd >= 0) {
         fflush(stdout);
         if (progress_dup2(g_progress.private_fd, progress_fileno(stdout)) < 0) {
-            error = errno ? errno : 1;
+            error = errno ? errno : SNX_PROGRESS_NO_ERRNO;
         } else {
 #ifdef _WIN32
             progress_set_std(STD_OUTPUT_HANDLE, g_progress.private_fd);
@@ -548,7 +548,7 @@ int snx_progress_child_restore(int child_result) {
     if (progress_on() && g_progress.private_fd >= 0) {
         fflush(stdout);
         if (progress_dup2(progress_fileno(stderr), progress_fileno(stdout)) < 0) {
-            error = errno ? errno : 1;
+            error = errno ? errno : SNX_PROGRESS_NO_ERRNO;
         } else {
 #ifdef _WIN32
             progress_set_std(STD_OUTPUT_HANDLE, progress_fileno(stderr));
@@ -557,6 +557,13 @@ int snx_progress_child_restore(int child_result) {
     }
     progress_unlock();
     return error;
+}
+
+const char* snx_progress_child_error_text(int value) {
+    const char* text;
+    if (value == SNX_PROGRESS_NO_ERRNO) return "the system gave no error code";
+    text = strerror(value);
+    return text ? text : "an unknown error";
 }
 
 void snx_progress_test_attach(FILE* out, int mode) {
