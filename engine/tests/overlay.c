@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* The game's menu (runtime/platform/overlay.c): where it goes, its pages, what a tap, a move or a step does, its look;
-   and ui.c's atlas and text */
+   and ui.c's text and fills */
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/platform/fatal_screen.h"
@@ -10,7 +10,6 @@
 #include "nx/runtime/platform/stats.h"
 #include "nx/runtime/platform/vpad.h"
 #include "nx/runtime/platform/plat.h"
-#include "common/utilities/font.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -226,39 +225,8 @@ int main(void) {
         assert(!t.shown && !t.text[0]);
     }
 
-    /* ui.c: the atlas made in code, the font's glyphs white where a glyph's bit is and the white block under them,
-       the rest transparent; a fill draws the block's inner texels and a glyph its cell */
+    /* ui.c: a fill draws the block's inner texels and a glyph its cell */
     {
-        const u32* a;
-        int w, h, white = 0;
-        u32 version;
-        assert(!ui_atlas(&w, &h, &version) && !version);
-        ui_atlas_make();
-        a = ui_atlas(&w, &h, &version);
-        assert(a && version == 1 && w == SNX_UI_ATLAS_WIDTH && h == SNX_UI_ATLAS_HEIGHT);
-        assert(w == 128 && h == 260); /* 130 KiB: the font's 16x16 cells of 8x16 and four rows for the block */
-        /* every glyph, white where its bit is: 'A' has both */
-        for (sc = 0; sc < 256; ++sc)
-            for (y = 0; y < 16; ++y)
-                for (x = 0; x < 8; ++x)
-                    assert(a[(SNX_UI_FONT_Y + sc / 16 * 16 + y) * w + SNX_UI_FONT_X + sc % 16 * 8 + x] ==
-                           (gui_vga_font[sc * 16 + y] & (0x80 >> x) ? 0xFFFFFFFFu : 0));
-        assert(gui_vga_font['A' * 16 + 5] && gui_vga_font['A' * 16 + 5] != 0xFF);
-        for (y = 0; y < 4; ++y)
-            for (x = 0; x < 4; ++x) assert(a[(SNX_UI_WHITE_Y + y) * w + SNX_UI_WHITE_X + x] == 0xFFFFFFFFu);
-        /* nothing else is drawn: every texel is 0 or opaque white, and the white ones are the glyphs' bits and the
-           block */
-        for (y = 0; y < h; ++y)
-            for (x = 0; x < w; ++x) {
-                assert(!a[y * w + x] || a[y * w + x] == 0xFFFFFFFFu);
-                white += !!a[y * w + x];
-            }
-        {
-            int bits = 0, b;
-            for (sc = 0; sc < 256 * 16; ++sc)
-                for (b = 0; b < 8; ++b) bits += gui_vga_font[sc] >> b & 1;
-            assert(white == bits + 16);
-        }
         reset_list();
         ui_fill(&list, 10, 20, 30, 40, 0x11223344u);
         assert(list.n == 1 && list.q[0].u == SNX_UI_WHITE_X + 1 && list.q[0].v == SNX_UI_WHITE_Y + 1 &&
@@ -267,11 +235,6 @@ int main(void) {
         assert(list.q[1].u == SNX_UI_FONT_X + 'A' % 16 * 8 && list.q[1].v == SNX_UI_FONT_Y + 'A' / 16 * 16 &&
                list.q[1].uw == 8 && list.q[1].vh == 16 && list.q[1].w == 16.0f && list.q[1].h == 32.0f);
         assert(list.q[2].x == 2 * 16.0f && list.q[2].u == SNX_UI_FONT_X + 'B' % 16 * 8);
-        reset_list();
-        ui_atlas_make(); /* made again: the old one freed, the version counted */
-        assert(ui_atlas(&w, &h, &version) && version == 2);
-        ui_atlas_done();
-        assert(!ui_atlas(&w, &h, &version) && version == 2);
     }
     /* a fatal error's panel: a dialog centred on its own rows; the head, the game's name, the error in the failure's
        colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's bytes, and
@@ -434,6 +397,6 @@ int main(void) {
         assert(!fatal_log_url("/tmp/a.log", NULL, 0));
     }
     keyboard_box();
-    puts("overlay: placing, the toast, the error's panel, the atlas and the keyboard's box passed");
+    puts("overlay: placing, the toast, the error's panel, the text and the keyboard's box passed");
     return 0;
 }

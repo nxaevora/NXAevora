@@ -10,7 +10,7 @@ NSO with MOD0, an ELF32 dynamic table, a symbol and a REL relocation, and a 32-b
 its svcExitProcess, logging each step, and record the indirect call target the recompiler couldn't find in the hints
 file, which the next recompile then compiles ahead of time. No game assets.
 
-    nx_arm32_smoke.py --runtime build/scarletnx [--cc clang]
+    nx_arm32_smoke.py --runtime build/nxaevora-engine [--cc clang]
 """
 
 import argparse
