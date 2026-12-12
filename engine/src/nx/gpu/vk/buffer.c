@@ -23,6 +23,10 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/runtime/platform/tracy.h"
 
+/* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
+static int g_perf_input;
+static int g_perf_input_missed;
+
 typedef struct {
     u64 start, len, hash, shash;
     u32 epoch, strict_epoch, chk_epoch, schk, stable, used;
@@ -1524,6 +1528,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
 }
 /* the range for reading on the GPU, with its pending results composed over guest memory in staging */
 static int gfx_composed(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    if (g_perf_input) g_perf_input_missed = 1; /* PERF-DRAW: vk_buf_get_input missed its cache */
     const u64 t0 = g_perf_times ? plat_ns() : 0; /* PERF-18 */
     u8* p = vk_stage(len, vk_stage_align(), buf, off);
     if (!p) return 0;
@@ -2700,6 +2705,7 @@ static int own_why(int st) {
     return st >= 0 && st < ST_N ? map[st] : POW_NEW;
 }
 static void own_note(int what, int why, u64 gva, u64 len, const u64* ns) {
+    if (g_perf_input && what != PO_PATCH) g_perf_input_missed = 1; /* PERF-DRAW: vk_buf_get_input missed its cache */
     vk_perf_own(what, why, len, perf_landed_inside(g_perf_landed, gva, len, vk_frame_id()), ns);
 }
 /* SNX_ARCEUS_PERF_TIMES (PERF-25, research 23:56): a lookup that ended staged or own_made (made) inside a landed
@@ -3042,7 +3048,18 @@ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) { return buf_get(gva, 
    instead of composing it over guest memory. In one game 216,000 vertex buffer bindings in 600 frames were composed
    that way, each a copy of its range into staging and a GPU copy of the result over it */
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    return buf_get(gva, len, buf, off, 0, align);
+    const int probe = g_perf_draw != 0; /* PERF-DRAW: one test when the switch is off */
+    if (probe) {
+        g_perf_input = 1;
+        g_perf_input_missed = 0;
+    }
+    const int got = buf_get(gva, len, buf, off, 0, align);
+    if (probe) {
+        if (g_perf_input_missed) g_perf.input_miss++;
+        else if (got) g_perf.input_hit++;
+        g_perf_input = 0;
+    }
+    return got;
 }
 
 /* Windows: guest ranges that storage buffers with no size of their own (a bare address in a program's constant buffer,
@@ -3111,8 +3128,12 @@ void vk_buf_prefetch(u64 gva, u64 len, int step) {
         __builtin_prefetch(&g_vbi[sl]);
         return;
     }
-    if (g_vbi[sl].idx && g_vbi[sl].start == gva && g_vbi[sl].len == (u32)len)
+    if (g_vbi[sl].idx && g_vbi[sl].start == gva && g_vbi[sl].len == (u32)len) {
+        if (g_perf_draw) g_perf.prefetch_hit++; /* PERF-DRAW */
         for (size_t o = 0; o < sizeof(Vb); o += 64) __builtin_prefetch((const char*)&g_vb[g_vbi[sl].idx] + o);
+    } else if (g_perf_draw) {
+        g_perf.prefetch_miss++;
+    }
 }
 /* Constant buffers cannot accept the delayed checks used for stable vertex data: a changed word affects this draw. */
 int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {

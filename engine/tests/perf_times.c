@@ -538,7 +538,7 @@ static void test_copies_line(void) {
     CHECK(!strstr(line, " compose="));                  /* a site with no copy is left out */
     CHECK(strstr(line, " in=3.0/0.0/0.0/0.0/0.0/0.0/0.0 rd=0.5/0.0/0.0/0.5/0.0/0.0/0.0"));
     CHECK(!strstr(line, " wr="));
-    const char* t6 = strstr(line, " [60000 105x50 f37] draws=1.0 passes=0.0 ends=0.0/0.0/3.0/0.0/0.0/0.0 ");
+    const char* t6 = strstr(line, " [60000 105x50 f37] draws=1.0 passes=0.0 ends=0.0/0.0/3.0/0.0/0.0/0.0/0.0 ");
     const char* t5 = strstr(line, " [50000 104x50 f37]");
     const char* t4 = strstr(line, " [40000 103x50 f37]");
     const char* t3 = strstr(line, " [30000 102x50 f37]");
@@ -1351,6 +1351,81 @@ static void test_levels(void) {
     CHECK(perf_level("2", 1, 3) == 2 && perf_level("3", 1, 4) == 3); /* a lower level still chosen */
 }
 
+/* PERF-DRAW (issue #246): a frame's draws, the six steps and the whole draw as ms a frame and us a draw, rec_push's
+   packets and KB, the cache probes' hit and miss counts, and kept against drawn draws. */
+static void test_draw_line(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    /* ms a frame = ns / frames / 1e6, us a draw = ns / draws / 1e3; over 2 frames:
+       step_draw 12e6/2 = 6.000 ms and 12e6/4 = 3000000 ns = 3000.0 us; kept 4e6/2 = 2.000 ms and 4e6/4 = 1000.0 us;
+       frag 2e6/2 = 1.000 ms and 2e6/2 = 1000.0 us; bufs 3e6/2 = 1.500 ms and 3e6/3 = 1000.0 us */
+    p.draw_all.ns = 12000000;
+    p.draw_all.draws = 4;
+    p.draw_step[PD_KEPT].ns = 4000000;
+    p.draw_step[PD_KEPT].draws = 4;
+    p.draw_step[PD_FRAG].ns = 2000000;
+    p.draw_step[PD_FRAG].draws = 2;
+    p.draw_step[PD_BUFS].ns = 3000000;
+    p.draw_step[PD_BUFS].draws = 3;
+    p.draw_step[PD_PIPE].ns = 1000000;
+    p.draw_step[PD_PIPE].draws = 1;
+    p.draw_step[PD_RECORD].ns = 2000000;
+    p.draw_step[PD_RECORD].draws = 2;
+    p.draw_packets = 8;
+    p.draw_packet_bytes = 2048; /* 4 packets and 1.0 KB a frame */
+    p.tex_hit = 2;
+    p.tex_miss = 4;
+    p.view_hit = 6;
+    p.view_miss = 8;
+    p.sampler_hit = 10;
+    p.sampler_miss = 12;
+    p.prefetch_hit = 14;
+    p.prefetch_miss = 16;
+    p.input_hit = 18;
+    p.input_miss = 20;
+    p.kept_draws = 9;
+    p.drawn_draws = 10;
+    perf_draw_line(&p, 2, line, sizeof line);
+    CHECK(strstr(line, "perf-draw: frames=2 "));
+    CHECK(strstr(line, " draws=2.0 "));
+    CHECK(strstr(line, " step_kept=2.000/1000.0 step_frag=1.000/1000.0 step_bufs=1.500/1000.0 step_xfb=0.000/0.0"
+                       " step_pipe=0.500/1000.0 step_record=1.000/1000.0 step_draw=6.000/3000.0 "));
+    CHECK(strstr(line, " packets=4.0 packet_KB=1.0 "));
+    CHECK(strstr(line, " tex=1.0/2.0 view=3.0/4.0 sampler=5.0/6.0 prefetch=7.0/8.0 input=9.0/10.0 "));
+    CHECK(strstr(line, " kept=4.5 drawn=5.0"));
+    perf_draw_line(&p, 2, line, sizeof line); /* the next window starts empty */
+    CHECK(strstr(line, " draws=0.0 ") && strstr(line, " step_draw=0.000/0.0 ") && strstr(line, " packets=0.0 "));
+    CHECK(strstr(line, " kept=0.0 drawn=0.0"));
+}
+
+/* a period with no draw: no division by zero, the per-draw values print 0 */
+static void test_draw_line_zero(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    perf_draw_line(&p, 2, line, sizeof line);
+    CHECK(strstr(line, " draws=0.0 "));
+    CHECK(strstr(line, " step_kept=0.000/0.0 ") && strstr(line, " step_draw=0.000/0.0 "));
+    CHECK(perf_draw_line(&p, 1, line, 0) == 0);
+    perf_draw_line(&p, 0, line, sizeof line); /* 0 frames reads as 1 */
+    CHECK(strstr(line, "perf-draw: frames=1 "));
+}
+
+/* PC_END_XFB is the count of PE_XFB: perf_times_line prints it at its own place, the other end counts unchanged */
+static void test_end_xfb(void) {
+    static PerfTimes p;
+    char line[4096];
+    memset(&p, 0, sizeof p);
+    CHECK(PC_END_OTHER + PE_XFB == PC_END_XFB);
+    perf_count(&p, PC_END_OTHER + PE_GPU_SRC, 1200);
+    perf_count(&p, PC_END_OTHER + PE_XFB, 600);
+    perf_times_line(&p, 600, line, sizeof line);
+    CHECK(strstr(line, " end_other=0.0 end_gpu_src=2.0 "));
+    CHECK(strstr(line, " end_query=0.0 end_xfb=1.0 src_barriers="));
+    CHECK(strstr(line, " end_image=0.0 end_target=0.0 "));
+}
+
 int main(void) {
     test_rel_window();
     test_subs();
@@ -1363,6 +1438,9 @@ int main(void) {
     test_line_handoffs();
     test_named_full();
     test_small_buffers();
+    test_draw_line();
+    test_draw_line_zero();
+    test_end_xfb();
     test_copies();
     test_copies_full();
     test_copies_line();
