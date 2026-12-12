@@ -978,7 +978,11 @@ static VkImageView tex_view(Surf* s, VkImageViewType type, int srgb, const VkCom
     u64 key = (u64)type | (u64)map->r << 4 | (u64)map->g << 8 | (u64)map->b << 12 | (u64)map->a << 16 | (u64)fmt << 20 |
               (u64)stencil << 60 | (u64)(levels != s->levels) << 61;
     for (int i = 0; i < s->nsv; i++)
-        if (s->sv[i].key == key) return s->sv[i].v;
+        if (s->sv[i].key == key) {
+            if (g_perf_draw) g_perf.view_hit++; /* PERF-DRAW */
+            return s->sv[i].v;
+        }
+    if (g_perf_draw) g_perf.view_miss++;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                 .image = s->img,
                                 .viewType = type,
@@ -1135,8 +1139,11 @@ VkSampler vk_sampler(const u32* tsc, int raise, int integer) {
     u32 j = hk & (TAB - 1);
     for (u32 probe = 0; probe < TAB && tab[j].s; probe++, j = (j + 1) & (TAB - 1))
         if (!memcmp(tab[j].tsc, tsc, 32) && tab[j].raise == raise && tab[j].integer == integer &&
-            tab[j].shift == shift)
+            tab[j].shift == shift) {
+            if (g_perf_draw) g_perf.sampler_hit++; /* PERF-DRAW */
             return tab[j].s;
+        }
+    if (g_perf_draw) g_perf.sampler_miss++;
     if (n >= MAX || tab[j].s) {
         LOG_LIMIT(1, "vulkan: more than %d sampler states: the others use the first one\n", MAX);
         return first;
