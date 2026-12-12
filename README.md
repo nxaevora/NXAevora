@@ -10,7 +10,7 @@
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build NXAevora (Windows)"></a>
 <a href="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml"><img src="https://github.com/nxaevora/NXAevora/actions/workflows/repo-checks.yml/badge.svg?branch=main" alt="Repository checks"></a>
 <br>
-<img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20MacOS-blue?style=flat" alt="Badge">
+<img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux(Plan)%20%7C%20MacOS(Plan)-blue?style=flat" alt="Badge">
 <img src="https://img.shields.io/badge/Upscaler-DLSS%20%7C%20FSR3.1%20%7C%20XeSS-green?style=flat" alt="Badge">
 <img src="https://img.shields.io/badge/Status-work%20in%20progress%20(alpha%20stage)-orange?style=flat" alt="Status: work in progress (alpha stage)">
 <img src="https://img.shields.io/badge/License-GPL--3.0%20(v3)-lightgrey?style=flat" alt="License: GPL-3.0 (v3)">
@@ -45,7 +45,7 @@ NXAevora is currently in alpha and is not yet suitable for general use.
 
 Azunel, the project owner and one of its main developers, is currently developing the native path, creating the launcher, and refactoring the code, while colardocookie is implementing patches related to improving game quality (such as accurate dynamic FPS, and temporal anti-aliasing and AI upscaling built on the game's motion vectors).
 
-Windows x64 is currently the primary development target, with Linux x64 and MacOS development planned for the beta stage or later. Android, and iOS are not being considered and will not be included in the future roadmap.
+Windows x64 is currently the primary development target, with Linux x64 and MacOS development planned for the beta stage or later. Android and iOS are not being considered and will not be included in the future roadmap.
 
 ## Features
 
