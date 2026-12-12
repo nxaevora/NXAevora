@@ -96,13 +96,12 @@ install(FILES "${plutovg_SOURCE_DIR}/LICENSE" "${plutovg_SOURCE_DIR}/source/FTL.
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx/plutovg)
 if(BUILD_TESTING)
     add_executable(snx-test-picture "${PROJECT_SOURCE_DIR}/tests/picture.c")
-    target_link_libraries(snx-test-picture PRIVATE snx_picture SDL3::SDL3)
+    target_link_libraries(snx-test-picture PRIVATE snx_picture)
     # plutovg, built into snx_picture, makes the JPEGs the pictures are drawn from
     target_include_directories(snx-test-picture SYSTEM PRIVATE "${plutovg_SOURCE_DIR}/include")
     target_compile_definitions(snx-test-picture PRIVATE PLUTOVG_BUILD_STATIC)
     target_compile_options(snx-test-picture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     add_test(NAME picture COMMAND snx-test-picture)
-    set_tests_properties(picture PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy")
     # an SVG with two <metadata> blocks is refused, not built with its drawing gone. Written only when it changes:
     # runtime_architecture reconfigures the tree while this test may be reading it
     file(CONFIGURE OUTPUT "${PROJECT_BINARY_DIR}/picture-two-metadata.svg" @ONLY CONTENT

@@ -4,8 +4,8 @@
 
 The recompiler's own loader reads them: `nxaevora-engine --dump-modules PROGRAM DIR` writes each module's image
 (DIR/<name>.bin) and an index of its base, size and symbols (DIR/modules.txt, the format is in src/nx/loader/loader.h).
-The dump is cached per program folder under $XDG_CACHE_HOME/scarletnx/module-dumps (~/.cache without it) and made again when the
-program's ExeFS files or the scarletnx binary change.
+The dump is cached per program folder under $XDG_CACHE_HOME/nxaevora/module-dumps (~/.cache without it) and made again
+when the program's ExeFS files or the nxaevora-engine binary change.
 
 nxaevora-engine is build/nxaevora-engine in this checkout, or the program the environment variable SNX_SCARLETNX names.
 """
@@ -28,7 +28,7 @@ class Module:
         self.syms, self.sizes = {}, {}
 
 
-def scarletnx():
+def engine_program():
     named = os.environ.get('SNX_SCARLETNX')
     if named:
         return named
@@ -63,9 +63,9 @@ def _stamp(program, tool):
 def _dump(program):
     """The folder holding the program's dump, made or refreshed"""
     program = os.path.abspath(program)
-    tool = shutil.which(scarletnx()) or scarletnx()
+    tool = shutil.which(engine_program()) or engine_program()
     cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
-    folder = os.path.join(cache, 'scarletnx', 'module-dumps', hashlib.sha256(program.encode()).hexdigest()[:16])
+    folder = os.path.join(cache, 'nxaevora', 'module-dumps', hashlib.sha256(program.encode()).hexdigest()[:16])
     stamp = _stamp(program, tool)
     stamp_path = os.path.join(folder, 'stamp')
     try:

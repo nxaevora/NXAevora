@@ -1171,9 +1171,8 @@ setting Imgui
     int 0 1
     default 1
     words Off|On
-    help 1 = the debug windows of Dear ImGui: a menu bar at the top of the picture, shown when the cursor is there
-    help (hold Alt to free the cursor from the mouse look), the performance overlay, the input display and the debug
-    help line. 0 = those debug windows off. The in-game menu and its software keyboard always draw
+    help 1 = the debug windows of Dear ImGui: the performance overlay, the input display and the debug line. 0 = those
+    help debug windows off. The engine menu and its software keyboard always draw
 setting RenderDoc captures
     key renderdoc
     text 1024

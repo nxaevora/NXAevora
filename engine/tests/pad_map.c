@@ -36,6 +36,16 @@ int main(void) {
     snx_pad_map_swap_ab(&map);
     assert(map.bit[SNX_PAD_START] == B && map.bit[SNX_PAD_LB] == SNX_PAD_NONE);
 
+    /* a partial own map over the console's: what it leaves out goes by its place, then the A/B swap, if any */
+    snx_pad_map_unset(&own);
+    assert(!snx_pad_map_read(&own, "west:None start:A", error, sizeof error));
+    map = snx_pad_map_resolve(&own, 0);
+    assert(map.bit[SNX_PAD_WEST] == SNX_PAD_NONE && map.bit[SNX_PAD_START] == A && map.bit[SNX_PAD_SOUTH] == B &&
+           map.bit[SNX_PAD_EAST] == A && map.bit[SNX_PAD_NORTH] == X && map.bit[SNX_PAD_LT] == ZL);
+    map = snx_pad_map_resolve(&own, 1);
+    assert(map.bit[SNX_PAD_WEST] == SNX_PAD_NONE && map.bit[SNX_PAD_START] == B && map.bit[SNX_PAD_SOUTH] == A &&
+           map.bit[SNX_PAD_EAST] == B && map.bit[SNX_PAD_NORTH] == X && map.bit[SNX_PAD_LT] == ZL);
+
     /* the player's own: what it names, any case, and None; what it leaves out goes by its place */
     snx_pad_map_unset(&own);
     assert(!snx_pad_map_read(&own, "south:B  east:a\tLT:R lb:none", error, sizeof error));

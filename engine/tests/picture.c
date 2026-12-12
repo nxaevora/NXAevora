@@ -3,7 +3,7 @@
 /* The user picture (snx_splash_picture): a JPEG's middle square, square or round, and Wimsy in Fuddles' colours over
    white with none. snx_splash_svgs: the drawings compiled in, each the SVG text without its metadata and comments */
 #include "common/utilities/picture.h"
-#include <SDL3/SDL.h>
+#include <stdint.h>
 #include <plutovg.h>
 #include <assert.h>
 #include <stdio.h>
@@ -33,14 +33,14 @@ static void halves(Jpeg* j, int w, int h) {
     assert(plutovg_surface_write_to_jpg_stream(s, jpeg_write, j, 95));
     plutovg_surface_destroy(s);
 }
+enum { SIDE = 40 };
 /* pixel x, y of a side-wide picture is r, g, b (within a JPEG's error) at alpha a */
-static int is(const Uint32* p, int side, int x, int y, int r, int g, int b, int a) {
-    Uint32 v = p[y * side + x];
+static int is(const uint32_t* p, int side, int x, int y, int r, int g, int b, int a) {
+    uint32_t v = p[y * side + x];
     return abs((int)(v >> 16 & 255) - r) < 48 && abs((int)(v >> 8 & 255) - g) < 48 && abs((int)(v & 255) - b) < 48 &&
            abs((int)(v >> 24) - a) < 8;
 }
-static void pictures(Uint32* p) {
-    enum { SIDE = 40 };
+static void pictures(uint32_t* p) {
     Jpeg j;
     int x, white = 0;
     /* a wide one keeps its middle square: red on the left, blue on the right, every pixel opaque */
@@ -71,7 +71,7 @@ static void pictures(Uint32* p) {
 
 int main(void) {
     int i, k;
-    Uint32* pixels = malloc(1024 * 1024 * 4);
+    uint32_t* pixels = malloc(SIDE * SIDE * 4);
     assert(pixels);
     /* the drawings compiled in: Wimsy in Fuddles' colours first, each the SVG text without its metadata and comments */
     assert(snx_splash_svg_count >= 1 && !strcmp(snx_splash_svgs[0].name, "wimsy-fuddles"));

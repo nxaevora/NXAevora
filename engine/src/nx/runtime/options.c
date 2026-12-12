@@ -586,7 +586,7 @@ static int write_file(void) {
             if (!other++) fprintf(f, "\n[Other]\n; keys this version does not know, kept as they are\n");
             fprintf(f, "%s=%s\n", snap[i].key, snap[i].value);
         }
-    for (i = 0, other = 0; i < n; i++) /* last, so the launcher's Clean Old Settings cuts to the end */
+    for (i = 0, other = 0; i < n; i++) /* last, so a future launcher feature (phase 11) can cut to the end */
         if (ini_deprecated(snap[i].key)) {
             if (!other++) ini_deprecated_head(f);
             ini_deprecated_key(f, snap[i].key, snap[i].value);

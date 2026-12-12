@@ -7,9 +7,9 @@
     tools/disasm.py work/Game NvDdkVicExecuteSync  # a whole function, by symbol name (substring match)
 
 The game folder is the extracted dump (exefs/ + romfs/) or an NRO, laid out at the same bases the runtime uses. Its
-modules are read by the recompiler's loader through `scarletnx --dump-modules` (build/scarletnx, or the program
-SNX_SCARLETNX names), cached per game folder (tools/moduledump.py). A 32-bit program's code is shown as A32, or as
-Thumb when the symbol it starts in is a Thumb function. Needs llvm-objcopy and llvm-objdump.
+modules are read by the recompiler's loader through `nxaevora-engine --dump-modules` (build/nxaevora-engine, or the
+program SNX_SCARLETNX names), cached per game folder (tools/moduledump.py). A 32-bit program's code is shown as A32, or
+as Thumb when the symbol it starts in is a Thumb function. Needs llvm-objcopy and llvm-objdump.
 """
 
 import os

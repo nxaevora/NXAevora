@@ -79,8 +79,8 @@ const char* ini_help(const IniOpt* table, const IniOpt* o);
 
 /* a key an older version used, which does nothing now (docs/DEPRECATIONS.md): what became of it, NULL for another */
 const char* ini_deprecated(const char* key);
-/* the game's .ini's [Deprecated] section, its last: its head, then each key under what became of it. The launcher's
-   Clean Old Settings takes it from its head to the next section or the end */
+/* the game's .ini's [Deprecated] section, its last: its head, then each key under what became of it. A future launcher
+   feature (phase 11) will take it from its head to the next section or the end */
 void ini_deprecated_head(FILE* f);
 void ini_deprecated_key(FILE* f, const char* key, const char* value);
 /* the line a run says about the n deprecated keys path has into out: 1, or 0 for none */

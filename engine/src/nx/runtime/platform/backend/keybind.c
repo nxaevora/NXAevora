@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the NXAevora contributors */
-/* The keyboard map: the default keys, keyboard_map's text read into a table of keys, and the edits the Controller&Keyboard
-   window makes to that text. No state of its own: the table is the caller's (sdl3.c keeps the one in use). */
+/* The keyboard map: the default keys, keyboard_map's text read into a table of keys, and the edits the engine menu's
+   Keyboard page makes to that text. No state of its own: the table is the caller's (sdl3.c keeps the one in use). */
 #include "nx/runtime/platform/backend/keybind.h"
 #include <stdio.h>
 #include <string.h>

@@ -15,7 +15,7 @@
 const int snx_setup_since[SNX_SETUP_STEPS] = {1, 1, 1, 1};
 const SnxNotice snx_notices[SNX_NOTICES] = {
     {SNX_TR_NOOP("Game settings"), SNX_TR_NOOP("removed or renamed keys in a game's .ini"),
-     SNX_TR_NOOP("under [Deprecated]: Clean Old Settings takes them"), "`.ini` key", SNX_NOTICE_ALL},
+     SNX_TR_NOOP("under [Deprecated]: delete them by hand"), "`.ini` key", SNX_NOTICE_ALL},
     {SNX_TR_NOOP("An option"), "--keep-c", "--keep-ir", "`--keep-c`", SNX_NOTICE_ALL},
     {SNX_TR_NOOP("An installed copy's files"), "~/.local/share/scarletnx: gui/, games/<Game>.ini, work/",
      SNX_TR_NOOP("the scarletnx folders of ~/.config, ~/.local/state and ~/.cache"), "An installed copy's files",

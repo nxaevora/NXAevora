@@ -7,8 +7,8 @@
 
 Crash reports and thread dumps print runtime addresses: the modules are laid out at the same bases here. The game
 folder is the extracted dump (exefs/ + romfs/) or an NRO. The modules are read by the recompiler's loader through
-`scarletnx --dump-modules` (build/scarletnx, or the program SNX_SCARLETNX names), and the dump is cached per game
-folder (tools/moduledump.py).
+`nxaevora-engine --dump-modules` (build/nxaevora-engine, or the program SNX_SCARLETNX names), and the dump is cached
+per game folder (tools/moduledump.py).
 """
 
 import bisect

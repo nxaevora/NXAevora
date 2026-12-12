@@ -7,18 +7,13 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <new>
 
-struct SnxSplashDrawing {
-    std::unique_ptr<lunasvg::Document> document;
-};
-
-/* svg's drawing, read once to be drawn at any size; NULL when its text is not one */
-static SnxSplashDrawing* splash_open(const SnxSplashSvg* svg) {
+/* svg's drawing, read once to be drawn at any size; empty when its text is not one */
+static std::unique_ptr<lunasvg::Document> splash_open(const SnxSplashSvg* svg) {
     if (!svg) return nullptr;
     std::unique_ptr<lunasvg::Document> document = lunasvg::Document::loadFromData(svg->text, svg->size);
     if (!document || document->width() <= 0 || document->height() <= 0) return nullptr;
-    return new (std::nothrow) SnxSplashDrawing{std::move(document)};
+    return document;
 }
 
 /* the drawing named name filling a side x side surface over white, as a picture with none is shown; NULL for none */
@@ -26,13 +21,13 @@ static plutovg_surface_t* over_white(const char* name, int side) {
     const SnxSplashSvg* svg = nullptr;
     for (int i = 0; name && i < snx_splash_svg_count; i++)
         if (!std::strcmp(snx_splash_svgs[i].name, name)) svg = &snx_splash_svgs[i];
-    std::unique_ptr<SnxSplashDrawing> drawing(splash_open(svg));
+    std::unique_ptr<lunasvg::Document> drawing = splash_open(svg);
     if (!drawing || side <= 0) return nullptr;
     plutovg_surface_t* surface = plutovg_surface_create(side, side);
     if (!surface) return nullptr;
     const plutovg_color_t white = {1, 1, 1, 1};
     plutovg_surface_clear(surface, &white);
-    const lunasvg::Document& document = *drawing->document;
+    const lunasvg::Document& document = *drawing;
     lunasvg::Bitmap bitmap(plutovg_surface_get_data(surface), side, side, plutovg_surface_get_stride(surface));
     document.render(bitmap, lunasvg::Matrix(side / document.width(), 0, 0, side / document.height(), 0, 0));
     return surface;
