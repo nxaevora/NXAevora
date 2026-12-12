@@ -9,7 +9,7 @@ void arceus_graphics_note_disabled(int upscaler, int quality, int render_resolut
     if (quality == ARCEUS_UPSCALING_QUALITY_ULTRA_PERFORMANCE)
         LOG_LIMIT(1, "arceus-graphics: Upscaling quality %d (Ultra Performance) is not available; it counts as "
                      "Native\n", quality);
-    if (upscaler != ARCEUS_UPSCALER_OFF && !getenv("SNX_ARCEUS_SCENE_SCALE") &&
+    if (arceus_graphics_upscaler_active(upscaler) && !getenv("SNX_ARCEUS_SCENE_SCALE") &&
         arceus_graphics_quality_scale(quality) != NULL && !arceus_graphics_quality_usable(quality, render_resolution))
         LOG_LIMIT(1, "arceus-graphics: Upscaling quality %d (%s) is not a scale the upscaler can take at %s; it "
                      "counts as Native\n",
