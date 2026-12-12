@@ -888,6 +888,8 @@ int snx_main(int argc, char** argv) {
         g_perf_times = times && !strcmp(times, "1") ? 1 : times && !strcmp(times, "2") ? 2 : 0;
         const char* probes = getenv("SNX_ARCEUS_PERF_PROBES"); /* PERF-29's line, only with the timing line */
         g_perf_probes = g_perf_times && probes && !strcmp(probes, "1");
+        const char* draw = getenv("SNX_ARCEUS_PERF_DRAW"); /* PERF-DRAW's line, only with the timing line */
+        g_perf_draw = g_perf_times && draw && !strcmp(draw, "1");
         if (g_perf_probes) {
             static const PmWaitHook hook = {perf_hook_now, perf_wait_note}; /* PERF-32 */
             g_perf_waits.base = g_perf_vklock.base = (uint64_t)(uintptr_t)&pm_wait_note;

@@ -103,23 +103,42 @@ static inline const char* arceus_graphics_taa(const char* name, int upscaler_act
 /* One line names a row value that this build does not offer, or a scale that this render resolution cannot take.
    The value counts as Off or Native. */
 void arceus_graphics_note_disabled(int upscaler, int quality, int render_resolution);
-/* A graphics switch's value: the environment's when set, else the row's own, else none. */
-static inline const char* arceus_graphics(const char* name) {
+/* The row's value of a switch, with no environment value: NULL for a switch that no row sets. */
+static inline const char* arceus_graphics_row(const char* name) {
     if (!name) return NULL;
-    const char* value = getenv(name);
-    if (value) return value;
-    arceus_graphics_note_disabled(g_settings.upscaler, g_settings.upscaling_quality, g_settings.render_resolution);
     const int upscaler = arceus_graphics_upscaler_active(g_settings.upscaler);
     const char* scene_scale = upscaler ? arceus_graphics_scene_scale(g_settings.upscaling_quality) : NULL;
     if (scene_scale && !arceus_graphics_quality_usable(g_settings.upscaling_quality, g_settings.render_resolution))
         scene_scale = NULL;
     if (!strcmp(name, "SNX_ARCEUS_UPSCALER")) return arceus_graphics_upscaler(g_settings.upscaler);
     if (!strcmp(name, "SNX_ARCEUS_SCENE_SCALE")) return scene_scale;
+    /* The row gives "1" only to show the intent: the fixed resolution is on by default, so "1" and no value act
+       the same (temporal.c's fixed_resolution_on). */
     if (!strcmp(name, "SNX_ARCEUS_FIXED_RESOLUTION")) return scene_scale ? "1" : NULL;
     /* The Spatial upscaler needs the rectangle: its start refuses without one. */
     if (!strcmp(name, "SNX_ARCEUS_TEMPORAL_RECT"))
         return g_settings.upscaler == ARCEUS_UPSCALER_SPATIAL ? "1" : NULL;
     if (g_settings.anti_aliasing != ARCEUS_ANTI_ALIASING_TAA && !upscaler) return NULL;
     return arceus_graphics_taa(name, upscaler);
+}
+/* The environment value replaces a missing row or a different row value. */
+static inline int arceus_graphics_overrides(const char* value, const char* row) {
+    if (!value) return 0;
+    return !row || strcmp(value, row) != 0;
+}
+/* A graphics switch's value: the environment's when set, else the row's own, else none. One line names the first
+   environment value that wins over a row value. */
+static inline const char* arceus_graphics(const char* name) {
+    if (!name) return NULL;
+    const char* value = getenv(name);
+    const char* row = arceus_graphics_row(name);
+    if (value) {
+        if (arceus_graphics_overrides(value, row))
+            LOG_LIMIT(1, "arceus-graphics: the environment gives %s=%s; the row gives %s\n", name, value,
+                      row ? row : "none");
+        return value;
+    }
+    arceus_graphics_note_disabled(g_settings.upscaler, g_settings.upscaling_quality, g_settings.render_resolution);
+    return row;
 }
 #endif

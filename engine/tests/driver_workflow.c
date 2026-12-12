@@ -8,11 +8,26 @@
 #include "nx/runtime/driver/game_name.h"
 #include "nx/runtime/driver/recompile.h"
 #include "snx_settings.h"
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#define TEST_DUP _dup
+#define TEST_DUP2 _dup2
+#define TEST_OPEN _open
+#define TEST_OPEN_FLAGS (_O_WRONLY | _O_CREAT | _O_TRUNC)
+#define TEST_CLOSE _close
+#define TEST_FILENO _fileno
+#else
 #include <unistd.h>
+#define TEST_DUP dup
+#define TEST_DUP2 dup2
+#define TEST_OPEN open
+#define TEST_OPEN_FLAGS (O_WRONLY | O_CREAT | O_TRUNC)
+#define TEST_CLOSE close
+#define TEST_FILENO fileno
 #endif
 #ifdef _WIN32
 #define TEST_PROGRAM_SUFFIX ".exe"
@@ -223,6 +238,37 @@ static void run(const char* exe, const char* repo, const char* input, const char
     CHECK(recorded && !strcmp((const char*)recorded, events));
     free(recorded);
     free(output);
+}
+/* The automatic driver path (a prepared game) with --progress=jsonl and an unknown option: exit 2, and no line on
+   stdout, since the option checks come before the stream opens. fd 1 goes to a file for the call */
+static void usage_error_progress(const char* exe, const char* game, const char* root) {
+    char* args[6];
+    char* path = snx_path_join(root, "usage error stdout");
+    char* text;
+    size_t size;
+    int saved, capture;
+    args[0] = (char*)exe;
+    args[1] = "-r";
+    args[2] = (char*)game;
+    args[3] = "--progress=jsonl";
+    args[4] = "--bogus=1";
+    args[5] = NULL;
+    fflush(stdout);
+    saved = TEST_DUP(TEST_FILENO(stdout));
+    CHECK(saved >= 0);
+    capture = TEST_OPEN(path, TEST_OPEN_FLAGS, 0600);
+    CHECK(capture >= 0);
+    CHECK(TEST_DUP2(capture, TEST_FILENO(stdout)) >= 0);
+    CHECK(!TEST_CLOSE(capture));
+    CHECK(snx_driver(5, args) == 2);
+    fflush(stdout);
+    CHECK(TEST_DUP2(saved, TEST_FILENO(stdout)) >= 0);
+    CHECK(!TEST_CLOSE(saved));
+    text = (char*)snx_read_file(path, &size);
+    if (!text || size) fprintf(stderr, "the automatic usage error wrote %zu bytes to stdout\n", text ? size : 0);
+    CHECK(text && size == 0);
+    free(text);
+    free(path);
 }
 /* the runtime's settings (runtime/options.c): those this test gives */
 int snx_setting_known(const char* key) {
@@ -517,6 +563,8 @@ int main(int argc, char** argv) {
     set_env("SNX_WORKFLOW_FLAGS", "--opt=5");
     run(exe, repo, game, log, 2, "", "opt = 5: not 0, 1, 2, 3, s or z");
     set_env("SNX_WORKFLOW_FLAGS", "");
+    /* the automatic driver path's usage error with --progress=jsonl: exit 2 and nothing on stdout */
+    usage_error_progress(exe, game, root);
     /* a game whose runtime another build of this ABI deployed: played as it is, the runtime replaced by this build's
        first; one already this build's is left as it is (a link to it stays the same file) */
     {

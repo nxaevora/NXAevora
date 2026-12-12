@@ -67,6 +67,7 @@ enum {
     PC_END_IMAGE,    /* an image upload, copy, blit or readback */
     PC_END_TARGET,   /* the next draw's targets or their layouts differ */
     PC_END_QUERY,    /* a samples-passed report (vk_query_report, PERF-19) */
+    PC_END_XFB,      /* transform feedback ended the pass (vk_render_end, issue #246) */
     PC_SRC_BARRIERS, /* gfx_gpu_src's barriers */
     PC_SRC_CLEAN,    /* of those, ones whose first result read no draw bound for writing since the one before */
     PC_SRC_UNKNOWN,  /* of those, ones whose result's last writer was not kept (the table's slot taken) */
@@ -85,6 +86,12 @@ enum {
 typedef struct {
     uint64_t sum, max, count;
 } PerfTime;
+/* PERF-DRAW (issue #246), log only, with SNX_ARCEUS_PERF_DRAW=1: the six steps of one render_draw and the whole
+   draw, each its ns and the draws that entered it. The GPU thread's only. */
+enum { PD_KEPT, PD_FRAG, PD_BUFS, PD_XFB, PD_PIPE, PD_RECORD, PD_STEPS };
+typedef struct {
+    uint64_t ns, draws;
+} PerfDrawStep;
 /* where a graphics submission came from (PERF-12, research 21:46): set by the caller just before vk_submit */
 enum {
     SW_OTHER = 0,
@@ -149,16 +156,36 @@ typedef struct {
     uint64_t count[PC_COUNTS];
     uint64_t overlaps; /* presents posted before the previous frame job ended */
     uint64_t named_lost;
+    /* PERF-DRAW: the GPU thread's, written only when g_perf_draw is set */
+    PerfDrawStep draw_step[PD_STEPS]; /* the six steps */
+    PerfDrawStep draw_all;
+    uint64_t draw_packets, draw_packet_bytes;              /* rec_push packets and bytes during a draw */
+    uint64_t tex_hit, tex_miss, view_hit, view_miss;       /* tex_resolve and the view cache */
+    uint64_t sampler_hit, sampler_miss;                    /* vk_sampler */
+    uint64_t prefetch_hit, prefetch_miss;                  /* vk_buf_prefetch's step 1 */
+    uint64_t input_hit, input_miss;                        /* vk_buf_get_input's cache */
+    uint64_t kept_draws, drawn_draws;                      /* g_vk_draw_kept and g_vk_drawn */
 } PerfTimes;
 
 extern int g_perf_times;
 /* SNX_ARCEUS_PERF_PROBES=1 with PERF_TIMES (PERF-29 and the index bound's counts): the perf-p29 line and what it
    counts, which costs in the code it times. 0 unless both are set */
 extern int g_perf_probes;
+/* SNX_ARCEUS_PERF_DRAW=1 with PERF_TIMES (issue #246): the perf-draw line and the step timers in render_draw.
+   0 unless both are set; a frame's counts are written by the GPU thread alone. */
+#ifdef SNX_TEST_PERF_DRAW_STUBS
+static int g_perf_draw;
+extern int g_perf_draw_active;
+static PerfTimes g_perf;
+#else
+extern int g_perf_draw;
+/* 1 while render_draw runs with g_perf_draw: rec_push counts its packets and bytes then */
+extern int g_perf_draw_active;
 extern PerfTimes g_perf;
+#endif
 
 /* why the next vk_render_end ends the pass, a PC_END_* count less PC_END_OTHER: set just before the call */
-enum { PE_OTHER = 0, PE_GPU_SRC, PE_COPY, PE_IMAGE, PE_TARGET, PE_QUERY, PE_N };
+enum { PE_OTHER = 0, PE_GPU_SRC, PE_COPY, PE_IMAGE, PE_TARGET, PE_QUERY, PE_XFB, PE_N };
 extern int g_perf_pass_why; /* the GPU thread's */
 static inline void perf_pass_why(int why) {
     if (g_perf_times) g_perf_pass_why = why;
@@ -237,6 +264,8 @@ size_t perf_land_line(PerfHandoff* h, uint32_t frames, char* out, size_t size); 
 void perf_rel_interval(PerfTimes* p, int state, uint64_t start, uint64_t end, uint64_t outputs);
 /* Writes the window's line into out and starts the next window. frames: the presents it covers. */
 size_t perf_times_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
+/* PERF-DRAW's line: the same window, and starts the next one */
+size_t perf_draw_line(PerfTimes* p, uint32_t frames, char* out, size_t size);
 
 /* PERF-16 (research 23:05): the buffer copies by call site, the passes they ended by the pass's first target, and
    what the draws on a target did with an earlier draw's result. The GPU thread's: the hooks (vk/render.c) count

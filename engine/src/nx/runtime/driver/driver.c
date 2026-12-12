@@ -350,7 +350,8 @@ made:
             snx_progress_stage_name(SNX_PROGRESS_STAGE_BUILD);
             rc = snx_progress_child_redirect();
             if (rc) {
-                snx_error("Recompilation: cannot send the progress stream to the child: %s", strerror(rc));
+                snx_error("Recompilation: cannot send the progress stream to the child: %s",
+                          snx_progress_child_error_text(rc));
                 rc = SNX_EXIT_INTERNAL;
                 goto done;
             }
@@ -359,7 +360,7 @@ made:
                 int restore_error = snx_progress_child_restore(child_result);
                 if (restore_error) {
                     snx_error("Recompilation: cannot restore the progress stream after the child: %s",
-                              strerror(restore_error));
+                              snx_progress_child_error_text(restore_error));
                     if (rc == 0) rc = SNX_EXIT_INTERNAL;
                 }
             }
@@ -403,7 +404,7 @@ made:
     snx_progress_stage_name(SNX_PROGRESS_STAGE_RUN);
     rc = snx_progress_child_redirect();
     if (rc) {
-        snx_error("Game: cannot send the progress stream to the child: %s", strerror(rc));
+        snx_error("Game: cannot send the progress stream to the child: %s", snx_progress_child_error_text(rc));
         rc = SNX_EXIT_INTERNAL;
         goto done;
     }
@@ -412,7 +413,8 @@ made:
     {
         int restore_error = snx_progress_child_restore(child_result);
         if (restore_error) {
-            snx_error("Game: cannot restore the progress stream after the child: %s", strerror(restore_error));
+            snx_error("Game: cannot restore the progress stream after the child: %s",
+                      snx_progress_child_error_text(restore_error));
             if (rc == 0) rc = SNX_EXIT_INTERNAL;
         }
     }
