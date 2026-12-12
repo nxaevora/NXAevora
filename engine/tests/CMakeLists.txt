@@ -1437,6 +1437,18 @@ snx_test_target(snx-test-arm-module-chain 11)
 target_link_libraries(snx-test-arm-module-chain PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
 add_test(NAME arm_module_chain COMMAND snx-test-arm-module-chain)
 set_tests_properties(arm_module_chain PROPERTIES TIMEOUT 120)
+# what may follow a block (common/cpu/arm/successors.c): each branch encoding's target, and the file name of a path
+# (nx/loader/module_pool.c)
+add_executable(snx-test-arm-successors arm_successors.c)
+snx_test_target(snx-test-arm-successors 11)
+target_link_libraries(snx-test-arm-successors PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
+add_test(NAME arm_successors COMMAND snx-test-arm-successors)
+# the loader's worker pool (nx/loader/module_pool.c) with more than one job: the thread count clamp, an abort the pool
+# ignores, the first failure's report, and a NULL label
+add_executable(snx-test-module-pool module_pool.c)
+snx_test_target(snx-test-module-pool 11)
+target_link_libraries(snx-test-module-pool PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
+add_test(NAME module_pool COMMAND snx-test-module-pool)
 # the runtime looking a pc up in the AOT variant table instead of compiling it
 add_executable(snx-test-runtime-variants runtime_variants.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/guest_jit.c")
 snx_test_target(snx-test-runtime-variants 11)
