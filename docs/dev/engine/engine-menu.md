@@ -29,12 +29,15 @@ Mods and cheats are not in the menu. Until the launcher, they are set with the C
 
 ## 2. Open and close
 
-The menu opens and closes with these inputs:
-- the **F2** key,
-- the **Back** button of a gamepad,
-- the **Guide** button of a gamepad.
+The menu opens with these inputs:
+- the **F2** key, in every input mode,
+- the **Back** key of a keyboard, in the Keyboard and mouse mode. It is the key that SDL names `SDLK_AC_BACK`, not Esc,
+- the **Guide** button of a gamepad, in the Controller mode. On a console, this button is the Home button,
+- the **Home** button of the on-screen controls.
 
-The menu has full navigation with a gamepad and with a keyboard. An open popup or dialog blocks the open and close input, so the panel never closes under a popup.
+The Home key of a keyboard does not open the menu, and the Back button of a gamepad does not open it either. The open inputs work while a popup or a dialog is open.
+
+The menu has full navigation with a gamepad and with a keyboard. Esc and the B button of a gamepad close the menu. They do not close it while a popup is open or while text is being edited.
 
 ## 3. Frame
 
@@ -319,6 +322,15 @@ The Render row shows the size that the game renders at and the size that the ups
 The Upscaler row reads the upscaler's name and the quality, joined by a middle dot, as `FSR · Balanced`. The name is DLSS, FSR, XeSS or Spatial. The quality is the one that the upscaler was set up with, so it reads Native when the render resolution cannot take the chosen scale.
 
 The overlay shows the upscaler, the quality and the sizes that run. The upscaler, the quality and the render resolution apply at the next start (section 4, the Graphics page), so until the game restarts after a change, the overlay keeps showing the running values.
+
+### About page
+
+The About page is the last page of the rail (item 11 of the list above). It has a header, two cards, a card of third-party notices and two buttons. Its content comes from these sources:
+- The header shows the logo, the program's name and three chips. The logo is the program's window icon, and the engine uploads it once as a texture (`engine/src/nx/gpu/vk/imgui.c`). The chips show the branch and the commit, the compiler, and the operating system with the architecture. They come from the build line of `snx_build_info` (`engine/src/common/utilities/build_info.c`).
+- The Game card shows the title, the version and the title ID of the game that runs. They come from `EngineMenuGameCardLoad` (`engine/src/nx/gpu/vk/engine_menu_game.h`).
+- The License card shows a fixed text. It says that the project is GPL-3.0-or-later, that it is an unofficial project which is not affiliated with the makers of the game, and that the player needs their own copy of the game. The text is in `engine/src/nx/gpu/vk/engine_menu_about.cpp`.
+- The card of third-party notices lists the name and the license of each component. It starts closed, and it closes again when the engine menu's context is made again. The list is a constant table in `engine_menu_about.cpp`. The page does not read `docs/CREDITS.md` or `engine/docs/CREDITS.md`.
+- Copy build info copies the build line, the title, the version and the title ID to the clipboard. Open log folder opens the folder of the program's log file. The button is off while that file does not exist (`imgui_about_log_path` in `engine/src/nx/gpu/vk/imgui.c`).
 
 ## 5. Theme
 

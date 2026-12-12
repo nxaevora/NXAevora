@@ -571,7 +571,7 @@ when the game starts; without one it is Wimsy. The game plays as the user its `.
 run): with one user, the game picks it on its own; with more, the game's user selector gets that user. Each user's
 Account saves are `save/user.<uid>` in the game's `<id>_data/`; those an older version left in `save/user`, of the uid
 `0123456789abcdeffedcba9876543210`, are played there until you move them ([DEPRECATIONS](DEPRECATIONS.md)). The game's
-menu (Home, F2) shows the user playing in a box at its head's right, their nickname and picture.
+menu (F2, or the gamepad's Guide button) shows the user playing in a box at its head's right, their nickname and picture.
 
 ## Setup
 
@@ -761,7 +761,7 @@ works in the Controller mode (the keys also work there while no gamepad has a pl
 keyboard or an input method, and Ctrl+V pastes the clipboard in the Keyboard and mouse mode, and in the Controller mode while no gamepad has a player slot. On a gamepad, A types the
 key in focus, B deletes, X types a space, Y toggles Shift, L and R move the cursor, and + gives the line. Enter gives
 the line, and Esc cancels. A tap on the dialog's OK or Cancel does the same. Short of the game's least, OK says that
-the line needs at least that many characters, and the dialog stays open. The menu (Home, F2) opens over the dialog,
+the line needs at least that many characters, and the dialog stays open. The menu (F2, or the gamepad's Guide button) opens over the dialog,
 and `swkbd_text` answers in its place. With no window to show it in (`-H`), the game's text is the answer, or the
 nickname of the user playing when the game gives none, and the log says which. The mode rules are in [Input
 mode](../../docs/dev/engine/engine-menu.md#input-mode).
@@ -773,7 +773,7 @@ sticks, D-pad, A B X Y, L R ZL ZR, plus and minus, the stick buttons, Home (the 
 screenshot). Fingers press them, the mouse's left button too; a finger that lands off them goes to the game's
 touch screen. They are off by default.
 
-The game's menu (Home on a gamepad, F2) has their page: show them, *Edit layout* (drag a control;
+The game's menu (F2, or the gamepad's Guide button) has their page: show them, *Edit layout* (drag a control;
 tap one and size it with the bar on top; *Done* or Back ends it), snap to a grid, scale and opacity, the buttons
 shown, a stick's middle where the finger lands, a D-pad a finger slides on, the touch
 screen, and *Reset layout*. The game's `.ini` keeps them: `controls`, `controls_scale`, `controls_opacity`,
