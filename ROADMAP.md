@@ -197,11 +197,11 @@ ExeFS of the update and one RomFS of the game with the update applied. ScarletNX
 Exit condition: the game recompiles and runs from the decrypted files with no keys, ScarletNX has no decryption code,
 and a test mod replaces one file without a change to the decrypted files.
 
-## Phase 7.5: NXAevora Engine, a CLI first runtime and a new UI
+## Phase 7.5: NXAevora Engine, a CLI first runtime and a new UI (done)
 
 Now: the runtime is the vendored ScarletNX in `engine/`. The start GUI and the old menu of ScarletNX are
-removed. The CLI is the only start path until the launcher. In the game, the engine menu, made with Dear ImGui, is
-the only in-game UI.
+removed. The CLI is the only start path until the launcher of phase 11. In the game, the engine menu, which is Dear
+ImGui with MD3-style widgets, is the only in-game UI.
 
 Goal: the base derived from ScarletNX becomes the NXAevora Engine in `engine/`. The Engine starts from its CLI, which
 recompiles the game and runs it, and the game window stays. SDL stays for the window and the input. The in-game UI
@@ -239,6 +239,10 @@ GUI, the needed in-game UI works on the new base, the old UI code and its build 
 drivers and frontends are gone from the build, CI and the docs, no function was lost in the move, the tests, CI and
 runs of the target scenes pass, and the Japanese input, the switch of the input between the UI and the game, and the
 load of the new UI are checked.
+
+The exit condition was met on 2026-12-12. The last units were PR #241 (the text cleanup) and PR #244 (the end docs).
+The owner ran the game with the new UI. The shader prepare screen and the Japanese name input with the software
+keyboard worked. The input switched between the engine menu and the game. The game did not crash.
 
 ## Phase 8: Shaders and pipelines
 
