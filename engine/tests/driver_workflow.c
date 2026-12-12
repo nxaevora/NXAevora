@@ -270,6 +270,25 @@ static void usage_error_progress(const char* exe, const char* game, const char* 
     free(text);
     free(path);
 }
+/* The automatic driver path with a bare --progress: exit 2, and one error line that names --progress=jsonl and does
+   not call the word a second input */
+static void usage_error_progress_bare(const char* exe, const char* repo, const char* game) {
+    const char* args[8];
+    char* output = NULL;
+    args[0] = exe;
+    args[1] = "--repo";
+    args[2] = repo;
+    args[3] = "--build-dir";
+    args[4] = repo;
+    args[5] = game;
+    args[6] = "--progress";
+    args[7] = NULL;
+    CHECK(snx_run(args, NULL, NULL, &output) == 2);
+    if (!output || !strstr(output, "--progress=jsonl") || strstr(output, "a second"))
+        fprintf(stderr, "bare --progress said: %s\n", output ? output : "(nothing)");
+    CHECK(output && strstr(output, "--progress=jsonl") && !strstr(output, "a second"));
+    free(output);
+}
 /* the runtime's settings (runtime/options.c): those this test gives */
 int snx_setting_known(const char* key) {
     static const char* const known[] = {"touch", "controls", "render_resolution", "controls_a", "seconds", "slp_vectorizer"};
@@ -565,6 +584,8 @@ int main(int argc, char** argv) {
     set_env("SNX_WORKFLOW_FLAGS", "");
     /* the automatic driver path's usage error with --progress=jsonl: exit 2 and nothing on stdout */
     usage_error_progress(exe, game, root);
+    /* a bare --progress is that option's own error, not a second input */
+    usage_error_progress_bare(exe, repo, game);
     /* a game whose runtime another build of this ABI deployed: played as it is, the runtime replaced by this build's
        first; one already this build's is left as it is (a link to it stays the same file) */
     {

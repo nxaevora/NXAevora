@@ -26,8 +26,12 @@ with `python tools/subset_icon_font.py assets/fonts/MaterialSymbolsRounded-Subse
 downloads the pinned commit, fixes the axes to FILL 0, GRAD 0, opsz 24 and wght 400, and keeps only the code points
 of the 21 icons of the menu.
 
-The runtime reads the three fonts from `fonts/` in the game's data folder (the folder beside the program that holds
-the game's files). No build step or copy step puts them there, so copy `Roboto-Variable.ttf`,
-`NotoSansJP-Regular.otf` and `MaterialSymbolsRounded-Subset.ttf` into `<data folder>/fonts/` by hand until the
-launcher writes them. The engine menu logs the path of a missing icon font once and uses the text font for the icons.
+The runtime reads each font from its file in `<data folder>/fonts/`, the folder beside the program that holds the
+game's files, when that file is there. When a file is not there, the runtime uses the copy that is compiled into the
+program: Roboto and the Material Symbols Rounded subset, which the build makes from this folder, and the Noto Sans JP
+subset of the shared fonts for Japanese text. No font needs to be copied by hand. A user can still place a file in
+`<data folder>/fonts/`, for example the full `NotoSansJP-Regular.otf`, when the text needs characters outside the
+subset. The engine menu logs one line only when no Latin font or no icon font is available: `imgui: no Latin font, the
+built-in font is used` or `imgui: no icon font, the text font is used`. The full rule is in [section 5 of the engine
+menu design](../../docs/dev/engine/engine-menu.md#5-theme).
 

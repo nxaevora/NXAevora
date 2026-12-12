@@ -336,10 +336,12 @@ The About page is the last page of the rail (item 11 of the list above). It has 
 
 The theme uses one seed color, `0xF97316`. The theme has only the dark scheme. The palette comes from an HCT port of material-color-utilities (Apache 2.0, commit `0f07b687`).
 
-The fonts:
-- **Roboto** for Latin text,
-- **Noto Sans JP** for Japanese text, merged into the same font,
-- **Material Symbols Rounded** for the icons, merged into the same font.
+The fonts. The engine menu and the crash page take each font from its file in the `fonts/` folder of the game's data folder, when that file is there:
+- **Roboto** (`fonts/Roboto-Variable.ttf`) for Latin text,
+- **Noto Sans JP** (`fonts/NotoSansJP-Regular.otf`) for Japanese text, merged into the same font,
+- **Material Symbols Rounded** (`fonts/MaterialSymbolsRounded-Subset.ttf`) for the icons, merged into the same font.
+
+When a file is not there, the program uses a copy that is compiled into it. Roboto and the Material Symbols subset are made from `assets/fonts` when CMake configures the build (`engine/cmake/menu_fonts.cmake`). The Japanese copy is the Noto Sans JP subset that the console's shared fonts use (`engine/cmake/shared_fonts.cmake`, [SHARED_FONTS.md](../../../engine/docs/SHARED_FONTS.md)). It covers JIS X 0208, ASCII and Latin-1, so the full `NotoSansJP-Regular.otf` is used only when it is in `fonts/`. A recompile copies no font. When neither the file nor the copy is there, ImGui's built-in font is used.
 
 The type scale:
 

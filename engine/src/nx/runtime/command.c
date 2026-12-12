@@ -102,6 +102,11 @@ static int translate_recompile(int argc, char** argv, int* out_argc, char*** out
     return -1;
 }
 
+static const char* run_usage(void) {
+    return "Usage: nxaevora-engine run PROGRAM [--progress=jsonl] [--KEY=VALUE] [-- GAME_ARGUMENTS...]\n"
+           "  PROGRAM                A game made already, or an NRO";
+}
+
 static int translate_run(int argc, char** argv, int* out_argc, char*** out_argv) {
     char** out;
     int i, n = 0, program = 0;
@@ -109,11 +114,7 @@ static int translate_run(int argc, char** argv, int* out_argc, char*** out_argv)
         snx_command_error("run: name a game program");
         return SNX_EXIT_USAGE;
     }
-    if (!strcmp(argv[2], "--help")) {
-        snx_command_print("Usage: nxaevora-engine run PROGRAM [--progress=jsonl] [--KEY=VALUE] [-- GAME_ARGUMENTS...]\n"
-                          "  PROGRAM                A game made already, or an NRO");
-        return SNX_EXIT_OK;
-    }
+    if (!strcmp(argv[2], "--help")) return snx_command_help(argc, argv, 2, "run", run_usage());
     out = new_argv(argc);
     if (!out) {
         snx_command_error("out of memory");

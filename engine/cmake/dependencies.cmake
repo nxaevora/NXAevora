@@ -177,6 +177,7 @@ if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
                   URL_HASH SHA256=6fbbf5176ff4fd2024f9d150c889477f6b45ece4ac5e45d51286e32f8b13a6f2
                   DOWNLOAD_ONLY YES DOWNLOAD_NO_EXTRACT YES)
     include("${PROJECT_SOURCE_DIR}/cmake/shared_fonts.cmake")
+    include("${PROJECT_SOURCE_DIR}/cmake/menu_fonts.cmake")
 
     CPMAddPackage(NAME VulkanMemoryAllocator VERSION 3.4.0
                   URL https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/refs/tags/v3.4.0.tar.gz

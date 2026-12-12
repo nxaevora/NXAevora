@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstddef>
 #include <cstdio>
 
 #include "imgui.h"
@@ -22,6 +23,9 @@
 #include "nx/gpu/vk/md3/md3_widgets.h"
 
 extern "C" char g_datadir[1024];
+/* the copies compiled into the program (cmake/menu_fonts.cmake and cmake/shared_fonts.cmake), as imgui.c names them */
+extern "C" const unsigned char snx_font_latin[], snx_font_japanese[], snx_font_icons[];
+extern "C" const size_t snx_font_latin_size, snx_font_japanese_size, snx_font_icons_size;
 
 namespace {
 
@@ -251,13 +255,13 @@ extern "C" int snx_crash_view_fonts(void) {
     ImguiGlueInit in = {};
     g_bold_font = nullptr;
     const bool have_latin = std::snprintf(latin, sizeof latin, "%s%s", g_datadir, kLatinFont) > 0 && FileExists(latin);
-    in.latin_font = have_latin ? latin : nullptr;
-    if (have_latin) {
-        if (std::snprintf(japanese, sizeof japanese, "%s%s", g_datadir, kJapaneseFont) > 0 && FileExists(japanese))
-            in.japanese_font = japanese;
-        if (std::snprintf(icons, sizeof icons, "%s%s", g_datadir, kIconFont) > 0 && FileExists(icons))
-            in.icon_font = icons;
-    }
+    const bool have_japanese =
+        std::snprintf(japanese, sizeof japanese, "%s%s", g_datadir, kJapaneseFont) > 0 && FileExists(japanese);
+    const bool have_icons =
+        std::snprintf(icons, sizeof icons, "%s%s", g_datadir, kIconFont) > 0 && FileExists(icons);
+    in.latin_font = snx_menu_font_source(latin, have_latin, snx_font_latin, snx_font_latin_size);
+    in.japanese_font = snx_menu_font_source(japanese, have_japanese, snx_font_japanese, snx_font_japanese_size);
+    in.icon_font = snx_menu_font_source(icons, have_icons, snx_font_icons, snx_font_icons_size);
     in.font_px = kFontPx;
     if (!imgui_glue_add_fonts(&in)) return 0; /* 0 lets the host make the context again, so the built-in font stays */
     if (have_latin) {

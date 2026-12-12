@@ -8,6 +8,7 @@
 #define SNX_IMGUI_GLUE_H
 #include <stdint.h>
 #include "volk.h"
+#include "nx/gpu/vk/menu_fonts.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,9 +26,9 @@ typedef struct {
     VkQueue queue;
     uint32_t image_count; /* the buffers of the backend: at least the frames in flight */
     VkFormat format;      /* of the images drawn on */
-    const char* latin_font;    /* a TTF file, NULL for ImGui's own font */
-    const char* japanese_font; /* merged into the first, NULL for none */
-    const char* icon_font;     /* merged into the first, NULL for none */
+    ImguiGlueFont latin_font;    /* a TTF file, or its compiled-in copy; none for ImGui's own font */
+    ImguiGlueFont japanese_font; /* merged into the first, none for none */
+    ImguiGlueFont icon_font;     /* merged into the first, none for none */
     float font_px;
 } ImguiGlueInit;
 
