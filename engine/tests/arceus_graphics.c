@@ -159,6 +159,21 @@ int main(void) {
     assert(equals(arceus_graphics("SNX_ARCEUS_UPSCALER"), "fsr"));
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "2/3"));
     assert(equals(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
+
+    /* #191: the row lookup gives the row's own values for each kind, and no value for an unknown name */
+    assert(equals(arceus_graphics_row("SNX_ARCEUS_UPSCALER"), "fsr"));
+    assert(equals(arceus_graphics_row("SNX_ARCEUS_SCENE_SCALE"), "2/3"));
+    assert(equals(arceus_graphics_row("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
+    assert(equals(arceus_graphics_row("SNX_ARCEUS_TEMPORAL"), "taa"));
+    assert(arceus_graphics_row("SNX_ARCEUS_TEMPORAL_HISTORY") == NULL);
+    assert(arceus_graphics_row(NULL) == NULL);
+
+    /* #191: the override check gives 1 for a missing row or a different value, and 0 for an equal value or none */
+    assert(arceus_graphics_overrides("fsr", NULL) == 1);
+    assert(arceus_graphics_overrides("fsr", "fsr") == 0);
+    assert(arceus_graphics_overrides("taa", "fsr") == 1);
+    assert(arceus_graphics_overrides(NULL, "fsr") == 0);
+    assert(arceus_graphics_overrides(NULL, NULL) == 0);
     g_settings.upscaling_quality = ARCEUS_UPSCALING_QUALITY_BALANCED;
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "3/5"));
     assert(equals(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
@@ -204,10 +219,11 @@ int main(void) {
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "2/3"));
     assert(equals(arceus_graphics("SNX_ARCEUS_FIXED_RESOLUTION"), "1"));
 
-    /* The environment wins over a value that the rule would refuse at 1440p */
+    /* The environment wins over a value that the rule would refuse at 1440p, and the first override writes one line */
     g_settings.render_resolution = 2;
     flag("SNX_ARCEUS_SCENE_SCALE", "0.75");
     assert(equals(arceus_graphics("SNX_ARCEUS_SCENE_SCALE"), "0.75"));
+    assert(g_log_lines == lines_before + 1);
     unset_flag("SNX_ARCEUS_SCENE_SCALE");
     g_settings.render_resolution = 1;
 
