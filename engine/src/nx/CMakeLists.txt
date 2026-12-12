@@ -106,7 +106,7 @@ snx_shaderdec(snx_shader)
 snx_component(vk gpu/vk/landing.c gpu/vk/land_sections.c gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/rt_group.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c
                  gpu/vk/pending_pages.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c
-                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/crash_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_about.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
+                 gpu/vk/ftz_probe.c gpu/vk/pass_guest.c gpu/vk/postfx.c gpu/vk/temporal.c gpu/vk/grade.c gpu/vk/ao.c gpu/vk/foliage.c gpu/vk/vfog.c gpu/vk/bls.c gpu/vk/scene_scale.c gpu/vk/upscaler.c gpu/vk/upscaler_host.c gpu/vk/upscaler_module.c gpu/vk/upscaler_selftest.c gpu/vk/imgui.c gpu/vk/imgui_glue.cpp gpu/vk/imgui_style.cpp gpu/vk/imgui_input.c gpu/vk/imgui_text.c gpu/vk/imgui_events.cpp gpu/vk/imgui_ui.cpp gpu/vk/prepare_view.cpp gpu/vk/crash_view.cpp gpu/vk/toast_view.cpp gpu/vk/vpad_view.cpp gpu/vk/imgui_settings.c gpu/vk/menu_settings.cpp gpu/vk/debug_stats.c gpu/vk/debug_overlays.cpp gpu/vk/debug_overlays_layout.cpp gpu/vk/engine_menu.cpp gpu/vk/engine_menu_about.cpp gpu/vk/engine_menu_controls.cpp gpu/vk/engine_menu_debug.cpp gpu/vk/engine_menu_game.cpp gpu/vk/engine_menu_input.cpp gpu/vk/engine_keyboard.cpp gpu/vk/md3/md3_palette.cpp gpu/vk/md3/md3_layout.cpp gpu/vk/md3/md3_scale.cpp gpu/vk/md3/md3_theme.cpp gpu/vk/md3/md3_motion.cpp gpu/vk/md3/md3_widgets.cpp
                  "${volk_SOURCE_DIR}/volk.c"
                  "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
                  "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
@@ -184,6 +184,19 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_integrate.comp NAME vfog_integr
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft.comp NAME vfog_shaft_spv HEADER nx/gpu/vk/vfog.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/vfog_shaft_apply.frag NAME vfog_shaft_apply_spv
                HEADER nx/gpu/vk/vfog.h)
+# the Better Lighting System's debug view: one build of the same fragment program for each view (bls_math.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_material_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=1)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_normal_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=2)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_roughness_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=3)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_metalness_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=4)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_occlusion_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=5)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bls_debug.frag NAME bls_debug_shadow_spv HEADER nx/gpu/vk/bls.h
+               DEFINES BLS_VIEW=6)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_edges_fs_spv HEADER nx/gpu/vk/post_spv.h
                DEFINES SMAA_PASS_EDGES)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/smaa.frag NAME smaa_weights_fs_spv HEADER nx/gpu/vk/post_spv.h

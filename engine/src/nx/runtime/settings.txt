@@ -386,6 +386,21 @@ setting Volumetric light shadow
     words Off|On
     help The game's sun shadows cut the fog light into shafts. Needs Volumetric light on and the game's Shadows
     help setting on.
+setting Better lighting
+    key better_lighting
+    group Lighting
+    int 0 1
+    default 0
+    words Off|On
+    help Better Lighting System. Replaces the game's lit draw with our own lighting. Work in progress: only the debug
+    help views work now.
+setting BLS debug view
+    key bls_debug_view
+    group Lighting
+    int 0 6
+    default 0
+    words Off|Material|Normal|Roughness|Metalness|Occlusion|Shadow
+    help Shows one G-buffer channel in place of the lit scene. It needs Better lighting on.
 
 table g_graphics_ini
 setting Render resolution

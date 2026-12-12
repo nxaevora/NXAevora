@@ -711,6 +711,13 @@ snx_test_target(snx-test-vfog-math 11)
 target_link_libraries(snx-test-vfog-math PRIVATE m)
 add_test(NAME vfog_math COMMAND snx-test-vfog-math)
 
+# The rules of the Better Lighting System (src/nx/gpu/vk/bls_math.h): the lit program's slot table and bank set, the
+# interface compare, the substitution decision, the material bit fields, the palette and the debug view.
+add_executable(snx-test-bls-math bls_math.c)
+snx_test_target(snx-test-bls-math 11)
+target_link_libraries(snx-test-bls-math PRIVATE m)
+add_test(NAME bls_math COMMAND snx-test-bls-math)
+
 # The rules of the screen-space radial sun shafts (src/nx/gpu/vk/vfog_shaft_math.h): the direction to the sun, its
 # screen position, the two fades, the source mask, the weight sum and the composite.
 add_executable(snx-test-vfog-shaft-math vfog_shaft_math.c)

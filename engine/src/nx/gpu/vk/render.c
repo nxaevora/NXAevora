@@ -18,6 +18,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/ao.h"
+#include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/foliage.h"
 #include "nx/gpu/vk/vfog.h"
 #include "nx/gpu/vk/vfog_math.h"
@@ -1411,6 +1412,11 @@ static VkSh* fs_variant(GpuChannel* ch, u64 addr, VkSh* s0, const FsKey* fk) {
     if (!fk->tm && !fk->rm && !fk->rs && !fk->dm && !fk->unfed && !fk->txq[0]) return s0;
     return vk_shader_get(ch, addr, 0, ST_FS, fk->tm, fk->ts, fk->rm, fk->rs, 0, fk->dm, fk->df, fk->unfed, NULL,
                          fk->txq);
+}
+/* 1 when no variant key selects another program: every field of fk is zero. */
+static int fs_key_zero(const FsKey* fk) {
+    return !fk->tm && !fk->ts && !fk->dm && !fk->rm && !fk->rs && !fk->df && !fk->unfed && !fk->txq[0] &&
+           !fk->txq[1] && !fk->txq[2];
 }
 
 VkImageViewType vk_tex_view_type(const ShTex* st) {
@@ -3219,6 +3225,111 @@ void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 co
     if (g_perf_times && perf_here()) perf_copy_draw(&g_perf_cp, NULL); /* the reads after it are no draw's */
     SNX_ZONE_END(z);
 }
+/* The lit draws' printed state: one line for each lit program hash at the first draw and each change of a printed
+   value, at most BLS_LIT_DIAG_MAX lines a session for each hash. */
+#define BLS_LIT_DIAG_MAX 16
+typedef struct {
+    u32 depth_test, depth_write, depth_compare;
+    u32 stencil_enable, two_face;
+    u32 front_ref, front_compare, front_write, front_fn;
+    u32 back_ref, back_compare, back_write;
+    u32 colour_format, colour_width, colour_height;
+    u32 depth_format, depth_width, depth_height;
+    u32 targets, count, indexed, topology;
+    struct {
+        u64 gva;
+        u32 w, h, fmt;
+    } tex[5];
+} BlsLitState;
+static struct {
+    u64 hash;
+    BlsLitState state;
+    u32 lines;
+    int have;
+} g_bls_lit[2];
+
+/* The surface address, size and Vulkan format of a lit draw's texture handle, from the last slot that reads it (0x36
+   is read by a 2D size-query slot before its cube slot); 0s when the slot or its surface is absent. */
+static void bls_lit_texture(const VkSh* fs0, const TexRes* fres, u32 word, u64* gva, u32* w, u32* h, u32* fmt) {
+    *gva = 0;
+    *w = 0;
+    *h = 0;
+    *fmt = 0;
+    const int nt = fs0->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs0->si.ntex;
+    for (int i = 0; i < nt; ++i) {
+        if (fs0->si.tex[i].cbuf_off != word) continue;
+        const Surf* t = fres[i].t;
+        *gva = 0;
+        *w = 0;
+        *h = 0;
+        *fmt = 0;
+        if (t) {
+            *gva = t->gva;
+            *w = t->w;
+            *h = t->h;
+            *fmt = (u32)t->f.vk;
+        }
+    }
+}
+
+/* One line for a lit program's draw state when it is the first or differs from the last printed. Reads only. */
+static void bls_lit_diag(const u32* r, const VkSh* fs0, const TexRes* fres, const Surf* rt0, const Surf* zt, u32 n,
+                         u32 count, int indexed, u32 topology) {
+    int which;
+    if (fs0->hash == BLS_LIT_HASH) which = 0;
+    else if (fs0->hash == BLS_LIT_HASH_SECOND) which = 1;
+    else return;
+    BlsLitState s;
+    memset(&s, 0, sizeof s);
+    s.depth_test = r[0x4B3];
+    s.depth_write = r[0x4BA];
+    s.depth_compare = r[0x4C3];
+    s.stencil_enable = r[0x4E0];
+    s.two_face = r[0x565];
+    s.front_ref = r[0x4E5];
+    s.front_compare = r[0x4E6];
+    s.front_write = r[0x4E7];
+    s.front_fn = r[0x4E4];
+    s.back_ref = r[0x3D5];
+    s.back_write = r[0x3D6];
+    s.back_compare = r[0x3D7];
+    if (rt0) {
+        s.colour_format = (u32)rt0->f.vk;
+        s.colour_width = rt0->w;
+        s.colour_height = rt0->h;
+    }
+    if (zt) {
+        s.depth_format = (u32)zt->f.vk;
+        s.depth_width = zt->w;
+        s.depth_height = zt->h;
+    }
+    s.targets = n;
+    s.count = count;
+    s.indexed = (u32)(indexed != 0);
+    s.topology = topology;
+    const u32 handles[5] = {BLS_HANDLE_MATERIAL, BLS_HANDLE_METAL, BLS_HANDLE_DIFFUSE, BLS_HANDLE_SIZE,
+                            BLS_HANDLE_UNKNOWN};
+    for (int i = 0; i < 5; ++i)
+        bls_lit_texture(fs0, fres, handles[i], &s.tex[i].gva, &s.tex[i].w, &s.tex[i].h, &s.tex[i].fmt);
+    if (g_bls_lit[which].have && !memcmp(&s, &g_bls_lit[which].state, sizeof s)) return;
+    if (g_bls_lit[which].lines >= BLS_LIT_DIAG_MAX) return;
+    g_bls_lit[which].hash = fs0->hash;
+    g_bls_lit[which].state = s;
+    g_bls_lit[which].have = 1;
+    g_bls_lit[which].lines++;
+    LOG("bls: lit hash=%llx depth test=%x write=%x compare=%x stencil=%x two-face=%x front 4e5=%x 4e6=%x 4e7=%x "
+        "4e4=%x back 3d5=%x 3d6=%x 3d7=%x colour0 fmt=%u %ux%u depth fmt=%u %ux%u targets=%u count=%u indexed=%u "
+        "topology=%u tex 2a=%llx %ux%u fmt=%u 2e=%llx %ux%u fmt=%u 34=%llx %ux%u fmt=%u 36=%llx %ux%u fmt=%u "
+        "3a=%llx %ux%u fmt=%u\n",
+        (unsigned long long)fs0->hash, s.depth_test, s.depth_write, s.depth_compare, s.stencil_enable, s.two_face,
+        s.front_ref, s.front_compare, s.front_write, s.front_fn, s.back_ref, s.back_write, s.back_compare,
+        s.colour_format, s.colour_width, s.colour_height, s.depth_format, s.depth_width, s.depth_height, s.targets,
+        s.count, s.indexed, s.topology, (unsigned long long)s.tex[0].gva, s.tex[0].w, s.tex[0].h, s.tex[0].fmt,
+        (unsigned long long)s.tex[1].gva, s.tex[1].w, s.tex[1].h, s.tex[1].fmt, (unsigned long long)s.tex[2].gva,
+        s.tex[2].w, s.tex[2].h, s.tex[2].fmt, (unsigned long long)s.tex[3].gva, s.tex[3].w, s.tex[3].h, s.tex[3].fmt,
+        (unsigned long long)s.tex[4].gva, s.tex[4].w, s.tex[4].h, s.tex[4].fmt);
+}
+
 static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex,
                         u32 base_instance, u32 instances) {
     u32* r = ch->r3d;
@@ -3318,7 +3429,8 @@ retry:
     const int ao_on = vk_ao_on();
     const int foliage_on = vk_foliage_on();
     const int vfog_on = vk_vfog_on();
-    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on;
+    const int bls_on = vk_bls_on();
+    const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on;
     if (targets_early) read_targets(ch, rt, &zt, &n);
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
@@ -3336,6 +3448,8 @@ retry:
     PERF_DRAW_BEGIN(PD_FRAG);
     if (sh.fs0) {
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
+        /* BLS: the lit program's draw state, once and again when a printed value changes. Reads only. */
+        if (bls_on) bls_lit_diag(r, sh.fs0, fres, n ? rt[0] : NULL, zt, n, count, indexed, draw_topo);
         static int ao_probed;
         int ao_pass = 0;
         if (ao_on && !ao_probed && vk_ao_hook_lit(&ao_pass) && ao_probe(ch, sh.fs0, fres, ao_pass)) ao_probed = 1;
@@ -3369,6 +3483,27 @@ retry:
                 kept = 0;
             }
         }
+        /* BLS: the debug view replaces the game's lit fragment program with the host module, which copies its interface.
+           sh.fs0 stays the game's program, so the hooks and base_fs keep it. A variant key names another program, which
+           the debug view refuses and logs once. The program is chosen again so that turning the setting off restores
+           the game program after a kept draw. */
+        if (sh.fs0->hash == BLS_LIT_HASH) {
+            const int fk_zero = fs_key_zero(&fk);
+            if (fk_zero)
+                fs = vk_bls_substitute(sh.fs0);
+            else if (vk_bls_on() && vk_bls_debug_view() != BLS_VIEW_OFF) {
+                static int fk_said;
+                if (!fk_said) {
+                    fk_said = 1;
+                    LOG("bls: lit hash=%llx has a variant key (tm=%llx ts=%llx rm=%x rs=%x dm=%llx df=%x unfed=%x "
+                        "txq=%x,%x,%x): the game's program is drawn\n",
+                        (unsigned long long)sh.fs0->hash, (unsigned long long)fk.tm, (unsigned long long)fk.ts, fk.rm,
+                        fk.rs, (unsigned long long)fk.dm, fk.df, fk.unfed, fk.txq[0], fk.txq[1], fk.txq[2]);
+                }
+            }
+        }
+        /* a kept draw whose fragment program the setting changed is made again, so its pipeline follows it */
+        if (kept && fs != g_draw.fs) kept = 0;
         if (fs && fs->failed) {
             g_vk_skipped++;
             PERF_DRAW_RETURN();
