@@ -1183,15 +1183,18 @@ static void tex_resolve(GpuChannel* ch, u32 handle, TexRes* x) {
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) vk_rt_note_read(m->t);
             if (m->t->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
                 x->t = m->t;
+                if (g_perf_draw) g_perf.tex_hit++; /* PERF-DRAW */
                 return;
             }
             m->t = NULL; /* undefined: memory has its texels, resolved below */
         } else {
             x->t = vk_tex_recheck(m->t);
             if (!x->t) m->t = NULL;
+            if (g_perf_draw) g_perf.tex_hit++;
             return;
         }
     }
+    if (g_perf_draw) g_perf.tex_miss++;
     vk_gmem_words(tic_at, x->tic, 8);
     vk_gmem_words(tsc_at, x->tsc, 8);
     x->t = vk_tex_from_tic(x->tic);
@@ -3205,7 +3208,14 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
 void vk_render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
                     u32 instances) {
     SNX_ZONE(z, "draw");
+    const u64 perf_t0 = g_perf_draw ? plat_ns() : 0;
+    if (perf_t0) g_perf_draw_active = 1;
     render_draw(ch, indexed, topology, first, count, base_vertex, base_instance, instances);
+    if (perf_t0) {
+        g_perf_draw_active = 0;
+        g_perf.draw_all.ns += plat_ns() - perf_t0;
+        g_perf.draw_all.draws++;
+    }
     if (g_perf_times && perf_here()) perf_copy_draw(&g_perf_cp, NULL); /* the reads after it are no draw's */
     SNX_ZONE_END(z);
 }
@@ -3235,6 +3245,23 @@ static void render_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u3
     ch->r3d_dirty = 0;
     u32 initial_first = first, initial_count = count, draw_topo = topology;
     int retries = 0, initial_indexed = indexed;
+    /* PERF-DRAW (issue #246): the step open now and its start; only the GPU thread writes, only with the switch */
+    int perf_step = -1;
+    u64 perf_step_t0 = 0;
+#define PERF_DRAW_BEGIN(s) do { if (g_perf_draw) { perf_step = (s); perf_step_t0 = plat_ns(); } } while (0)
+#define PERF_DRAW_END()                                                                                                \
+    do {                                                                                                               \
+        if (g_perf_draw && perf_step >= 0) {                                                                           \
+            g_perf.draw_step[perf_step].ns += plat_ns() - perf_step_t0;                                                \
+            g_perf.draw_step[perf_step].draws++;                                                                       \
+            perf_step = -1;                                                                                            \
+        }                                                                                                              \
+    } while (0)
+#define PERF_DRAW_RETURN()                                                                                             \
+    do {                                                                                                               \
+        PERF_DRAW_END();                                                                                               \
+        return;                                                                                                        \
+    } while (0)
 retry:
     vk_buf_writable_abort();
     indexed = initial_indexed;
@@ -3245,6 +3272,7 @@ retry:
     u32 epoch = __atomic_load_n(&g_vk_epoch, __ATOMIC_RELAXED);
     /* kept: the state the last draw made holds for this one, as far as each check below tells. Each part is made
        here when it doesn't (and when SNX_DIRTY_CHECK compares) */
+    PERF_DRAW_BEGIN(PD_KEPT);
     int kept = draw_kept(ch, draw_topo, epoch);
     if (kept && g_draw.check) g_vk_draw_checked++;
     DrawShaders sh;
@@ -3257,7 +3285,7 @@ retry:
                 g_draw.sh.vs = NULL;
             }
             g_vk_skipped++;
-            return;
+            PERF_DRAW_RETURN();
         }
         if (kept && !draw_shaders_same(&made, &sh)) {
             draw_differs("shaders");
@@ -3265,6 +3293,7 @@ retry:
         }
         sh = made;
     }
+    PERF_DRAW_END();
     topology = sh.topology;
     vs = sh.vs;
     tcs = sh.tcs;
@@ -3304,6 +3333,7 @@ retry:
     vk_vfog_before(ch, sh.fs0, rt, n, zt);
     g_spatial.larger = g_spatial.scene = g_spatial.listed = 0;
     g_spatial.keyed = 0;
+    PERF_DRAW_BEGIN(PD_FRAG);
     if (sh.fs0) {
         fs_key(ch, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
         static int ao_probed;
@@ -3341,11 +3371,12 @@ retry:
         }
         if (fs && fs->failed) {
             g_vk_skipped++;
-            return;
+            PERF_DRAW_RETURN();
         }
     }
     cb_prefetch(ch, 0, vs, 0);
     if (fs) cb_prefetch(ch, 4, fs, 0);
+    PERF_DRAW_END();
     draw_indices_prefetch(ch, indexed, first, count, 0);
     if (!targets_early) read_targets(ch, rt, &zt, &n);
     if (g_perf_times && perf_here()) { /* a draw set up again (retry) counts again */
@@ -3453,6 +3484,7 @@ retry:
         u32 b, base;
     } vq[33];
     u32 nvq = 0;
+    PERF_DRAW_BEGIN(PD_BUFS);
     /* each stream up to the last vertex or instance the draw reads, rather than to its limit */
     u64 last_vertex = k->nbind ? draw_last_vertex(ch, indexed, first, count, base_vertex) : ~0ull;
     u64 last_instance = (u64)base_instance + instances - 1;
@@ -3461,7 +3493,7 @@ retry:
             /* the constants: staging that fails skips the draw (it once drew without the attributes) */
             if (!frame_consts(&vbuf[v], &voff[v])) {
                 g_vk_skipped++;
-                return;
+                PERF_DRAW_RETURN();
             }
             int zero = pl->key[v] == ~1u;
             voff[v] += zero ? 48 : 16;
@@ -3489,7 +3521,7 @@ retry:
         if (base >= len) {
             if (!frame_consts(&vbuf[v], &voff[v])) {
                 g_vk_skipped++;
-                return;
+                PERF_DRAW_RETURN();
             }
             voff[v] += 48;
             vsize[v] = 0;
@@ -3510,7 +3542,7 @@ retry:
             if (!copy_restrided(vq[q].gva + vq[q].base, vq[q].len - vq[q].base, pl->guest_stride[b], (u32)pl->stride[b],
                                 &vbuf[b], &voff[b], &vsize[b])) {
                 g_vk_skipped++;
-                return;
+                PERF_DRAW_RETURN();
             }
             continue;
         }
@@ -3527,7 +3559,7 @@ retry:
         perf_bind(PBK_OTHER, 0);
         if (!got) {
             g_vk_skipped++;
-            return;
+            PERF_DRAW_RETURN();
         }
         voff[vq[q].b] += vq[q].base;
         vsize[vq[q].b] = qlen - vq[q].base;
@@ -3543,11 +3575,11 @@ retry:
     int alias = storage.n[0] || storage.n[1] ? vk_buf_draw_has_alias(&storage) : 0;
     if (alias < 0) {
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
     if ((storage.n[0] || storage.n[1]) && !vk_buf_draw_prepare(&storage)) {
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
     int zt_ro = 0;
     u32 fb = 0;
@@ -3598,7 +3630,7 @@ retry:
     if (!vset || (fs && !fset) || !bset_ok) {
         draw_images_discard(&images);
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
     /* indices, up to the end of the index buffer (0x5F4, inclusive). What is made into other indices on the CPU (quads,
        8-bit indices, another restart index) is capped */
@@ -3613,7 +3645,7 @@ retry:
                   first + count - 1, (unsigned long long)avail);
         if (first >= avail) {
             draw_images_discard(&images);
-            return;
+            PERF_DRAW_RETURN();
         }
         count = (u32)(avail - first);
     }
@@ -3637,7 +3669,7 @@ retry:
         u32* idx = (u32*)vk_stage((u64)nq * 24 + 4, vk_stage_align(), &ibuf, &ioff);
         if (!idx) {
             draw_images_discard(&images);
-            return;
+            PERF_DRAW_RETURN();
         }
         /* guest indices are little-endian, the inline ones host words (already widened), and what the device reads
            is little-endian again */
@@ -3670,7 +3702,7 @@ retry:
             u32* o = (u32*)vk_stage((u64)count * 4, vk_stage_align(), &ibuf, &ioff);
             if (!o) {
                 draw_images_discard(&images);
-                return;
+                PERF_DRAW_RETURN();
             }
             memcpy(o, ch->inline_indices + first, (size_t)count * 4);
             if (restart && r[0x592] != 0xFFFFFFFFu)
@@ -3683,7 +3715,7 @@ retry:
             u16* o = (u16*)vk_stage((u64)count * 2, vk_stage_align(), &ibuf, &ioff);
             if (!o) {
                 draw_images_discard(&images);
-                return;
+                PERF_DRAW_RETURN();
             }
             for (u32 j = 0; j < count; j++) {
                 u8 v = 0;
@@ -3702,7 +3734,7 @@ retry:
                 u8* o = vk_stage(bytes, vk_stage_align(), &ibuf, &ioff);
                 if (!o) {
                     draw_images_discard(&images);
-                    return;
+                    PERF_DRAW_RETURN();
                 }
                 gmem_read(ia + (u64)first * isz, o, bytes);
                 for (u32 j = 0; j < count; j++)
@@ -3716,12 +3748,13 @@ retry:
                 perf_bind(PBK_OTHER, 0);
                 if (!got) {
                     draw_images_discard(&images);
-                    return;
+                    PERF_DRAW_RETURN();
                 }
             }
             itype = isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         }
     }
+    PERF_DRAW_END();
 
     /* the transform feedback buffers (0xE0 + 8 * i: enable, address, size, start offset), from the start offset on as
        Eden's UpdateTransformFeedbackBuffer binds them: a writable copy of guest memory each, which lands there and
@@ -3730,6 +3763,7 @@ retry:
     VkDeviceSize xoff[4], xsize[4];
     u64 xaddress0 = 0; /* output 0's guest address, for the temporal passes' copy of a skinned character */
     u32 xbound = 0;
+    PERF_DRAW_BEGIN(PD_XFB);
     for (int i = 0; i < 4 && xfb_on; i++) {
         const u32* t = &r[0xE0 + 8 * i];
         i32 size = (i32)t[3];
@@ -3744,13 +3778,14 @@ retry:
         if (!got) {
             draw_images_discard(&images);
             g_vk_skipped++;
-            return;
+            PERF_DRAW_RETURN();
         }
         xsize[i] = (u32)size;
         xbound |= 1u << i;
         if (vk_temporal_objects()) vk_temporal_feedback(a, (u32)size, (u32)i);
         if (!i) xaddress0 = a;
     }
+    PERF_DRAW_END();
     /* the feedback loop goes into the key last: stage_set found it */
     u32 feedback = fb && !g_vk.has_feedback_dynamic;
     if (k == &made_k)
@@ -3769,6 +3804,7 @@ retry:
        the key, where the table hashed all of it each draw. Pipelines and modules live as long as the run, so the
        handle stays good, a stand-in for one still being made too (vk_pipeline_get_deferred) */
     VkPipeline pipe;
+    PERF_DRAW_BEGIN(PD_PIPE);
     if (kept) {
         pipe = g_draw.pipe;
         if (g_draw.check) {
@@ -3786,8 +3822,9 @@ retry:
     if (!pipe) {
         draw_images_discard(&images);
         g_vk_skipped++;
-        return;
+        PERF_DRAW_RETURN();
     }
+    PERF_DRAW_END();
     /* A guest read while preparing descriptors can submit and land an older graphics output into memory these
        descriptors and staged inputs were read from. Rebuild them before recording the draw. */
     if (setup_frame != vk_submit_number()) {
@@ -3797,9 +3834,10 @@ retry:
         return;
     }
     /* kept for the next draw */
-    if (kept)
+    if (kept) {
         g_vk_draw_kept++;
-    else if (pipe) {
+        if (g_perf_draw) g_perf.kept_draws++;
+    } else if (pipe) {
         g_draw.topology = draw_topo;
         g_draw.epoch = epoch;
 		g_draw.shader_generation = g_vk.shader_generation;
@@ -3822,6 +3860,7 @@ retry:
        wrote: the end is ordered before the begin outside a pass */
     u32 resume = xbound & ch->xfb_started & ~ch->xfb_reload;
     if (resume) {
+        perf_pass_why(PE_XFB);
         vk_render_end();
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
@@ -3839,6 +3878,7 @@ retry:
         return;
     }
     VkCommandBuffer cb = vk_cmd();
+    PERF_DRAW_BEGIN(PD_RECORD);
     /* only what differs from the previous draw's in this command buffer (g_dyn) */
     int fresh = g_dyn.cb != vk_cb_begun();
     if (fresh) {
@@ -3875,7 +3915,7 @@ retry:
     u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
     if (viewports == 1 && !(vp.width > 0 && vp.height != 0)) {
         draw_images_discard(&images);
-        return; /* its one viewport has no area: nothing is drawn, so nothing is recorded */
+        PERF_DRAW_RETURN(); /* its one viewport has no area: nothing is drawn, so nothing is recorded */
     }
     VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
     VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
@@ -4051,10 +4091,12 @@ retry:
     } else
         rec_CmdDraw(cb, count, instances, first, base_instance);
     pred_end(cb, ch->render_pred);
+    PERF_DRAW_END();
     if (xcount) {
         rec_CmdEndTransformFeedbackEXT(cb, 0, xcount, counters, counter_offs);
         ch->xfb_started = (u8)((ch->xfb_started | xbound) & 15);
         ch->xfb_reload = (u8)(ch->xfb_reload & ~xbound);
+        perf_pass_why(PE_XFB);
         vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
         /* output 0 of a capture is kept for a frame: a skinned character's positions (vk_temporal_skin) */
         if ((xbound & 1) && vk_temporal_objects())
@@ -4285,7 +4327,11 @@ retry:
         census_feedback(ch, xbound, vs);
     }
     g_vk_drawn++;
+    if (g_perf_draw) g_perf.drawn_draws++;
 }
+#undef PERF_DRAW_RETURN
+#undef PERF_DRAW_END
+#undef PERF_DRAW_BEGIN
 
 /* DRAW_TEXTURE (3D 0x420-0x42B, drawn when 0x42B is written): a texture's rectangle blitted onto color target 0, as
    Eden's DrawManager::DrawTexture reads the registers: the destination in 20.12 fixed point, the source's start the

@@ -64,12 +64,16 @@ void snx_progress_finish(int code);
 #define SNX_CHILD_EXITED_ERROR 2 /* the child ended by itself with a nonzero code and wrote the error line */
 #define SNX_CHILD_SIGNALED 3     /* a signal ended the child */
 #define SNX_CHILD_INTERRUPTED 4  /* the parent was interrupted (Ctrl+C) */
+/* the result of a failed child redirect or restore whose dup2 set no errno (a negative value) */
+#define SNX_PROGRESS_NO_ERRNO (-1)
 /* Puts the private stream on fd 1 for the spawn of a child, and stderr back after it returns (driver.c). Only a child
    that ended by itself with a nonzero code wrote its own error line, so only then does the restore clear the noted
-   error; after an interrupt, a signal or a failed start the parent keeps it for snx_progress_finish. 0, or nonzero
-   with errno when the dup2 fails: the caller reports it */
+   error; after an interrupt, a signal or a failed start the parent keeps it for snx_progress_finish. 0, or the errno
+   of the failed dup2 or SNX_PROGRESS_NO_ERRNO: the caller reports it with snx_progress_child_error_text */
 int snx_progress_child_redirect(void);
 int snx_progress_child_restore(int child_result);
+/* the text of a failed child redirect or restore: SNX_PROGRESS_NO_ERRNO's fixed reason, otherwise strerror(value) */
+const char* snx_progress_child_error_text(int value);
 /* tests: sends the stream to out instead of a duplicated stdout; NULL detaches */
 void snx_progress_test_attach(FILE* out, int mode);
 

@@ -156,6 +156,10 @@ static void* rec_push(RecFn fn, u64 size) {
     h->fn = fn;
     h->size = need;
     g_pending += need;
+    if (g_perf_draw_active) { /* PERF-DRAW: this draw's recording packets and their bytes */
+        g_perf.draw_packets++;
+        g_perf.draw_packet_bytes += need;
+    }
     return h + 1;
 }
 static void rec_commit(void) {
