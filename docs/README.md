@@ -73,6 +73,7 @@ AI agents. They are kept as history. They are not a specification and can be out
 - [nvn-survey.md](records/graphics/nvn-survey.md): the survey of stage 1, what ScarletNX had for NVN.
 - [shader-analysis.md](records/graphics/shader-analysis.md): the shader programs that ScarletNX did not translate.
 - [present-alpha.md](records/graphics/present-alpha.md): the HUD ghosting with Mailbox and Immediate. Fixed.
+- [game-frame-build.md](records/graphics/game-frame-build.md): how the original game builds and submits one frame, and what it means for the port.
 - [upscaler-selftest-runs.md](records/graphics/upscaler-selftest-runs.md): the history of the upscaler self-test's single runs.
 
 ### input
