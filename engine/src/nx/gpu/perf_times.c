@@ -8,6 +8,8 @@
 
 int g_perf_times;
 int g_perf_probes;
+int g_perf_draw;
+int g_perf_draw_active;
 PerfTimes g_perf;
 int g_perf_pass_why;
 int g_perf_submit_why;
@@ -354,8 +356,8 @@ size_t perf_times_line(PerfTimes* p, uint32_t frames, char* out, size_t size) {
                                                 "present", "image", "compute", "readback"};
     static const char* const counts[PC_COUNTS] = {
         "wb_outputs",  "wb_bytes",    "wc_bytes",   "tail_submits", "tail_after",   "passes",       "end_other",
-        "end_gpu_src", "end_copy",    "end_image",  "end_target",   "end_query",    "src_barriers", "src_clean",
-        "src_unknown",   "rel_depth",       "win_outputs",  "handoffs",     "src_walks",    "src_results",
+        "end_gpu_src", "end_copy",    "end_image",  "end_target",   "end_query",    "end_xfb",      "src_barriers",
+        "src_clean", "src_unknown",   "rel_depth",       "win_outputs",  "handoffs",     "src_walks",    "src_results",
         "tail_ungated",  "tail_partial",    "tail_lost"};
     if (!size) return 0;
     if (!frames) frames = 1;
@@ -895,7 +897,7 @@ size_t perf_copies_line(PerfCopies* c, uint32_t frames, char* out, size_t size) 
     if (!size) return 0;
     const double f = frames ? frames : 1;
     size_t at = putf(out, size, 0, "perf-copies: frames=%u (a frame: ops/pass ends/KB, ends other/gpu_src/copy/"
-                     "image/target/query, reads reuse/several/part/align/submit/old/changed)", frames ? frames : 1);
+                     "image/target/query/xfb, reads reuse/several/part/align/submit/old/changed)", frames ? frames : 1);
     /* first, so a line cut at its size keeps them */
     at = putf(out, size, at, " lost=%llu nodraw=%.1f elsewhere=%llu", (unsigned long long)c->lost, c->nodraw / f,
               (unsigned long long)__atomic_exchange_n(&c->elsewhere, 0, __ATOMIC_RELAXED));
@@ -1005,6 +1007,41 @@ size_t perf_writable_line(const PerfCopies* c, uint32_t frames, char* out, size_
     at = putf(out, size, at, " xfb");
     for (int k = 0; k < PXF_N; k++) at = putf(out, size, at, " %s=%.1f", xfbs[k], c->xfb[k] / f);
     at = putf(out, size, at, " xfb_KB=%.1f captured_KB=%.1f", c->xfb_bound / f / 1024, c->xfb_captured / f / 1024);
+    return at < size ? at : size - 1;
+}
+
+/* PERF-DRAW (issue #246): a frame's draws, the six steps and the whole draw (ms a frame and us a draw), rec_push's
+   packets and bytes, the cache probes' hit and miss counts, and kept against drawn draws. Starts the next window. */
+size_t perf_draw_line(PerfTimes* p, uint32_t frames, char* out, size_t size) {
+    static const char* const steps[PD_STEPS] = {"step_kept", "step_frag", "step_bufs",
+                                                "step_xfb",  "step_pipe", "step_record"};
+    if (!size) return 0;
+    const double f = frames ? frames : 1;
+    const double all_us = p->draw_all.draws ? (double)p->draw_all.ns / p->draw_all.draws / 1e3 : 0.0;
+    size_t at = putf(out, size, 0,
+                     "perf-draw: frames=%u (a frame: draws, then ms a frame/us a draw in step_kept:step_frag:step_bufs:"
+                     "step_xfb:step_pipe:step_record:step_draw, packets/packet_KB, tex/view/sampler/prefetch/input "
+                     "hit/miss, kept/drawn)",
+                     frames ? frames : 1);
+    at = putf(out, size, at, " draws=%.1f", (double)p->draw_all.draws / f);
+    for (int i = 0; i < PD_STEPS; i++) {
+        const double us = p->draw_step[i].draws ? (double)p->draw_step[i].ns / p->draw_step[i].draws / 1e3 : 0.0;
+        at = putf(out, size, at, " %s=%.3f/%.1f", steps[i], (double)p->draw_step[i].ns / f / 1e6, us);
+    }
+    at = putf(out, size, at, " step_draw=%.3f/%.1f", (double)p->draw_all.ns / f / 1e6, all_us);
+    at = putf(out, size, at, " packets=%.1f packet_KB=%.1f", (double)p->draw_packets / f,
+              (double)p->draw_packet_bytes / f / 1024);
+    at = putf(out, size, at, " tex=%.1f/%.1f view=%.1f/%.1f sampler=%.1f/%.1f prefetch=%.1f/%.1f input=%.1f/%.1f",
+              (double)p->tex_hit / f, (double)p->tex_miss / f, (double)p->view_hit / f, (double)p->view_miss / f,
+              (double)p->sampler_hit / f, (double)p->sampler_miss / f, (double)p->prefetch_hit / f,
+              (double)p->prefetch_miss / f, (double)p->input_hit / f, (double)p->input_miss / f);
+    at = putf(out, size, at, " kept=%.1f drawn=%.1f", (double)p->kept_draws / f, (double)p->drawn_draws / f);
+    memset(p->draw_step, 0, sizeof p->draw_step);
+    p->draw_all = (PerfDrawStep){0};
+    p->draw_packets = p->draw_packet_bytes = 0;
+    p->tex_hit = p->tex_miss = p->view_hit = p->view_miss = 0;
+    p->sampler_hit = p->sampler_miss = p->prefetch_hit = p->prefetch_miss = 0;
+    p->input_hit = p->input_miss = p->kept_draws = p->drawn_draws = 0;
     return at < size ? at : size - 1;
 }
 

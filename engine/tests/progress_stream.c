@@ -4,6 +4,7 @@
    a long message, the exit line's modes and the game_code field */
 #include "common/utilities/progress.h"
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,9 @@ int main(void) {
     assert(!snx_progress_is_option("--prog"));
     assert(!snx_progress_is_option("-progress=jsonl"));
     assert(!snx_progress_is_option(NULL));
+    /* the text of a child redirect or restore failure: the fixed reason when the dup2 set no errno, else strerror */
+    assert(!strcmp(snx_progress_child_error_text(SNX_PROGRESS_NO_ERRNO), "the system gave no error code"));
+    assert(!strcmp(snx_progress_child_error_text(EBADF), strerror(EBADF)));
     /* start, progress, done and error, with a quote, a backslash, a newline and byte 0x01 escaped */
     out = attach(SNX_PROGRESS_JSONL);
     snx_progress_stage(SNX_PROGRESS_STAGE_INPUT);
