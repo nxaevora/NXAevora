@@ -17,8 +17,9 @@ static void push_pos(float x, float y) {
 }
 
 /* the windows see no mouse while the mouse look holds the cursor, and the cursor's place once it is let go, if the
-   cursor is over the window: else SDL has no place for it, and its last one would show the menu bar. The Controller
-   mode gives the windows a place only in a menu with no gamepad player slot: else the pointer is for display only */
+   cursor is over the window: else SDL has no place for it, and a stale position would leave a stale hover on a window
+   there; the debug windows show only by g_settings.imgui and no menu. The Controller mode gives the windows a place
+   only in a menu with no gamepad player slot: else the pointer is for display only */
 static void follow_capture(int captured, float density) {
     float x, y;
     if (captured == g_was_captured) return;
@@ -78,8 +79,8 @@ static int key_event(const SDL_Event* e, ImguiWants w) {
     return down && w.keyboard;
 }
 
-/* the old menu or the loading screen has the controls: the windows get the ends of what they began (a release, a lost
-   focus) and nothing new */
+/* the loading screen has the controls: the windows get the ends of what they began (a release, a lost focus) and
+   nothing new */
 static void pass_ends(const SDL_Event* e) {
     ImguiWants none = {0};
     switch (e->type) {

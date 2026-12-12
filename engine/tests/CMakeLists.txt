@@ -981,14 +981,14 @@ add_executable(snx-test-vpad vpad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platfo
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-vpad 11)
 target_link_libraries(snx-test-vpad PRIVATE scarletnx-common m)
-target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
+target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # the generated snx_settings.h
 add_test(NAME vpad COMMAND snx-test-vpad)
 
 add_executable(snx-test-hud hud.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/hud.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
 snx_test_target(snx-test-hud 11)
 target_link_libraries(snx-test-hud PRIVATE scarletnx-common m)
-target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
+target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME hud COMMAND snx-test-hud)
 
 add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
@@ -996,7 +996,7 @@ add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/plat
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-stats 11)
 target_link_libraries(snx-test-stats PRIVATE scarletnx-common m)
-target_include_directories(snx-test-stats PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
+target_include_directories(snx-test-stats PRIVATE "${PROJECT_BINARY_DIR}/generated") # the generated snx_settings.h
 add_test(NAME stats COMMAND snx-test-stats)
 
 add_executable(snx-test-ini-deprecated ini_deprecated.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
@@ -1013,7 +1013,7 @@ add_executable(snx-test-gamepad gamepad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-gamepad 11)
 target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl m)
-target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
+target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # the generated snx_settings.h
 add_test(NAME gamepad COMMAND snx-test-gamepad)
 
 add_executable(snx-test-fatal-screen fatal_screen.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/fatal_screen.c")

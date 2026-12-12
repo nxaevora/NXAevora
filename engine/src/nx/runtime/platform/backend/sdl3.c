@@ -463,8 +463,9 @@ void keyboard_map_set(const IniOpt* o, const char* v) {
     g_keybind_ready = 1;
 }
 
-/* ---- what the Settings window changes (backend.h). The window runs on the renderer's thread. A change waits here under
-   ui_lock, and the main thread applies it in video_poll, where the input code that reads the settings runs ---- */
+/* ---- what the engine menu's settings pages change (backend.h). The menu runs on the renderer's thread. A change
+   waits here under ui_lock, and the main thread applies it in video_poll, where the input code that reads the settings
+   runs ---- */
 enum { CHANGES_MAX = 16, CHANGE_KEY_MAX = 64, CHANGE_VALUE_MAX = 64 };
 typedef struct {
     char key[CHANGE_KEY_MAX];
@@ -493,8 +494,9 @@ void backend_setting_request(const char* key, const char* value) {
     if (!room) LOG("settings: too many changes at once, %.40s is not changed\n", key);
 }
 
-/* ---- the key bindings of the window: it edits keyboard_map's text. g_keybind belongs to the main thread, so a new text
-   waits in g_keybind_next, and the view shows it until keybind_apply has made it the text in use ---- */
+/* ---- the key bindings of the engine menu: its Keyboard page edits keyboard_map's text. g_keybind belongs to the
+   main thread, so a new text waits in g_keybind_next, and the view shows it until keybind_apply has made it the text
+   in use ---- */
 _Static_assert(KEYBIND_BUTTON_COUNT == BACKEND_KEYBIND_COUNT, "the view lists every button");
 static char g_keybind_next[sizeof g_settings.keyboard_map];
 static int g_keybind_pending; /* g_keybind_next waits to be applied */
@@ -549,8 +551,9 @@ static void keybind_apply(const char* text) {
     ui_unlock();
 }
 
-/* ---- the gamepad button map of the window: it edits gamepad_map's text. The map in use belongs to the main thread, so a
-   new map waits in g_padmap_next, and the view shows it until padmap_apply has made it the one in use ---- */
+/* ---- the gamepad button map of the engine menu: its Controllers page edits gamepad_map's text. The map in use belongs
+   to the main thread, so a new map waits in g_padmap_next, and the view shows it until padmap_apply has made it the one
+   in use ---- */
 static SnxPadMap g_padmap_next;
 static int g_padmap_pending; /* g_padmap_next waits to be applied */
 

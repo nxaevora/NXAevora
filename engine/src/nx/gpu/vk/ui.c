@@ -10,7 +10,7 @@
 
 static VkPipelineLayout g_layout;
 static VkPipeline g_pipe;
-static VkFormat g_pipe_format;
+static VkFormat g_pipe_format = VK_FORMAT_UNDEFINED;
 static VkImage g_sc_img[VK_SC_MAX];
 static VkImageView g_sc_view[VK_SC_MAX];
 
@@ -56,7 +56,7 @@ static int pipeline_make(VkFormat format) {
                                         .pDynamicState = &ds};
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     int ok;
-    if (g_pipe && g_pipe_format == format) return 1;
+    if (g_pipe_format == format) return g_pipe != VK_NULL_HANDLE;
     if (!g_layout && !VK_OK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &g_layout))) {
         g_layout = VK_NULL_HANDLE;
         return 0;

@@ -251,8 +251,8 @@ size_t ini_list_text(const IniSection* sections, int count, char* out, size_t si
     return l.at;
 }
 
-/* what became of each: the rewritten file keeps them under [Deprecated] with it, and a run names them, for the player
-   to delete (the launcher's Settings > App > Clean Old Settings does it) */
+/* what became of each: the rewritten file keeps them under [Deprecated] with it, and a run names them; a future
+   launcher feature (phase 11) will delete them */
 static const struct {
     const char *key, *now;
 } INI_DEPRECATED[] = {{"audio_device", "playback follows the system's default"},
@@ -295,8 +295,8 @@ const char* ini_deprecated(const char* k) {
 }
 void ini_deprecated_head(FILE* f) {
     fprintf(f,
-            "\n[Deprecated]\n; keys an older version used, which do nothing now (docs/DEPRECATIONS.md): delete them, "
-            "or use Settings > App >\n;   Clean Old Settings in the launcher\n");
+            "\n[Deprecated]\n; keys an older version used, which do nothing now (docs/DEPRECATIONS.md): delete them "
+            "by hand\n");
 }
 void ini_deprecated_key(FILE* f, const char* key, const char* value) {
     fprintf(f, "; %s: %s\n%s=%s\n", key, ini_deprecated(key), key, value);
@@ -310,8 +310,7 @@ int ini_deprecated_note(char* out, size_t size, const char* path, const char* co
     for (i = 0; i < n && at < size; i++) at += (size_t)snprintf(out + at, size - at, "%s%s", i ? ", " : "", keys[i]);
     if (at < size)
         snprintf(out + at, size - at,
-                 "), under [Deprecated]: delete %s, or use Settings > App > Clean Old Settings in "
-                 "the launcher",
+                 "), under [Deprecated]: delete %s by hand",
                  n > 1 ? "them" : "it");
     return 1;
 }

@@ -53,7 +53,8 @@ static void usage(void) {
         "  --controls=0|1         The on-screen controls: hidden or shown\n"
         "  --KEY=VALUE            Any setting of the game's .ini, for this run\n"
         "  --settings[=recompile] List the settings, tab-separated");
-    puts("  --game=DIR             Play the recompiled game in DIR (recompiled/<title ID>)");
+    puts("  --game=PATH            Play the recompiled game that PATH names: its program, or its folder\n"
+         "                         (recompiled/<title ID>)");
     puts("  -O LEVEL               The recompile's optimization: 0, 1, 2, 3, s or z (default: 2); a game made\n"
          "                         already keeps its code until -r");
     puts("  --outdir DIR           Where the game's folder goes (default: recompiled/)\n"

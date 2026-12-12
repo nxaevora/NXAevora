@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The runtime's dialogs over the game in the theme's look (src/gui, the YoRHa theme): the stopped game's panel, drawn
+/* The runtime's dialogs over the game in the YoRHa theme's look: the stopped game's panel, drawn
    by the renderer as quads (ui.h), the state of the software keyboard's box, and the toast's state, which the engine
    ImGui snackbar draws (gpu/vk/toast_view.cpp). The in-game menu is the engine menu (gpu/vk/engine_menu.h) */
 #ifndef SNX_OVERLAY_H
