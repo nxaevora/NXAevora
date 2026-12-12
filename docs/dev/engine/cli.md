@@ -23,13 +23,13 @@ The user guide of the commands is [USAGE.md](../../../engine/docs/USAGE.md). Thi
 
 The entry point in `engine/src/nx/runtime/entry.c` calls the translation first. Then it opens the progress stage of the command, and it runs the `--mcp` mode when the first argument is `--mcp`. The driver `snx_driver` in `engine/src/nx/runtime/driver/driver.c` comes next, and the game's own start `snx_main` runs last.
 
-`--help` prints the usage of a command to stdout and exits 0. It must come alone. With any other argument, the command prints a message and exits 2. The `settings`, `logs` and `cache` commands check this rule as well. The `run` command prints its usage when its first option is `--help`, and it does not refuse any other argument that follows (see [Limits and open points](#limits-and-open-points)).
+`--help` prints the usage of a command to stdout and exits 0. It must come alone. With any other argument, the command prints a message that names the word and exits 2. The `run`, `settings`, `logs` and `cache` commands check this rule as well. So `run --help` prints the usage and exits 0, and `run --help extra` is exit 2 with a message that names `extra`.
 
 ## The commands
 
 ### recompile
 
-`recompile INPUT [OPTIONS] [--KEY=VALUE]` recompiles a game from its decrypted folder, or an NRO, and does not play it. It is the old form `-r`. Its options are these.
+`recompile INPUT [OPTIONS]` recompiles a game from its decrypted folder, or an NRO, and does not play it. It is the old form `-r`. Its options are these.
 
 - `--name NAME` sets the output name. By default it is the title ID, or the name of the NPDM or the input.
 - `--outdir DIR` sets the folder of the game. By default it is `recompiled/`.
@@ -46,7 +46,7 @@ The entry point in `engine/src/nx/runtime/entry.c` calls the translation first. 
 - `-q` or `--quiet` suppresses the progress.
 - `--progress=jsonl` writes the progress stream, as described in [The progress stream](#the-progress-stream).
 
-`--KEY=VALUE` sets a recompile setting for the run. The settings are `opt`, `aot_threads`, `unit_cache_gb` and `llvm_pass_<pass>=0`. `recompile --help` shows the recompile options.
+`--KEY=VALUE` sets a recompile setting for the run. The settings are `opt`, `aot_threads`, `unit_cache_gb` and `llvm_pass_<pass>=0`. A game setting given as `--KEY=VALUE`, which is any setting of the game's `.ini` that is not listed here, is an unknown option for `recompile` and exit 2 (`engine/src/nx/runtime/driver/recompile.c`). The game's settings go with `run`, as [The overrides](#the-overrides) describes. `recompile --help` shows the recompile options.
 
 ### run
 
@@ -165,17 +165,16 @@ The stages are `input`, `recompile`, `build`, `prepare` (shader preparation), `s
 
 The last line is the exit line, `{"v":1,"event":"exit","code":N}`. A game that ends with a nonzero code gives the `run` stage an error line with `"code":8` and `"game_code":N`, and then the exit line has code 8. A crash of the game writes the error line of the open stage with `"code":6`. The `run` stage is open once the game runs. The exit line with code 6 follows only under the `run` command, where the game child writes the crash error line and the driver writes the exit line. A game started from the bare `--game=PATH` form with `--progress` writes the crash error line and no exit line. A Windows exception that does not pass `crash_filter` writes no crash error line from the game, so the driver's exit line then has code 1.
 
-A child stage that ends by itself with a nonzero code writes its own error line, so the parent writes no second one. After an interrupt of the parent (Ctrl+C), after a signal that ends the child, and after a child that does not start, the parent writes its own error line. An error after a stage has closed gets the name of that stage. A usage error that the command finds while it reads the command line gives exit 2, a message on stderr and no stream line. The stream opens after the option checks and before the first stage. The stream is written by `engine/src/common/utilities/progress.c`.
+A child stage that ends by itself with a nonzero code writes its own error line, so the parent writes no second one. After an interrupt of the parent (Ctrl+C), after a signal that ends the child, and after a child that does not start, the parent writes its own error line. An error after a stage has closed gets the name of that stage. A usage error that the command finds while it reads the command line gives exit 2, a message on stderr and no stream line. The stream opens after the option checks and before the first stage. The stream is written by `engine/src/common/utilities/progress.c`. On the automatic path (`nxaevora-engine GAME ...`), a bare `--progress` with no value is exit 2 with the message `--progress needs a value: --progress=jsonl`. The driver does not read the word as a second input (`engine/src/nx/runtime/driver/driver.c`).
 
 `--progress=jsonl-stage` is internal. The driver gives it to its child stages, which write stage and error lines and no exit line.
 
 ## The tests
 
-The host tests of the commands are in `engine/tests/`. The file `engine/tests/cli_commands.cmake` checks the command dispatch, with the old flags as aliases and a bad argument as exit 2. The file `engine/tests/settings_commands.cmake` checks `settings schema`, `get`, `set` and `check`, and the file `engine/tests/maintenance_commands.cmake` checks `logs export` and `cache clean`. The test `progress_stream` checks the bytes of the progress stream. The file `engine/tests/exit_codes.c` checks the table of the exit codes, and `engine/tests/driver_workflow.c` runs the driver with synthetic children.
+The host tests of the commands are in `engine/tests/`. The file `engine/tests/cli_commands.cmake` checks the command dispatch, with the old flags as aliases, `run --help` with another word, and a bad argument as exit 2. The file `engine/tests/settings_commands.cmake` checks `settings schema`, `get`, `set` and `check`, and the file `engine/tests/maintenance_commands.cmake` checks `logs export` and `cache clean`. The test `progress_stream` checks the bytes of the progress stream. The file `engine/tests/exit_codes.c` checks the table of the exit codes, and `engine/tests/driver_workflow.c` runs the driver with synthetic children.
 
 ## Limits and open points
 
-- The guide says that `--help` comes alone for the settings words, and it says nothing about `run`. The code prints the usage of `run` when its first option is `--help`, and it does not refuse another word with it. The open question is whether `run --help` with another argument should be exit 2.
 - The driver usage says that `--game=DIR` names the folder of the recompiled game, `recompiled/<title ID>`. The check of `--game` in the code takes a program or a folder (`snx_cli_game_require`). The open question is which of the two the usage text should name.
 - The rule of `--KEY=VALUE` with an input named is not checked. The driver code accepts a known setting only when no input is named, and it refuses other `--` options with exit 2. The open question is whether a setting override works with a recompile input in the same command.
 - The stage `link` is defined but not written. The guide and this document say that. It is not checked whether a later version writes it.

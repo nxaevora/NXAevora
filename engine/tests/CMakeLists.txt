@@ -1669,6 +1669,11 @@ if(NOT SNX_TOOLS_ONLY)
     snx_test_target(snx-test-pl-fonts 23)
     snx_service_swipc(snx-test-pl-fonts hle/services/pl.swipc)
     add_test(NAME pl_fonts COMMAND snx-test-pl-fonts)
+    # the engine menu's fonts: a data folder file first, else the compiled-in copy (cmake/menu_fonts.cmake)
+    add_executable(snx-test-menu-fonts menu_fonts.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/menu_fonts.c"
+        "${SNX_MENU_FONTS_SOURCE}" "${PROJECT_BINARY_DIR}/generated/shared_fonts.c")
+    snx_test_target(snx-test-menu-fonts 99)
+    add_test(NAME menu_fonts COMMAND snx-test-menu-fonts)
 endif()
 
 # audout and hwopus in a fixture, with FFmpeg's Opus decoder for the hwopus decoders that open. FFmpeg::avcodec comes

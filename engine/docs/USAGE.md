@@ -32,7 +32,7 @@ The first argument selects the command:
 
 | Command | Job | Old form |
 |---|---|---|
-| `recompile <game folder> [options] [--KEY=VALUE]` | Recompile the game. All recompile options stay | `-r` |
+| `recompile <game folder> [options]` | Recompile the game. All recompile options stay | `-r` |
 | `run <game program> [--KEY=VALUE] [-- game arguments]` | Run the game | Play mode (`nxaevora-engine --game=PATH`, no command) |
 | `settings list [--scope=game\|recompile]` | Print the nine-field settings text | `--settings`, `--settings=recompile` |
 | `settings schema` | Print the settings definition as one JSON document on stdout | None |
@@ -42,9 +42,11 @@ The first argument selects the command:
 | `logs export --game=PATH [--out FILE.zip]` | Write one zip with the game's diagnostic files | None |
 | `cache clean --game=PATH [--shaders] [--code] [--units]` | Delete the game's caches | None |
 
-`recompile --help` shows the recompile options. `run --help`, `settings --help` and `settings <command> --help` show
+`recompile` takes only its own settings as `--KEY=VALUE`. A game setting given that way is an unknown option and
+exit 2. Game settings go with `run` or with the play mode. `recompile --help` shows the recompile options.
+`run --help`, `settings --help` and `settings <command> --help` show
 the command's usage. `logs --help`, `logs export --help`, `cache --help` and `cache clean --help` show the command's
-usage too. `--help` comes alone: any other argument with it is exit 2, for all five settings words. `logs` and `cache`
+usage too. `--help` comes alone: any other argument with it is exit 2, for `run` and for all five settings words. `logs` and `cache`
 with no command, an unknown command, an unknown option or a missing `--game=` are exit 2, and they write and delete
 nothing. All four commands that take `--game` refuse a path that is not there with exit 3.
 
@@ -386,7 +388,8 @@ second one. After an interrupt of the parent (Ctrl+C), after a signal ends the c
 start, the parent writes its own error line. An error after a stage has closed gets that stage's name: the stage of
 the parent's next work, which is the stage that the child writes its start and done lines for. A test reads the
 stream of a recompile. A usage error that the command finds while it reads the command line gives exit 2, a message
-on stderr and no stream line: the stream opens after the option checks and before the first stage.
+on stderr and no stream line: the stream opens after the option checks and before the first stage. On the automatic path (`nxaevora-engine GAME ...`), a bare `--progress` with no value is
+also exit 2. The [progress stream](../../docs/dev/engine/cli.md#the-progress-stream) section gives its message.
 
 `--progress=jsonl-stage` is internal: the driver gives it to its child stages, which write stage and error lines and
 no exit line.

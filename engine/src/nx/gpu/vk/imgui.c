@@ -28,6 +28,9 @@ enum { FONT_PX = 18, FONT_PATH_MAX = 1100 };
 static const char LATIN_FONT[] = "fonts/Roboto-Variable.ttf";
 static const char JAPANESE_FONT[] = "fonts/NotoSansJP-Regular.otf";
 static const char ICON_FONT[] = "fonts/MaterialSymbolsRounded-Subset.ttf";
+/* the copies compiled into the program (cmake/menu_fonts.cmake and cmake/shared_fonts.cmake) */
+extern const unsigned char snx_font_latin[], snx_font_japanese[], snx_font_icons[];
+extern const size_t snx_font_latin_size, snx_font_japanese_size, snx_font_icons_size;
 
 static u64 g_last_ns;
 /* the box's texts are the sizes that ImguiKeyboard holds */
@@ -60,6 +63,12 @@ static int font_path(char* out, const char* name) {
     return 1;
 }
 
+/* one menu font's source: the data folder's file first, else the compiled-in copy (menu_fonts.c) */
+static ImguiGlueFont menu_font(char* path, const char* name, const unsigned char* data, size_t size) {
+    int have = font_path(path, name);
+    return snx_menu_font_source(path, have, data, size);
+}
+
 /* the rendering device's UUID, asked once: NVML names the same GPU with it */
 static const unsigned char* gpu_uuid(void) {
     static unsigned char uuid[VK_UUID_SIZE];
@@ -76,7 +85,7 @@ static const unsigned char* gpu_uuid(void) {
 
 static int ready(void) {
     char latin[FONT_PATH_MAX], japanese[FONT_PATH_MAX], icons[FONT_PATH_MAX];
-    int have_latin, have_jp, have_icons;
+    ImguiGlueFont latin_font, japanese_font, icon_font;
     ImguiGlueInit in;
     if (!g_hook_set) { /* the hook is the same for the whole run: set once, before the first window frame */
         overlay_keyboard_external_set(windows_running);
@@ -87,9 +96,9 @@ static int ready(void) {
         imgui_input_running_set(1);
         return 1;
     }
-    have_latin = font_path(latin, LATIN_FONT);
-    have_jp = have_latin && font_path(japanese, JAPANESE_FONT);
-    have_icons = have_latin && font_path(icons, ICON_FONT);
+    latin_font = menu_font(latin, LATIN_FONT, snx_font_latin, snx_font_latin_size);
+    japanese_font = menu_font(japanese, JAPANESE_FONT, snx_font_japanese, snx_font_japanese_size);
+    icon_font = menu_font(icons, ICON_FONT, snx_font_icons, snx_font_icons_size);
     in = (ImguiGlueInit){.instance = g_vk.instance,
                          .phys = g_vk.phys,
                          .dev = g_vk.dev,
@@ -97,12 +106,13 @@ static int ready(void) {
                          .queue = g_vk.gfx,
                          .image_count = g_vk.sc_count > VK_FRAMES ? g_vk.sc_count : VK_FRAMES,
                          .format = g_vk.sc_format,
-                         .latin_font = have_latin ? latin : NULL,
-                         .japanese_font = have_jp ? japanese : NULL,
-                         .icon_font = have_icons ? icons : NULL,
+                         .latin_font = latin_font,
+                         .japanese_font = japanese_font,
+                         .icon_font = icon_font,
                          .font_px = FONT_PX};
-    if (!have_latin) LOG("imgui: %s is missing in the data folder, the built-in font is used\n", LATIN_FONT);
-    else if (!have_icons) LOG("imgui: %s is missing in the data folder, the icons use the text font\n", ICON_FONT);
+    if (latin_font.path == NULL && latin_font.data == NULL) LOG("imgui: no Latin font, the built-in font is used\n");
+    else if (icon_font.path == NULL && icon_font.data == NULL)
+        LOG("imgui: no icon font, the text font is used\n");
     g_failed = !imgui_glue_init(&in);
     if (g_failed) LOG("imgui: the Vulkan backend did not start\n");
     imgui_input_running_set(!g_failed);

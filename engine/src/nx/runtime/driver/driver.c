@@ -619,6 +619,10 @@ int snx_driver(int argc, char** argv) {
             }
             if (plays) setting[settings++] = rest[i]; /* both for one both take (slp_vectorizer) */
             ++taken;
+        } else if (snx_progress_is_option(rest[i])) { /* no value: its own error, not a second input */
+            snx_error("--progress needs a value: --progress=jsonl");
+            result = SNX_EXIT_USAGE;
+            goto done;
         } else
             rest[i - taken] = rest[i];
     n -= taken;
