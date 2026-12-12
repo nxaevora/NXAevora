@@ -72,7 +72,7 @@ static void worker(Queue* q) {
         start = snx_seconds();
         rc = pool->compile(pool->context, i, error, sizeof(error));
         seconds = snx_seconds() - start;
-        label = rc ? NULL : pool->label(pool->context, i);
+        label = (rc || !pool->label) ? NULL : pool->label(pool->context, i);
         lock(q);
         ++q->done;
         if (rc && !q->failed) {
@@ -113,7 +113,7 @@ int snx_unit_pool_run(const SnxUnitPool* pool, char* error, size_t error_size) {
 #ifdef _WIN32
     InitializeCriticalSection(&q.lock);
 #else
-    if (pthread_mutex_init(&q.lock, NULL)) { snprintf(error, error_size, "LLVM backend: cannot initialise worker mutex"); return -1; }
+    if (pthread_mutex_init(&q.lock, NULL)) { snprintf(error, error_size, "cannot initialise worker mutex"); return -1; }
 #endif
     if (jobs > pool->count) jobs = (unsigned)pool->count;
     if (jobs < 1) jobs = 1;
