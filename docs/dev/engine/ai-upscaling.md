@@ -201,8 +201,8 @@ submission has completed, are released after the frames in flight. Once a submis
 (which sets the same mark), nothing is destroyed until the end of the session. Each frame has one fate in the counts: the first fate reported for it.
 A frame is counted in one window, together with its decision.
 
-The adapter `gpu/vk/upscaler_fsr.cpp` is for Windows only. It needs `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` beside the
-program. The user supplies both files, and they are never in this repository. The API headers are in `third_party/FidelityFX-SDK`. The adapter takes
+The adapter `gpu/vk/upscaler_fsr.cpp` is for Windows only. It loads `amd_fidelityfx_loader_vk.dll` by its full path from beside the
+program, and it needs `amd_fidelityfx_upscaler_vk.dll` beside the program too. The user supplies both files, and they are never in this repository. The API headers are in `third_party/FidelityFX-SDK`. The adapter takes
 the newest 3.1 line that the library holds, and it logs what it asked for and what it runs.
 
 ### Below native size

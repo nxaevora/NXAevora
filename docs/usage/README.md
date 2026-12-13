@@ -14,4 +14,5 @@ The guides are in this order.
 - `input-and-controllers.md` (planned): the player plays with a keyboard, a mouse or a controller.
 - `graphics-and-performance.md` (planned): the player sets the picture, the resolution, the frame rate and the overlay.
 - [dlss.md](dlss.md): the player turns on NVIDIA DLSS and chooses its model preset.
+- [fsr-and-xess.md](fsr-and-xess.md): the player turns on AMD FSR or Intel XeSS and gets their library files.
 - `saves-cheats-and-reports.md` (planned): the player saves a state, uses a cheat and sends a report.

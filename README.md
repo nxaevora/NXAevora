@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-<a href="ROADMAP.md"><strong>ROADMAP</strong></a> · <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> · <a href="#recompile-and-run"><strong>How to Recompile (EXPERIMENTAL)</strong></a>
+<a href="ROADMAP.md"><strong>ROADMAP</strong></a> · <a href="docs/dev/engine/overview.md"><strong>Engine Specifications</strong></a> · <a href="#recompile-and-run"><strong>How to Recompile</strong></a> · <a href="docs/usage/README.md"><strong>Player Guides</strong></a>
 </p>
 
 NXAevora is a project aimed at running Pokémon Legends: Arceus fully natively.<br>
@@ -41,11 +41,9 @@ If you would like to contribute, please read the [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Status
 
-NXAevora is currently in alpha and is not yet suitable for general use.
+NXAevora is currently in alpha. We may release a nightly build of the Engine soon, but since it doesn't include the launcher yet, you will need to recompile it manually via the NXAevora Engine CLI.
 
 Azunel, the project owner and one of its main developers, is currently developing the native path, creating the launcher, and refactoring the code, while colardocookie is implementing patches related to improving game quality (such as accurate dynamic FPS, and temporal anti-aliasing and AI upscaling built on the game's motion vectors).
-
-Windows x64 is currently the primary development target, with Linux x64 and MacOS development planned for the beta stage or later. Android and iOS are not being considered and will not be included in the future roadmap.
 
 ## Features
 
@@ -72,9 +70,7 @@ Windows x64 is currently the primary development target, with Linux x64 and MacO
 
 ### Planned features
 
-・Implementation of Screen-Space Global Illumination (SSGI)
-
-・Implementation of contact shadows
+・Implementation of the Better Lighting System (BLS)
 
 ・Support for ray-tracing features, including ray-traced shadows, RTGI, and RTAO
 
@@ -89,6 +85,8 @@ Windows x64 is currently the primary development target, with Linux x64 and MacO
 ・Enhanced bloom
 
 ・HDR10 support
+
+・Linux x64 and MacOS support
 
 <br>The list of the changes in the runtime is in [docs/build/runtime-changes.md](docs/build/runtime-changes.md). 
 
@@ -172,6 +170,8 @@ You must own the game to use NXAevora. The files that you make with it, such as 
 game and are for your own use. Do not distribute them.
 
 NXAevora does not include or distribute the NVIDIA DLSS SDK or any NVIDIA file. You build the optional DLSS module yourself, and you get `nvngx_dlss.dll` from NVIDIA under NVIDIA's own licence. The licence question of the project is open, in issue #120.
+
+NXAevora does not include or distribute the FidelityFX or XeSS runtime DLLs. You get them from AMD and Intel under their licences.
 
 ## License
 

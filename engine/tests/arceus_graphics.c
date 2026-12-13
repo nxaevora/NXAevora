@@ -138,6 +138,104 @@ int main(void) {
         assert(snx_module_path_text(SNX_MODULE_PATH_NO_FOLDER) != NULL);
     }
 
+    /* The general path rule: any file name beside the program, with either separator */
+    {
+        char path[256];
+        assert(snx_module_beside_path("C:\\a\\b\\prog.exe", "snx_upscaler_dlss.dll", path, sizeof path) ==
+               SNX_MODULE_PATH_OK);
+        assert(equals(path, "C:\\a\\b\\snx_upscaler_dlss.dll"));
+        assert(snx_module_beside_path("/a/b/prog", "snx_upscaler_dlss.dll", path, sizeof path) ==
+               SNX_MODULE_PATH_OK);
+        assert(equals(path, "/a/b/snx_upscaler_dlss.dll"));
+        assert(snx_module_beside_path("C:\\a\\b\\prog.exe", "libxess.dll", path, sizeof path) ==
+               SNX_MODULE_PATH_OK);
+        assert(equals(path, "C:\\a\\b\\libxess.dll"));
+        assert(snx_module_beside_path("/a/b/prog", "libxess.dll", path, sizeof path) == SNX_MODULE_PATH_OK);
+        assert(equals(path, "/a/b/libxess.dll"));
+        assert(snx_module_beside_path("prog", "snx_upscaler_dlss.dll", path, sizeof path) ==
+               SNX_MODULE_PATH_NO_FOLDER && path[0] == 0);
+        assert(snx_module_beside_path("prog", "libxess.dll", path, sizeof path) == SNX_MODULE_PATH_NO_FOLDER &&
+               path[0] == 0);
+        assert(snx_module_beside_path("C:\\a\\b\\prog.exe", "snx_upscaler_dlss.dll", path, 8) ==
+               SNX_MODULE_PATH_TOO_LONG && path[0] == 0);
+        assert(snx_module_beside_path("/a/b/prog", "libxess.dll", path, 8) == SNX_MODULE_PATH_TOO_LONG &&
+               path[0] == 0);
+        assert(snx_module_beside_path("/a/b/prog", NULL, path, sizeof path) == SNX_MODULE_PATH_NO_FILE &&
+               path[0] == 0);
+        assert(snx_module_beside_path("/a/b/prog", "", path, sizeof path) == SNX_MODULE_PATH_NO_FILE &&
+               path[0] == 0);
+        assert(snx_module_beside_path("/a/b/prog", "libxess.dll", NULL, sizeof path) == SNX_MODULE_PATH_TOO_LONG);
+        assert(snx_module_beside_path("/a/b/prog", "libxess.dll", path, 0) == SNX_MODULE_PATH_TOO_LONG);
+        /* the exact fit: the folder "/a/b/" and "libxess.dll" and the end mark take 17 bytes */
+        {
+            char fit[32];
+            const size_t need = sizeof "/a/b/" - 1 + sizeof "libxess.dll" - 1 + 1;
+            assert(need == 17);
+            assert(snx_module_beside_path("/a/b/prog", "libxess.dll", fit, need) == SNX_MODULE_PATH_OK);
+            assert(equals(fit, "/a/b/libxess.dll"));
+            assert(snx_module_beside_path("/a/b/prog", "libxess.dll", fit, need - 1) ==
+                   SNX_MODULE_PATH_TOO_LONG && fit[0] == 0);
+        }
+    }
+
+    /* The Upscaler row's reason text: each missing file, in the order DLSS, FSR, XeSS */
+    {
+        char reason[160];
+        static const char none[] = "";
+        static const char fsr[] = "needs amd_fidelityfx_loader_vk.dll (FSR) beside the program";
+        static const char xess[] = "needs libxess.dll (XeSS) beside the program";
+        static const char fsr_xess[] =
+            "needs amd_fidelityfx_loader_vk.dll (FSR), libxess.dll (XeSS) beside the program";
+#ifdef _WIN32
+        static const char dlss[] = "needs snx_upscaler_dlss.dll (DLSS) beside the program";
+        static const char dlss_fsr[] =
+            "needs snx_upscaler_dlss.dll (DLSS), amd_fidelityfx_loader_vk.dll (FSR) beside the program";
+        static const char dlss_xess[] =
+            "needs snx_upscaler_dlss.dll (DLSS), libxess.dll (XeSS) beside the program";
+        static const char all[] = "needs snx_upscaler_dlss.dll (DLSS), amd_fidelityfx_loader_vk.dll (FSR), "
+                                  "libxess.dll (XeSS) beside the program";
+#else
+        static const char dlss[] = "needs snx_upscaler_dlss.so (DLSS) beside the program";
+        static const char dlss_fsr[] =
+            "needs snx_upscaler_dlss.so (DLSS), amd_fidelityfx_loader_vk.dll (FSR) beside the program";
+        static const char dlss_xess[] =
+            "needs snx_upscaler_dlss.so (DLSS), libxess.dll (XeSS) beside the program";
+        static const char all[] = "needs snx_upscaler_dlss.so (DLSS), amd_fidelityfx_loader_vk.dll (FSR), "
+                                  "libxess.dll (XeSS) beside the program";
+#endif
+        assert(snx_module_missing_text(0, 0, 0, reason, sizeof reason) == 0);
+        assert(equals(reason, none));
+        assert(snx_module_missing_text(1, 0, 0, reason, sizeof reason) == sizeof dlss - 1);
+        assert(equals(reason, dlss));
+        assert(snx_module_missing_text(0, 1, 0, reason, sizeof reason) == sizeof fsr - 1);
+        assert(equals(reason, fsr));
+        assert(snx_module_missing_text(0, 0, 1, reason, sizeof reason) == sizeof xess - 1);
+        assert(equals(reason, xess));
+        assert(snx_module_missing_text(1, 1, 0, reason, sizeof reason) == sizeof dlss_fsr - 1);
+        assert(equals(reason, dlss_fsr));
+        assert(snx_module_missing_text(0, 1, 1, reason, sizeof reason) == sizeof fsr_xess - 1);
+        assert(equals(reason, fsr_xess));
+        assert(snx_module_missing_text(1, 0, 1, reason, sizeof reason) == sizeof dlss_xess - 1);
+        assert(equals(reason, dlss_xess));
+        assert(snx_module_missing_text(1, 1, 1, reason, sizeof reason) == sizeof all - 1);
+        assert(equals(reason, all));
+        assert(snx_module_missing_text(1, 0, 0, NULL, 0) == sizeof dlss - 1);
+        char zero[4];
+        memset(zero, 0x7F, sizeof zero);
+        assert(snx_module_missing_text(1, 0, 0, zero, 0) == sizeof dlss - 1);
+        for (int i = 0; i < (int)sizeof zero; ++i) assert(zero[i] == 0x7F);
+        char one[4];
+        memset(one, 0x7F, sizeof one);
+        assert(snx_module_missing_text(1, 0, 0, one, 1) == sizeof dlss - 1);
+        assert(one[0] == 0);
+        for (int i = 1; i < (int)sizeof one; ++i) assert(one[i] == 0x7F);
+        char small[16];
+        memset(small, 0x7F, sizeof small);
+        assert(snx_module_missing_text(1, 0, 0, small, 8) == sizeof dlss - 1);
+        assert(equals(small, "needs s"));
+        for (int i = 8; i < (int)sizeof small; ++i) assert(small[i] == 0x7F);
+    }
+
     /* The Upscaling quality row's scale: Native and the unavailable Ultra Performance have none */
     assert(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_NATIVE) == NULL);
     assert(equals(arceus_graphics_scene_scale(ARCEUS_UPSCALING_QUALITY_QUALITY), "2/3"));

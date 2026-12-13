@@ -11,6 +11,7 @@
 #include <new>
 #include "xess/xess_vk.h"
 #include "nx/gpu/vk/upscaler.h"
+#include "nx/gpu/vk/upscaler_module.h"
 #include "nx/gpu/vk/upscaler_modes.h"
 
 extern "C" {
@@ -18,7 +19,7 @@ uint64_t plat_ns(void);
 void logf_(int lvl, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 const SnxUpscalerApi* snx_upscaler_xess(void);
 }
-#define XESS_LIBRARY "libxess.dll"
+#define XESS_LIBRARY SNX_MODULE_XESS_FILE
 #define XESS_MUTABLE "VK_EXT_mutable_descriptor_type"
 
 namespace {
