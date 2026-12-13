@@ -206,8 +206,33 @@ constexpr const char* kMousePageName = "Mouse";
 constexpr const char* kControllersPageName = "Controllers";
 constexpr const char* kRestartSupporting = "Saved. Applies after a restart.";
 constexpr const char* kDlssModuleReason = "needs " SNX_MODULE_DLSS_FILE " beside the program";
+constexpr size_t kUpscalerReasonSize = 160;
 constexpr const char* kTextOnlySupporting = "Edit it in the .ini file";
 constexpr double kPresetEpsilon = 1e-6;
+
+// FSR and XeSS are built on Windows only (engine/src/nx/CMakeLists.txt, upscaler_host.c): elsewhere they have no
+// library, so their files are not tested or named and their values stay grey.
+static constexpr bool UpscalerBuilt(int upscaler) {
+#ifdef _WIN32
+    (void)upscaler;
+    return true;
+#else
+    return upscaler != ARCEUS_UPSCALER_FSR && upscaler != ARCEUS_UPSCALER_XESS;
+#endif
+}
+
+// The library file of each upscaler that loads one, for the Upscaler row's test of the file beside the program.
+struct UpscalerLibraryFile {
+    int value;
+    const char* file;
+};
+constexpr UpscalerLibraryFile kUpscalerLibraryFiles[] = {
+    {ARCEUS_UPSCALER_DLSS, SNX_MODULE_DLSS_FILE},
+    {ARCEUS_UPSCALER_FSR, SNX_MODULE_FSR_FILE},
+    {ARCEUS_UPSCALER_XESS, SNX_MODULE_XESS_FILE},
+};
+constexpr int kUpscalerLibraryCount =
+    static_cast<int>(sizeof kUpscalerLibraryFiles / sizeof kUpscalerLibraryFiles[0]);
 
 // The row limits and right part sizes of the settings pages. The widths are
 // the mockup's, the row count is above every page of the model, and a combo
@@ -590,17 +615,29 @@ void DrawTextFieldRow(const ImguiSettingRow& row, char* text) {
     if (md3::TextField("##value", text, row.text_size)) imgui_settings_set(row.key, text);
 }
 
-// 1 when the DLSS module's file is beside the program. The file is tested once for the session, and it is not
-// loaded.
-bool DlssModuleBesideProgram() {
-    static int present = -1;
-    if (present >= 0) return present != 0;
+// 1 when the upscaler's library file is beside the program. Each answer is tested once for the session, and the
+// file is not loaded.
+bool UpscalerLibraryBesideProgram(int upscaler) {
+    if (!UpscalerBuilt(upscaler)) return false;
+    int slot = -1;
+    for (int i = 0; i < kUpscalerLibraryCount; ++i)
+        if (kUpscalerLibraryFiles[i].value == upscaler) slot = i;
+    if (slot < 0) return true;
+    static int present[kUpscalerLibraryCount];
+    static bool tested[kUpscalerLibraryCount];
+    if (tested[slot]) return present[slot] != 0;
     char* program = snx_executable(nullptr);
     char path[SNX_PATH_SIZE];
-    const int named = snx_module_dlss_path(program, path, sizeof path);
+    const int named = snx_module_beside_path(program, kUpscalerLibraryFiles[slot].file, path, sizeof path);
     free(program);
-    present = named == SNX_MODULE_PATH_OK && snx_is_file(path);
-    return present != 0;
+    present[slot] = named == SNX_MODULE_PATH_OK && snx_is_file(path);
+    tested[slot] = true;
+    return present[slot] != 0;
+}
+
+// 1 when the upscaler's library file is missing from beside the program. A value of another platform is not missing.
+static bool UpscalerLibraryMissing(int upscaler) {
+    return UpscalerBuilt(upscaler) && !UpscalerLibraryBesideProgram(upscaler);
 }
 
 void DrawIntWordsRow(const ImguiSettingRow& row) {
@@ -628,10 +665,10 @@ void DrawIntWordsRow(const ImguiSettingRow& row) {
     }
     for (int i = 0; i < count; ++i) {
         const int value = lo + i * step;
-        const bool dlss = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
-                          value == ARCEUS_UPSCALER_DLSS && !DlssModuleBesideProgram();
+        const bool library_missing = row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
+                                     !UpscalerLibraryBesideProgram(value);
         const bool quality = quality_row && !arceus_graphics_quality_usable(value, render_choice);
-        if (dlss || quality) disabled[disabled_count++] = i;
+        if (library_missing || quality) disabled[disabled_count++] = i;
     }
     int chosen = index;
     if (!md3::Combo("##value", &chosen, items, count, disabled, disabled_count) || chosen == index) return;
@@ -738,7 +775,7 @@ void DrawSettingRow(const ImguiSettingRow& row) {
     const bool locked = (row.flags & IMGUI_SETTING_LOCKED) != 0;
     const bool restart = (row.flags & IMGUI_SETTING_STARTUP) != 0;
     const bool dlss_preset = row.key != nullptr && std::strcmp(row.key, "dlss_preset") == 0;
-    const bool dlss_missing = dlss_preset && !DlssModuleBesideProgram();
+    const bool dlss_missing = dlss_preset && !UpscalerLibraryBesideProgram(ARCEUS_UPSCALER_DLSS);
     const bool custom_field = widget == MENU_WIDGET_COMBO && PresetShowsCustom(row);
     float right_width = 0.0f;
     float right_height = 0.0f;
@@ -765,11 +802,16 @@ void DrawSettingRow(const ImguiSettingRow& row) {
             break;
     }
     if (custom_field) right_height = right_height * 2.0f + ImGui::GetStyle().ItemSpacing.y;
+    char missing_reason[kUpscalerReasonSize];
     const char* supporting = row.help;
     if (row.flags & IMGUI_SETTING_RESTART)
         supporting = kRestartSupporting;
-    else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 && !DlssModuleBesideProgram())
-        supporting = kDlssModuleReason;
+    else if (row.key != nullptr && std::strcmp(row.key, "upscaler") == 0 &&
+             snx_module_missing_text(UpscalerLibraryMissing(ARCEUS_UPSCALER_DLSS),
+                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_FSR),
+                                     UpscalerLibraryMissing(ARCEUS_UPSCALER_XESS), missing_reason,
+                                     sizeof missing_reason))
+        supporting = missing_reason;
     else if (dlss_missing)
         supporting = kDlssModuleReason;
     else if (widget == MENU_WIDGET_TEXT_ONLY)

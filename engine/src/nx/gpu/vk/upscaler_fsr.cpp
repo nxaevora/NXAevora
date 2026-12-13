@@ -13,12 +13,13 @@
 #include "api/include/vk/ffx_api_vk.h"
 #include "upscalers/include/ffx_upscale.h"
 #include "nx/gpu/vk/upscaler.h"
+#include "nx/gpu/vk/upscaler_module.h"
 
 extern "C" {
 void logf_(int lvl, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 const SnxUpscalerApi* snx_upscaler_fsr(void);
 }
-#define FSR_LIBRARY "amd_fidelityfx_loader_vk.dll"
+#define FSR_LIBRARY SNX_MODULE_FSR_FILE
 
 namespace {
 struct Library {

@@ -107,20 +107,13 @@ void* vk_upscaler_library_beside(const char* file, char* tried, size_t tried_siz
     if (tried_size) tried[0] = 0;
 #ifdef _WIN32
     char* program = snx_executable(NULL);
-    const size_t len = strlen(file) + 1;
-    char path[4096];
-    size_t folder = 0;
-    /* the program's own folder: up to its last separator */
-    for (size_t i = 0; program && program[i]; i++)
-        if (program[i] == '/' || program[i] == '\\') folder = i + 1;
-    if (!program || !folder || folder + len > sizeof path) {
-        snprintf(tried, tried_size, "the program's folder is not known");
-        free(program);
+    char path[SNX_PATH_SIZE];
+    const int why = snx_module_beside_path(program, file, path, sizeof path);
+    free(program);
+    if (why != SNX_MODULE_PATH_OK) {
+        snprintf(tried, tried_size, "%s", snx_module_path_text(why));
         return NULL;
     }
-    memcpy(path, program, folder);
-    memcpy(path + folder, file, len);
-    free(program);
     snprintf(tried, tried_size, "%s", path);
     if (!snx_module_full_path(path, 1)) return NULL;
     wchar_t* wide = calloc(32768, sizeof *wide);

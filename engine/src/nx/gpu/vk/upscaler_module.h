@@ -38,6 +38,9 @@ static inline const char* snx_module_text(int why) {
 #else
 #define SNX_MODULE_DLSS_FILE "snx_upscaler_dlss.so"
 #endif
+/* The SDK library files of the FSR and XeSS adapters beside the program; the adapters are Windows only. */
+#define SNX_MODULE_FSR_FILE "amd_fidelityfx_loader_vk.dll"
+#define SNX_MODULE_XESS_FILE "libxess.dll"
 
 /* Where a name is known. fsr and xess are part of the program. dlss is a module, in the self-test and, since DL2, in
    the game. NOT_IN_GAME is kept for a name known to the self-test alone; none is so now. */
@@ -50,36 +53,81 @@ static inline int snx_module_name(const char* name, int selftest) {
     return SNX_MODULE_NAME_UNKNOWN;
 }
 
-/* Why the path of the DLSS module beside the program was not made. */
+/* Why the path of a file beside the program was not made. */
 enum {
     SNX_MODULE_PATH_OK,
     SNX_MODULE_PATH_NO_PROGRAM, /* the program's path is not known */
+    SNX_MODULE_PATH_NO_FILE,    /* the file's name is not known */
     SNX_MODULE_PATH_NO_FOLDER,  /* the program's path has no separator */
     SNX_MODULE_PATH_TOO_LONG    /* the caller's buffer has no room */
 };
 static inline const char* snx_module_path_text(int why) {
     switch (why) {
-        case SNX_MODULE_PATH_OK: return "the module's file is named by its full path";
+        case SNX_MODULE_PATH_OK: return "the file is named by its full path";
         case SNX_MODULE_PATH_NO_PROGRAM: return "the program's path is not known";
+        case SNX_MODULE_PATH_NO_FILE: return "the file's name is not known";
         case SNX_MODULE_PATH_NO_FOLDER: return "the program's path has no folder";
-        default: return "the module's path has no room in the buffer";
+        default: return "the file's path has no room in the buffer";
     }
 }
-/* The full path of the DLSS module's file: the program's folder, up to its last separator, then the file's name.
-   path is empty on a refusal. */
-static inline int snx_module_dlss_path(const char* program, char* path, size_t size) {
+/* The full path of a named file beside the program: the program's folder, up to its last separator, then the
+   file's name. path is empty on a refusal. */
+static inline int snx_module_beside_path(const char* program, const char* file, char* path, size_t size) {
     if (!path || size == 0) return SNX_MODULE_PATH_TOO_LONG;
     path[0] = 0;
     if (!program || !program[0]) return SNX_MODULE_PATH_NO_PROGRAM;
+    if (!file || !file[0]) return SNX_MODULE_PATH_NO_FILE;
     size_t folder = 0;
     for (size_t i = 0; program[i]; i++)
         if (program[i] == '/' || program[i] == '\\') folder = i + 1;
     if (!folder) return SNX_MODULE_PATH_NO_FOLDER;
-    const size_t file = sizeof SNX_MODULE_DLSS_FILE;
-    if (folder + file > size) return SNX_MODULE_PATH_TOO_LONG;
+    const size_t name = strlen(file) + 1;
+    if (folder + name > size) return SNX_MODULE_PATH_TOO_LONG;
     memcpy(path, program, folder);
-    memcpy(path + folder, SNX_MODULE_DLSS_FILE, file);
+    memcpy(path + folder, file, name);
     return SNX_MODULE_PATH_OK;
+}
+/* The full path of the DLSS module's file beside the program. */
+static inline int snx_module_dlss_path(const char* program, char* path, size_t size) {
+    return snx_module_beside_path(program, SNX_MODULE_DLSS_FILE, path, size);
+}
+
+/* Adds text at out[at], never past size bytes, and ends the string when there is room. Returns the length that the
+   text has without its end mark, counted from the start, also when the buffer is too small for it. */
+static inline size_t snx_module_text_add(char* out, size_t size, size_t at, const char* text) {
+    if (!text) return at;
+    for (size_t i = 0; text[i]; i++, at++)
+        if (out && at + 1 < size) out[at] = text[i];
+    if (out && size) out[at < size ? at : size - 1] = 0;
+    return at;
+}
+/* The reason text of the Upscaler row for the missing library files, in the order DLSS, FSR, XeSS. Returns the
+   text's length, 0 when none is missing, and the length that the text needs when the buffer is too small (the text
+   is cut and still ends in the buffer). */
+static inline size_t snx_module_missing_text(int dlss_missing, int fsr_missing, int xess_missing, char* out,
+                                             size_t size) {
+    if (!dlss_missing && !fsr_missing && !xess_missing) {
+        if (out && size) out[0] = 0;
+        return 0;
+    }
+    size_t at = snx_module_text_add(out, size, 0, "needs ");
+    int any = 0;
+    if (dlss_missing) {
+        at = snx_module_text_add(out, size, at, any ? ", " : "");
+        at = snx_module_text_add(out, size, at, SNX_MODULE_DLSS_FILE " (DLSS)");
+        any = 1;
+    }
+    if (fsr_missing) {
+        at = snx_module_text_add(out, size, at, any ? ", " : "");
+        at = snx_module_text_add(out, size, at, SNX_MODULE_FSR_FILE " (FSR)");
+        any = 1;
+    }
+    if (xess_missing) {
+        at = snx_module_text_add(out, size, at, any ? ", " : "");
+        at = snx_module_text_add(out, size, at, SNX_MODULE_XESS_FILE " (XeSS)");
+        any = 1;
+    }
+    return snx_module_text_add(out, size, at, " beside the program");
 }
 
 /* 1 when the path names one file fully, so that loading it searches no folder. On Windows: a drive, a colon and
