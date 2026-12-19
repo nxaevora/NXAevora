@@ -92,11 +92,12 @@ void crash_report(void* host_pc, void* fault, int sig) {
     (void)fault;
     (void)sig;
 }
-void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
+u32 vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
     sz[0] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * 2};
     sz[1] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sets};
     sz[2] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets};
     sz[3] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets};
+    return 4;
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,

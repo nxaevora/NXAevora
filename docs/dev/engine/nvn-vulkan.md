@@ -263,7 +263,7 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
-The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set and `SNX_ARCEUS_XFB_HOLD` are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
+The following performance settings are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
@@ -276,6 +276,23 @@ The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set and `SNX_ARCEUS_XFB_H
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
+| `SNX_ARCEUS_PERF_DYN_UBO` | 3 | Level 1 binds cb6 with a dynamic offset. Level 2 adds cb5 and level 3 adds cb0. Set 0 for static uniform buffers. |
+| `SNX_ARCEUS_PERF_OWN_ARENA` | 1 | Share one device buffer among small, stable guest ranges. Set 0 for dedicated buffers. |
+
+The descriptor cache keeps the buffer, the aligned 4 GiB base and the range. Each bind supplies the low
+32 bits of the offset in set and binding order. A changed offset requires a new bind even when both draws
+reuse the same descriptor set. The compute and temporal passes follow the same layout. If the layout
+would exceed `maxDescriptorSetUniformBuffersDynamic`, the renderer logs a warning and uses static uniforms.
+
+With both defaults, vertex and compute share set 0 with dynamic bindings for cb0, cb5, cb6 and cb9.
+Compute supplies zero for the unused fourth offset. The fragment set uses cb0, cb5 and cb6.
+Tessellation and geometry use static uniforms. These seven bindings fit devices that allow eight.
+The renderer limits each uniform range to 64 KiB and the device limit, even when the guest declares a larger cb9.
+
+The first eligible range allocates a 64 MiB buffer. Slots are aligned for the device and grouped by size
+from 256 bytes through 64 KiB. Larger ranges and requests that cannot get a slot use dedicated buffers.
+The cache retires a slot until the graphics timeline reaches its last possible submission. Loading a save
+state resets the slots after the renderer goes idle and keeps the allocation for reuse.
 
 These log and profile switches are off unless set:
 

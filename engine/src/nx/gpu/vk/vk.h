@@ -34,6 +34,7 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/utilities/endian.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/vk/aa_label.h"
 #include "nx/runtime/platform/tracy.h"
 #include "volk.h"
@@ -195,6 +196,7 @@ void vk_finish(void); /* submits and waits until the GPU has done everything, an
 /* a save state's load (Renderer.reset): every surface, buffer and sample counter kept of the old guest memory goes */
 void vk_surf_forget_all(void);
 void vk_buf_forget_all(void);
+void vk_buf_arena_destroy(void);
 void vk_query_forget_all(void);
 u32 vk_rt_flush_all(void); /* a save: every render target's pixels written back where it can be, the count */
 /* a save state's depth targets (surface.c): every live one's pixels into io, read back (0, or -1); a load's, kept for
@@ -273,9 +275,8 @@ static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer b
     vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
-/* a descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` sets of the stage layouts (gpu/vk/pipeline.c) */
-#define VK_POOL_TYPES 5 /* descriptor types in a set: uniform, storage buffers, textures, images, texel buffers */
-void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);
+/* Fill up to VK_POOL_TYPES_MAX entries for stage sets and return the number of nonempty types. */
+u32 vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);
 extern u32 g_vk_buffer_image_slots; /* storage texel buffer bindings in the compute set, from SNX_VKB_IMGBUF */
 /* the staging alignment that suits every use: uniform, storage, vertex and index buffers */
 u64 vk_stage_align(void);

@@ -670,12 +670,11 @@ int vk_frame_freed(u64 frame, u64* submit) {
 VkDescriptorPool vk_desc_pool_new(void) {
     /* a thousand sets of the stage layout (gpu/vk/pipeline.c), each with all its descriptors: a frame chains more
        pools when it needs them */
-    VkDescriptorPoolSize sz[VK_POOL_TYPES];
+    VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
     VkDescriptorPoolCreateInfo ci = {0};
-    vk_pool_sizes(sz, 1024);
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     ci.maxSets = 1024;
-    ci.poolSizeCount = VK_POOL_TYPES;
+    ci.poolSizeCount = vk_pool_sizes(sz, 1024);
     ci.pPoolSizes = sz;
     VkDescriptorPool p = VK_NULL_HANDLE;
     VK_OK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &p));

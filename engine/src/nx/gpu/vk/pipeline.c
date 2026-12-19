@@ -48,6 +48,8 @@ VkDescriptorSetLayout g_vk_dslayout[2][5];
 static VkPipelineLayout g_playouts[1u << 5]; /* by the sets with texture arrays, made when first used */
 static PMutex g_playout_lock = PMUTEX_INIT;  /* making one: the file's reading thread asks for them too */
 u32 g_vk_stage_sets;
+int g_perf_own_arena;
+int g_perf_dyn_ubo;
 static VkPipelineCache g_pcache;
 int g_vk_ftz; /* SH_FTZ_*: how translations flush FP32 subnormals (vk_pipeline_init) */
 static void pf_start_load(void);
@@ -212,7 +214,9 @@ int vk_cb_reads_hold(const VkCbReads* reads, VkCbReader read) {
 u32 g_vk_buffer_image_slots;
 
 /* descriptors of each type in one set: the binding ranges in shader.h */
-static VkDescriptorType binding_type(u32 i) {
+static VkDescriptorType binding_type(u32 i, int set_index) {
+    if (vk_dyn_ubo_index_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, i - SNX_VKB_CB) >= 0)
+        return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     if (i == SNX_VKB_SMAP) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (i == SNX_VKB_TEXFUNCS || i == SNX_VKB_TEXMAP) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -223,18 +227,21 @@ static VkDescriptorType binding_type(u32 i) {
            : i < SNX_VKB_RS  ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                              : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 }
-void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
-    static const VkDescriptorType ty[VK_POOL_TYPES] = {
+u32 vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
+    static const VkDescriptorType ty[VK_POOL_TYPES_MAX] = {
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
-    int k;
-    for (k = 0; k < VK_POOL_TYPES; k++) {
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+    const u32 types = vk_dyn_ubo_pool_types(g_perf_dyn_ubo);
+    for (u32 k = 0; k < types; k++) {
         u32 n = 0;
         u32 i;
         for (i = 0; i < SNX_VKB_END; i++)
-            if (binding_type(i) == ty[k]) n += (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) ? SNX_TEX_ARRAY : 1;
+            if (binding_type(i, 2) == ty[k]) n += (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) ? SNX_TEX_ARRAY : 1;
+        /* Set 2 has the most static uniforms, set 0 the most dynamic ones. */
+        if (ty[k] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) n = vk_dyn_ubo_max_count(g_perf_dyn_ubo, g_perf_own_arena);
         sz[k] = (VkDescriptorPoolSize){ty[k], n * sets};
     }
+    return types;
 }
 
 VkPipelineLayout vk_playout(u32 arrays) {
@@ -272,6 +279,13 @@ void vk_pipeline_init(void) {
                                               VK_SHADER_STAGE_GEOMETRY_BIT};
     /* the tessellation and geometry stages' sets come after the first two, where the device binds that many */
     g_vk_stage_sets = g_vk.props.limits.maxBoundDescriptorSets >= 5 ? 5 : 2;
+    const u32 limit = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic;
+    if (!vk_dyn_ubo_fits_limit_stage(g_perf_dyn_ubo, g_vk_stage_sets, g_perf_own_arena, limit)) {
+        WARN("perf-dyn-ubo: level %d needs %u dynamic uniform buffers, device limit %u, using static uniforms\n",
+             g_perf_dyn_ubo, (u32)vk_dyn_ubo_total_sets(g_perf_dyn_ubo, g_vk_stage_sets, g_perf_own_arena), limit);
+        g_perf_dyn_ubo = 0;
+    }
+    if (g_perf_dyn_ubo) LOG("perf-dyn-ubo: level %d, %u stage sets\n", g_perf_dyn_ubo, g_vk_stage_sets);
     for (int s = 0; s < 5; s++) {
         VkDescriptorSetLayoutBinding b[SNX_VKB_END];
         u32 count = 0;
@@ -300,7 +314,7 @@ void vk_pipeline_init(void) {
             if (i >= SNX_VKB_IMGBUF && i < SNX_VKB_TEXARRAY) image = 1;
             b[count++] = (VkDescriptorSetLayoutBinding){
                 .binding = i,
-                .descriptorType = binding_type(i),
+                .descriptorType = binding_type(i, s),
                 .descriptorCount = (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) ? SNX_TEX_ARRAY : 1,
                 .stageFlags = !image               ? vis[s]
                               : s == 1             ? VK_SHADER_STAGE_FRAGMENT_BIT
@@ -317,19 +331,21 @@ void vk_pipeline_init(void) {
         }
     }
     {
-        VkDescriptorPoolSize n[VK_POOL_TYPES];
+        VkDescriptorPoolSize n[VK_POOL_TYPES_MAX];
         vk_pool_sizes(n, 1);
+        /* Static plus dynamic is invariant. Use both counts from set 2, not two independent maxima. */
+        const u32 uniforms = n[0].descriptorCount + vk_dyn_ubo_count_stage(g_perf_dyn_ubo, 2, g_perf_own_arena);
         const VkPhysicalDeviceLimits* l = &g_vk.props.limits;
-        if (n[0].descriptorCount > l->maxPerStageDescriptorUniformBuffers ||
+        if (uniforms > l->maxPerStageDescriptorUniformBuffers ||
             n[1].descriptorCount > l->maxPerStageDescriptorStorageBuffers ||
             n[2].descriptorCount > l->maxPerStageDescriptorSamplers ||
             n[2].descriptorCount > l->maxPerStageDescriptorSampledImages ||
             n[3].descriptorCount > l->maxPerStageDescriptorStorageImages ||
-            n[0].descriptorCount + n[1].descriptorCount + n[2].descriptorCount + n[3].descriptorCount + 8 >
+            uniforms + n[1].descriptorCount + n[2].descriptorCount + n[3].descriptorCount + 8 >
                 l->maxPerStageResources)
             WARN("vulkan: a stage's descriptor set (%u uniform and %u storage buffers, %u textures, %u images) is "
                  "past this GPU's per-stage limits (%u, %u, %u, %u): pipelines may fail\n",
-                 n[0].descriptorCount, n[1].descriptorCount, n[2].descriptorCount, n[3].descriptorCount,
+                 uniforms, n[1].descriptorCount, n[2].descriptorCount, n[3].descriptorCount,
                  l->maxPerStageDescriptorUniformBuffers, l->maxPerStageDescriptorStorageBuffers,
                  l->maxPerStageDescriptorSamplers, l->maxPerStageDescriptorStorageImages);
     }

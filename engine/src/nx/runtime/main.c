@@ -15,6 +15,7 @@
 #include "nx/gpu/nvn/diag/draw_record.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/dyn_ubo.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -930,6 +931,13 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        const char* arena = getenv("SNX_ARCEUS_PERF_OWN_ARENA");
+        g_perf_own_arena = !arena || !strcmp(arena, "1");
+        if (!g_perf_own_arena && arena && *arena && strcmp(arena, "0"))
+            WARN("SNX_ARCEUS_PERF_OWN_ARENA expects 0 or 1, using dedicated buffers\n");
+        int dyn_bad;
+        g_perf_dyn_ubo = vk_dyn_ubo_parse(getenv("SNX_ARCEUS_PERF_DYN_UBO"), &dyn_bad);
+        if (dyn_bad) WARN("SNX_ARCEUS_PERF_DYN_UBO expects 0, 1, 2 or 3, using static uniforms\n");
         const char* inplace = getenv("SNX_ARCEUS_PERF_INPLACE"); /* 4 by default (gpu/perf_times.h, PERF-17) */
         g_perf_inplace = perf_level(inplace, 1, 4);
         if (g_perf_inplace) {

@@ -151,7 +151,7 @@ static int cs_cb_read(u32 idx, u32 off, u32* out) {
 }
 
 static void cs_init(void) {
-    VkDescriptorPoolSize sz[VK_POOL_TYPES];
+    VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
     VkDescriptorPoolCreateInfo dci = {0};
     if (g_cpool) return;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -168,10 +168,9 @@ static void cs_init(void) {
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
     VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_vk_csem));
     /* the dispatches of a batch: a batch that runs out lands, which resets the pool */
-    vk_pool_sizes(sz, 1024);
     dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dci.maxSets = 1024;
-    dci.poolSizeCount = VK_POOL_TYPES;
+    dci.poolSizeCount = vk_pool_sizes(sz, 1024);
     dci.pPoolSizes = sz;
     VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &g_dpool));
 }
@@ -411,7 +410,7 @@ static void cs_put_aside(void) {
                                           .commandPool = g_cpool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                           .commandBufferCount = 1};
-        VkDescriptorPoolSize sz[VK_POOL_TYPES];
+        VkDescriptorPoolSize sz[VK_POOL_TYPES_MAX];
         VkDescriptorPoolCreateInfo dci = {0};
         VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &b->cb));
 #if defined(SNX_TRACY)
@@ -419,10 +418,9 @@ static void cs_put_aside(void) {
                                     .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
         VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &b->qpool));
 #endif
-        vk_pool_sizes(sz, 1024);
         dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dci.maxSets = 1024;
-        dci.poolSizeCount = VK_POOL_TYPES;
+        dci.poolSizeCount = vk_pool_sizes(sz, 1024);
         dci.pPoolSizes = sz;
         VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &b->dpool));
     }
@@ -1101,6 +1099,9 @@ rebind:
     VkBuffer bufimg_buf[8] = {0};
     u64 bufimg_off[8] = {0};
     u32 nw = 0;
+    u32 cs_dyn[VK_DYN_UBO_MAX_PER_STAGE] = {0};
+    const int set_index = shader_vk_set(ST_CS);
+    const u32 nd = vk_dyn_ubo_count_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena);
     for (int i = 0; i < 8; i++)
         if (p->si.cbuf_mask & (1u << i)) {
             /* only the bytes the shader reads (robust buffer access keeps reads past them in bounds, of undefined
@@ -1126,12 +1127,15 @@ rebind:
             }
             memcpy(dst, g_cb[i], n);
             memset(dst + n, 0, range - n);
+            const int dynamic =
+                vk_dyn_ubo_offset_stage(g_perf_dyn_ubo, set_index, g_perf_own_arena, (u32)i, &o, cs_dyn);
             bi[nw] = (VkDescriptorBufferInfo){cbuf, o, range};
             w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
                                            .dstBinding = SNX_VKB_CB + i,
                                            .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                           .descriptorType = dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                                                     : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                            .pBufferInfo = &bi[nw]};
             nw++;
         }
@@ -1461,7 +1465,7 @@ rebind:
         rec_CmdPipelineBarrier2(cb, &cdi);
     }
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->p);
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_playout, 0, 1, &set, 0, NULL);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_playout, 0, 1, &set, nd, nd ? cs_dyn : NULL);
     rec_CmdDispatch(cb, gx, gy, gz);
     if (resident) {
         vk_all_barrier(cb); /* its writes before what reads them next */
