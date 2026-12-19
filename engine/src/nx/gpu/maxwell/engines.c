@@ -416,17 +416,21 @@ static void macro_call(GpuChannel* ch, u32 m, u32 v, int last) {
    shadowed), and in the low bits the register groups (R3D_*, gpu.h) the method's register is in. Every other method,
    most of a stream, is a plain register: maxwell3d_method stores it without the switch, a call per method word that
    was the GPU thread's biggest single cost. The groups are the bits themselves, not an index into a table of masks,
-   as this runs for nearly every method word: more groups than 7 widen the table */
-enum { G_ACTS = 0x80 };
-_Static_assert(R3D_XFB < G_ACTS, "the 3D register groups fit below G_ACTS");
+   as this runs for nearly every method word: eight groups and the action bit need a 16-bit entry */
+enum { G_ACTS = 0x100 };
+_Static_assert(R3D_TARGETS < G_ACTS, "the 3D register groups fit below G_ACTS");
 /* a vertex stream's stride and enable word and its frequency (divisor), around its address */
 #define M3D_STREAM(i)                                                                     \
     [MAXWELL3D_VERTEX_STREAMS + MAXWELL3D_VERTEX_STREAM_STRIDE * (i)] = R3D_VFORMAT,      \
     [MAXWELL3D_VERTEX_STREAMS + MAXWELL3D_VERTEX_STREAM_STRIDE * (i) +                    \
      MAXWELL3D_VERTEX_STREAM_FREQUENCY] = R3D_VFORMAT
-/* a color target's format */
-#define M3D_RT_FORMAT(i) [MAXWELL3D_RT + MAXWELL3D_RT_STRIDE * (i) + MAXWELL3D_RT_FORMAT] = R3D_RTFORMAT
-static const u8 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
+/* A target's format also affects the pipeline key. */
+#define M3D_RT_BASE(i) (MAXWELL3D_RT + MAXWELL3D_RT_STRIDE * (i))
+#define M3D_TARGET(i)                                                                     \
+    [M3D_RT_BASE(i) ... M3D_RT_BASE(i) + 3] = R3D_TARGETS,                                \
+    [M3D_RT_BASE(i) + MAXWELL3D_RT_FORMAT] = R3D_RTFORMAT | R3D_TARGETS,                  \
+    [M3D_RT_BASE(i) + 5 ... M3D_RT_BASE(i) + 15] = R3D_TARGETS
+static const u16 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
     [MAXWELL3D_INVALIDATE_SHADER_CACHE] = G_ACTS, [MAXWELL3D_INVALIDATE_SHADER_CACHE_NO_WFI] = G_ACTS,
     [MAXWELL3D_WAIT_FOR_IDLE] = G_ACTS, [MAXWELL3D_LOAD_MME_INSTRUCTION_PTR] = G_ACTS,
     [MAXWELL3D_LOAD_MME_INSTRUCTION] = G_ACTS, [MAXWELL3D_LOAD_MME_START_ADDRESS_PTR] = G_ACTS,
@@ -462,8 +466,10 @@ static const u8 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
     M3D_STREAM(14), M3D_STREAM(15), M3D_STREAM(16), M3D_STREAM(17), M3D_STREAM(18), M3D_STREAM(19), M3D_STREAM(20),
     M3D_STREAM(21), M3D_STREAM(22), M3D_STREAM(23), M3D_STREAM(24), M3D_STREAM(25), M3D_STREAM(26), M3D_STREAM(27),
     M3D_STREAM(28), M3D_STREAM(29), M3D_STREAM(30), M3D_STREAM(31),
-    [MAXWELL3D_RT_CONTROL] = R3D_RTFORMAT, M3D_RT_FORMAT(0), M3D_RT_FORMAT(1), M3D_RT_FORMAT(2), M3D_RT_FORMAT(3),
-    M3D_RT_FORMAT(4), M3D_RT_FORMAT(5), M3D_RT_FORMAT(6), M3D_RT_FORMAT(7),
+    [0x54E] = R3D_TARGETS, [0x3F8 ... 0x3FC] = R3D_TARGETS, [0x48A ... 0x48C] = R3D_TARGETS,
+    [MAXWELL3D_RT_CONTROL] = R3D_RTFORMAT | R3D_TARGETS,
+    M3D_TARGET(0), M3D_TARGET(1), M3D_TARGET(2), M3D_TARGET(3),
+    M3D_TARGET(4), M3D_TARGET(5), M3D_TARGET(6), M3D_TARGET(7),
     [MAXWELL3D_COLOR_MASK_COMMON] = R3D_BLEND, [MAXWELL3D_BLEND_PER_TARGET_ENABLED] = R3D_BLEND,
     [MAXWELL3D_BLEND + 1 ... MAXWELL3D_BLEND + 0x10] = R3D_BLEND, [MAXWELL3D_FRAMEBUFFER_SRGB] = R3D_BLEND,
     [MAXWELL3D_LOGIC_OP ... MAXWELL3D_LOGIC_OP + 1] = R3D_BLEND,
@@ -477,7 +483,8 @@ static const u8 g_m3d_group[MAXWELL3D_MACRO_REGISTERS_START] = {
     [MAXWELL3D_TRANSFORM_FEEDBACK_CONTROLS ... MAXWELL3D_TRANSFORM_FEEDBACK_CONTROLS + 0xF] = R3D_XFB,
     [MAXWELL3D_STREAM_OUT_LAYOUT ... MAXWELL3D_STREAM_OUT_LAYOUT + 0x7F] = R3D_XFB};
 #undef M3D_STREAM
-#undef M3D_RT_FORMAT
+#undef M3D_TARGET
+#undef M3D_RT_BASE
 /* inline indices packed in one word, 32 / bits of them, the low ones first (InlineIndex4x8, InlineIndex2x16,
    draw_inline_index). Out of line: its array, inlined, made maxwell3d_method check a stack canary on every method */
 __attribute__((noinline)) static void inline_push_packed(GpuChannel* ch, u32 v, u32 bits) {

@@ -55,7 +55,7 @@ def main():
     regs = (ROOT / 'src/nx/gpu/maxwell/maxwell_3d_regs.h').read_text()
     consts, macros = names(regs, src)
     val = lambda e: evaluate(e, consts, macros)
-    table_src = src[src.index('static const u8 g_m3d_group'):]
+    table_src = src[src.index(' g_m3d_group['):]
     table_src = table_src[:table_src.index('};')]
     table = set()
     for lo, hi in re.findall(r'\[([^\]]+?) \.\.\. ([^\]]+?)\] = G_ACTS', table_src):

@@ -263,7 +263,7 @@ The diagnostics are in `engine/src/nx/gpu/nvn/diag/`:
 
 The NVN settings and their defaults are in `engine/src/nx/runtime/settings.txt`: `nvn_trace` 0, `nvn_legacy` 0, `nvn_drawrec` 0, `nvn_measure` 0, `nvn_native_missing` 1, `nvn_selftest` 0, `nvn_selftest_mutate` empty and `nvn_exectest` 0.
 
-The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set and `SNX_ARCEUS_XFB_HOLD` are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
+The following performance settings are on by default. Unset gives the switch's default level, one of its levels gives that level, and any other value gives 0.
 
 | Switch | Default | What it changes |
 | --- | --- | --- |
@@ -276,6 +276,25 @@ The eight `SNX_ARCEUS_PERF_*` switches of the FPS play set and `SNX_ARCEUS_XFB_H
 | `SNX_ARCEUS_PERF_STORAGE` | 1 | The release queue walks translate the range they look for once. The only level is 1. |
 | `SNX_ARCEUS_PERF_INPLACE` | 4 | Reads bind pending results in place (1), a vertex stream is looked up at its exact length (2), a read skips the reuse barrier (3), and a writable composition skips `gfx_overlay` (4). Each level adds to those below, and the levels are 1 to 4. |
 | `SNX_ARCEUS_XFB_HOLD` | 1 | A transform feedback result that provably fills its whole range stays in its Vulkan buffer on the GPU when its frame ends, instead of being copied to guest memory then. It stays until a newer result replaces it, its frame is recycled and lands it, or an access needs its bytes, as [Held transform feedback results](#held-transform-feedback-results) describes. Its limit is that a direct read of a held range by the guest CPU, with no access that the renderer sees first, can get old bytes. Its counts are in the `perf-xfb-hold:` line, which [Counters of held results](#counters-of-held-results) describes. Set `SNX_ARCEUS_XFB_HOLD=0` to turn it off. |
+| `SNX_ARCEUS_PERF_DRAW_FAST` | 7 | Add 1 to skip repeated draw commands, 2 to reuse render targets and 4 to reuse the highest index. Set 0 to disable all three. |
+| `SNX_ARCEUS_PERF_OWN_DEFER` | 3 | Add 1 to avoid small copies inside a pass and 2 to keep small ranges in staging longer. Set 0 for the original policy. |
+| `SNX_ARCEUS_PERF_SRC_FAST` | 1 | Stop after a byte range check rules out every pending graphics result. Set 0 to continue the search. |
+
+The draw filter compares push constants, vertex buffer bindings and the index buffer within one command
+buffer. Ending a pass invalidates push constants because compute work can overwrite them. A draw can reuse
+its targets until the channel, target registers, present, mapping, surface table or guest writes change.
+Clears, blits and `SNX_DIRTY_CHECK=1` bypass target reuse. The highest index can be reused only if the
+range, element width, restart settings and write tracking still match. New graphics, transform feedback or
+compute results force another check. Each draw applies its own base vertex.
+
+Copying a stable range to a dedicated buffer ends the rendering pass. With bit 0 set, a range smaller
+than 256 KiB stays in staging while a pass is open. With bit 1 set, a range smaller than 4 KiB needs
+eight stable checks instead of two. Large ranges keep the existing patch path.
+
+A page can hold both a pending result and unrelated bytes. When an in-place read checks the bytes of
+the candidates on its pages, the renderer searches ordinary and held transform feedback results together.
+A miss releases the temporary mapping and both search lists. An alias or an incomplete mapping keeps
+the conservative overlap check.
 
 These log and profile switches are off unless set:
 

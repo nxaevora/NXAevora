@@ -920,6 +920,17 @@ if(Python3_Interpreter_FOUND) # buffer.c's in-place reads (SNX_ARCEUS_PERF_INPLA
     endforeach()
 endif()
 
+add_executable(snx-test-own-defer own_defer.c)
+snx_test_target(snx-test-own-defer 11)
+add_test(NAME own_defer COMMAND snx-test-own-defer)
+add_executable(snx-test-src-fast src_fast.c)
+snx_test_target(snx-test-src-fast 11)
+add_test(NAME src_fast COMMAND snx-test-src-fast)
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME perf_draw_fast COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf_draw_fast.py"
+             "${CMAKE_C_COMPILER}")
+endif()
+
 add_executable(snx-test-perf-times perf_times.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/perf_times.c")
 snx_test_target(snx-test-perf-times 11)
 add_test(NAME perf_times COMMAND snx-test-perf-times)

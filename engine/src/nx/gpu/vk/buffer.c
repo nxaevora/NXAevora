@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/landing.h"
 #include "nx/gpu/renderer.h"
@@ -23,6 +25,9 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/runtime/platform/tracy.h"
+
+int g_perf_own_defer;
+int g_perf_src_fast;
 
 /* PERF-DRAW (issue #246): vk_buf_get_input's cache probe and its own miss, the GPU thread's */
 static int g_perf_input;
@@ -2389,6 +2394,14 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         for (GfxOut* o = src_merge_next(&m); o; o = src_merge_next(&m)) {
             if (out_meets(o, gva, len, &q, &rmap, local)) nb = o; /* conservative by page without a map */
         }
+        /* Every ordinary and held candidate must have missed the byte test. */
+        if (vk_src_fast_empty_miss(g_perf_src_fast, nb != NULL)) {
+            if (rmap && rmap != local) free(rmap);
+            src_walked(&walk_t0, walked);
+            src_merge_end(&m);
+            held_set_free(&hs);
+            return 0;
+        }
         if (nb && gva >= nb->addr && gva + len <= nb->addr + nb->size) newest = nb;
     }
     /* The newest result over the range was composed over the older ones when it was made (gfx_overlay, through any
@@ -2898,6 +2911,11 @@ int vk_written_since(const u8* host, u64 len, u32 since) {
     return 0;
 }
 u32 vk_ww_now(void) { return g_wclock; }
+/* A reported write can be waiting for vk_written_since to advance the clock. */
+int vk_ww_current(void) {
+    return g_ww > 0 && g_wclock != UINT32_MAX && !__atomic_load_n(&g_wscan_failed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_wchg_n, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_wres_n, __ATOMIC_ACQUIRE);
+}
 /* fn(user, at, n) for each run of [host, host + len) on pages written after since, at the range's byte offset at: for
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 static int page_written(u64 pg, u32 since) {
@@ -3684,6 +3702,7 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
 }
 
 static u32 g_vb_map_gen = 1;
+u32 vk_buf_map_gen(void) { return g_vb_map_gen; }
 void vk_buf_mapping_changed(void) {
     if (!++g_vb_map_gen) g_vb_map_gen = 1;
 }
@@ -4065,7 +4084,8 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
             st[POS_HASH] += now - c0;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
-        const int try_own = e->stable >= 2 || (len >= PATCH_MIN && g_ww > 0);
+        const int try_own =
+            vk_own_should_promote(g_perf_own_defer, e->stable, len, PATCH_MIN, g_ww > 0, vk_render_is_open());
         made = try_own && make_own(i, sb, so);
         if (ot && try_own) {
             const u64 now = plat_ns();

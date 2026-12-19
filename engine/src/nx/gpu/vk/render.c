@@ -124,7 +124,10 @@ static void perf_xfb(int cls, u64 size, u64 captured) {
     perf_copy_xfb(&g_perf_cp, cls, size, captured);
 }
 
+int vk_render_is_open(void) { return g_rp.open; }
+static void draw_pass_end(void);
 void vk_render_end(void) {
+    draw_pass_end();
     const int why = g_perf_pass_why; /* SNX_ARCEUS_PERF_TIMES: the caller's reason, used once */
     g_perf_pass_why = PE_OTHER;
     if (!g_rp.open) return;
@@ -145,7 +148,8 @@ void vk_render_end(void) {
 }
 
 /* the targets the registers name, without opening anything */
-static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+static int read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+    int complete = 1;
     u32* r = ch->r3d;
     u32 ctl = r[0x487], count = ctl & 15;
     if (count > 8) count = 8;
@@ -169,6 +173,7 @@ static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
                 rt[i] = vk_rt_array(a, w, t[3], t[4], t[5], linear ? t[2] : w * bpp, layers, (u64)t[7] * 4,
                                     (t[5] >> 16) & 1);
             if (rt[i]) *n = i + 1;
+            else complete = 0;
         }
     }
     *zt = NULL;
@@ -179,8 +184,10 @@ static void read_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
             u32 layers = r[0x48C] & (1u << 16) ? 1 : r[0x48C] & 0xffff;
             if (!layers || layers > g_vk.props.limits.maxImageArrayLayers) layers = 1;
             *zt = vk_zt_array(za, r[0x48A], r[0x48B], r[0x3FA], r[0x3FB], layers, (u64)r[0x3FC] * 4);
+            if (!*zt) complete = 0;
         }
     }
+    return complete;
 }
 
 /* opens a rendering pass on these targets, or keeps the open one if it is the same set. zt_ro: the depth target is
@@ -2386,6 +2393,15 @@ static VkDescriptorSet stage_set_(GpuChannel* ch, int stage, VkSh* s, Surf** rt,
 }
 
 /* ------------------------------------------------------------ draws */
+static struct {
+    const GpuChannel* ch;
+    Surf* rt[8];
+    Surf* zt;
+    u64 gw;
+    u32 n, surf_epoch, map_gen, present;
+    int valid;
+} g_rt_memo;
+
 /* The dynamic state, pipeline and descriptor sets the previous draw recorded in the command buffer g_dyn.cb names
    (vk_cb_begun): a draw records only what differs, where every draw set about 30 states again (one game: 6,700 draws a
    frame). Every draw pipeline has these states dynamic, so binding another one keeps them. The clear path and the
@@ -2406,7 +2422,14 @@ static struct {
     u32 viewports;
     float lw, bias[3], bc[4];
     u32 sfront[7], sback[7];
+    u8 pc_valid, vb_valid, ib_valid, has_stride;
+    float pc[12];
+    u32 vb_n;
+    VkBuffer vbuf[33], ibuf;
+    VkDeviceSize voff[33], vsize[33], vstride[33], ioff;
+    VkIndexType itype;
 } g_dyn;
+int g_perf_draw_fast;
 #define DYN(field, value, call)                                                                                        \
     do {                                                                                                               \
         if (fresh || g_dyn.field != (value)) {                                                                         \
@@ -2421,8 +2444,46 @@ static struct {
             call;                                                                                                      \
         }                                                                                                              \
     } while (0)
-void vk_render_forget_state(void) { g_dyn.cb = 0; }
+void vk_render_forget_state(void) {
+    g_dyn.cb = 0;
+    g_rt_memo.valid = 0;
+}
 u64 g_vk_drawn, g_vk_skipped;
+
+/* Compute work between rendering passes can replace graphics push constants. */
+static void draw_pass_end(void) { g_dyn.pc_valid = 0; }
+
+static int draw_push(const float* pc) {
+    if (g_dyn.pc_valid && !memcmp(g_dyn.pc, pc, sizeof g_dyn.pc)) return 0;
+    memcpy(g_dyn.pc, pc, sizeof g_dyn.pc);
+    g_dyn.pc_valid = 1;
+    return 1;
+}
+
+static int draw_vertices(u32 n, const VkBuffer* buf, const VkDeviceSize* off, const VkDeviceSize* size,
+                         const VkDeviceSize* stride) {
+    if (g_dyn.vb_valid && n == g_dyn.vb_n && g_dyn.has_stride == !!stride &&
+        !memcmp(g_dyn.vbuf, buf, n * sizeof *buf) && !memcmp(g_dyn.voff, off, n * sizeof *off) &&
+        !memcmp(g_dyn.vsize, size, n * sizeof *size) && (!stride || !memcmp(g_dyn.vstride, stride, n * sizeof *stride)))
+        return 0;
+    g_dyn.vb_valid = 1;
+    g_dyn.vb_n = n;
+    g_dyn.has_stride = !!stride;
+    memcpy(g_dyn.vbuf, buf, n * sizeof *buf);
+    memcpy(g_dyn.voff, off, n * sizeof *off);
+    memcpy(g_dyn.vsize, size, n * sizeof *size);
+    if (stride) memcpy(g_dyn.vstride, stride, n * sizeof *stride);
+    return 1;
+}
+
+static int draw_indices(VkBuffer buf, VkDeviceSize off, VkIndexType type) {
+    if (g_dyn.ib_valid && buf == g_dyn.ibuf && off == g_dyn.ioff && type == g_dyn.itype) return 0;
+    g_dyn.ib_valid = 1;
+    g_dyn.ibuf = buf;
+    g_dyn.ioff = off;
+    g_dyn.itype = type;
+    return 1;
+}
 
 /* NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE (0x0A18) can negate Y before the scale and offset. A negative Vulkan
    height implements the same mapping without changing texture coordinates or guest render-target contents.
@@ -2588,6 +2649,41 @@ static struct {
     int check;          /* SNX_DIRTY_CHECK, -1 until read */
 } g_draw = {.pend = ~0u, .check = -1};
 u64 g_vk_draw_kept, g_vk_draw_checked;
+
+/* Only draws drain r3d_dirty. Clears and blits must still read the registers directly.
+   The first use each present also performs the surface LRU touches. */
+static void draw_targets(GpuChannel* ch, Surf** rt, Surf** zt, u32* n) {
+    if (!(g_perf_draw_fast & 2) || g_draw.check) {
+        read_targets(ch, rt, zt, n);
+        return;
+    }
+    const u64 gw = gpu_mem_generation();
+    if (g_rt_memo.valid && g_rt_memo.ch == ch && !((g_draw.pend | ch->r3d_dirty) & R3D_TARGETS) &&
+        g_rt_memo.present == g_vk_present && g_rt_memo.surf_epoch == g_vk_surf_epoch &&
+        g_rt_memo.map_gen == vk_buf_map_gen() && g_rt_memo.gw == gw) {
+        memcpy(rt, g_rt_memo.rt, sizeof g_rt_memo.rt);
+        *zt = g_rt_memo.zt;
+        *n = g_rt_memo.n;
+        return;
+    }
+    g_rt_memo.valid = 0;
+    int complete = read_targets(ch, rt, zt, n);
+    g_draw.pend &= ~R3D_TARGETS;
+    if (!complete || gw != gpu_mem_generation()) return;
+    /* A failed reload or an alias parked by a later slot must be looked up again. */
+    for (u32 i = 0; i < *n; i++)
+        if (rt[i] && (rt[i]->gw != gw || (rt[i]->gva >> 63))) return;
+    if (*zt && ((*zt)->gw != gw || ((*zt)->gva >> 63))) return;
+    memcpy(g_rt_memo.rt, rt, sizeof g_rt_memo.rt);
+    g_rt_memo.zt = *zt;
+    g_rt_memo.n = *n;
+    g_rt_memo.ch = ch;
+    g_rt_memo.present = g_vk_present;
+    g_rt_memo.surf_epoch = g_vk_surf_epoch;
+    g_rt_memo.map_gen = vk_buf_map_gen();
+    g_rt_memo.gw = gw;
+    g_rt_memo.valid = 1;
+}
 
 static void draw_differs(const char* what) {
     WARN_LIMIT(32, "vulkan: SNX_DIRTY_CHECK: a draw that kept the last draw's state has another %s when it is made "
@@ -2972,6 +3068,10 @@ static int draw_key(const GpuChannel* ch, const DrawShaders* sh, const VkSh* fs,
 static struct {
     u64 a, n, gw;
     u32 ws, isz, ri, skip, top;
+    u32 ww_epoch, surf_epoch, map_gen;
+    int ww_ok;
+    u64 cs_adds;
+    u64 gfx_adds;
 } g_top_memo[4096];
 static u32 top_memo_slot(u64 a) { return (u32)((a * 0x9E3779B97F4A7C15ull) >> 52); }
 /* A draw's entry above and its indices' range in the buffer cache, fetched when the draw starts: each was a cache miss
@@ -3012,6 +3112,10 @@ static int copy_restrided(u64 gva, u64 len, u32 gstride, u32 stride, VkBuffer* b
    vertices through, so its range from the draw's start to the limit was megabytes for a few hundred vertices: one
    game copied 100 to 360 MB a frame that way */
 static int g_last_pending; /* SNX_ARCEUS_PERF_TIMES: draw_last_vertex's unknown came from a pending result */
+static u64 last_with_base(u64 top, u32 base_vertex) {
+    i64 last = (i64)top + (i32)base_vertex;
+    return last < 0 ? 0 : (u64)last;
+}
 static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u32 base_vertex) {
     const u32* r = ch->r3d;
     u64 top = 0;
@@ -3028,24 +3132,34 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
         VkBuffer tb;
         u64 to;
         if (n > count) n = count;
+        /* the restart index, and all ones where Vulkan restarts instead, mark no vertex */
+        u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
+        u32 skip = r[0x591] ? ones : 0;
+        typeof(g_top_memo[0])* entry = &g_top_memo[top_memo_slot(a)];
+        const int fast = g_perf_draw_fast & 4;
+        const u32 map_gen = fast ? vk_buf_map_gen() : 0;
+        const int same = entry->a == a && entry->n == n && entry->isz == isz && entry->ri == ri && entry->skip == skip &&
+                         (!fast || entry->map_gen == map_gen);
+        if (fast && same && entry->ww_ok && entry->ww_epoch == vk_ww_epoch() && entry->ws == vk_ww_now() &&
+            entry->surf_epoch == g_vk_surf_epoch && entry->gw == gpu_mem_generation() &&
+            entry->cs_adds == vk_compute_adds() && entry->gfx_adds == vk_buf_adds() && vk_ww_current())
+            return last_with_base(entry->top, base_vertex);
+        if (fast) entry->ww_ok = 0;
         if (vk_buf_pending(a, n * isz)) {
             g_last_pending = 1;
             return ~0ull;
         }
         if (vk_compute_gpu_src(a, n * isz, &tb, &to)) return ~0ull;
         vk_compute_mem_need(a, n * isz);
-        /* the restart index, and all ones where Vulkan restarts instead, mark no vertex */
-        u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = r[0x591] ? r[0x592] & ones : ones;
-        u32 skip = r[0x591] ? ones : 0;
-        typeof(g_top_memo[0])* memo = g_top_memo;
-        u32 slot = top_memo_slot(a), ws = vk_ww_now();
+        u32 ws = vk_ww_now();
+        u32 epoch = fast ? vk_ww_epoch() : 0;
         u64 gw = gpu_mem_generation();
         const u8* p = gmem_ptr(a, n * isz);
         if (!p) return ~0ull;
-        if (memo[slot].a == a && memo[slot].n == n && memo[slot].isz == isz && memo[slot].ri == ri &&
-            memo[slot].skip == skip && !gpu_mem_dirty_since(memo[slot].gw, a, n * isz) &&
-            vk_written_since(p, n * isz, memo[slot].ws) == 0)
-            top = memo[slot].top;
+        const int reuse = same && !gpu_mem_dirty_since(entry->gw, a, n * isz) &&
+                          vk_written_since(p, n * isz, entry->ws) == 0;
+        if (reuse)
+            top = entry->top;
         else {
             /* a loop for each size, in signed arithmetic where the indices fit it, which SSE2 makes vector maxima of */
             if (isz == 4) {
@@ -3072,18 +3186,28 @@ static u64 draw_last_vertex(GpuChannel* ch, int indexed, u32 first, u32 count, u
                     }
                 top = (u32)m;
             }
-            memo[slot].a = a;
-            memo[slot].n = n;
-            memo[slot].gw = gw;
-            memo[slot].ws = ws;
-            memo[slot].isz = isz;
-            memo[slot].ri = ri;
-            memo[slot].skip = skip;
-            memo[slot].top = (u32)top;
+            entry->a = a;
+            entry->n = n;
+            entry->isz = isz;
+            entry->ri = ri;
+            entry->skip = skip;
+            entry->top = (u32)top;
+        }
+        if (!reuse || fast) {
+            entry->gw = gw;
+            entry->ws = ws;
+        }
+        if (fast) {
+            /* Stamp scans and verified cross-epoch hits with the baselines taken before reading. */
+            entry->map_gen = map_gen;
+            entry->ww_epoch = epoch;
+            entry->surf_epoch = g_vk_surf_epoch;
+            entry->cs_adds = vk_compute_adds();
+            entry->gfx_adds = vk_buf_adds();
+            entry->ww_ok = ws && vk_written_since(p, 1, ws) == 0;
         }
     }
-    i64 last = (i64)top + (i32)base_vertex;
-    return last < 0 ? 0 : (u64)last;
+    return last_with_base(top, base_vertex);
 }
 
 /* SNX_ARCEUS_UPSCALER=spatial, while the hand-over's watch is armed (vk.h g_vk_watch): each binding of the scene
@@ -3220,7 +3344,8 @@ static void record_draw_call(VkCommandBuffer cb, int indexed, VkBuffer ibuf, VkD
                              int quads_indexed, u32 pred) {
     pred_begin(cb, pred);
     if (indexed) {
-        rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+        if (!(g_perf_draw_fast & 1) || draw_indices(ibuf, ioff, itype))
+            rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         /* quads made from guest indices keep the base vertex, quads made from vertex numbers have it in them */
         rec_CmdDrawIndexed(cb, icount, instances, 0, indexed == 2 && !quads_indexed ? 0 : (i32)base_vertex,
                            base_instance);
@@ -3474,7 +3599,7 @@ retry:
     const int vfog_on = vk_vfog_on();
     const int bls_on = vk_bls_on();
     const int targets_early = g_vk_watch != NULL || ao_on || foliage_on || vfog_on || bls_on;
-    if (targets_early) read_targets(ch, rt, &zt, &n);
+    if (targets_early) draw_targets(ch, rt, &zt, &n);
     /* the AO hook: the draw's targets, before its textures are resolved. It records the AO passes before this draw. */
     if (ao_on) {
         AoBlend blends[8] = {{0}};
@@ -3567,7 +3692,7 @@ retry:
     PERF_DRAW_END();
     PERF_SUB(PDS_GAP_TGT);
     draw_indices_prefetch(ch, indexed, first, count, 0);
-    if (!targets_early) read_targets(ch, rt, &zt, &n);
+    if (!targets_early) draw_targets(ch, rt, &zt, &n);
     PERF_SUB(PDS_GAP_CPERF);
     if (g_perf_times && perf_here()) { /* a draw set up again (retry) counts again */
         const PerfTarget t = perf_target(n ? rt[0] : NULL, zt);
@@ -4190,8 +4315,11 @@ retry:
             g_dyn.sets[2 + b] = bset[b];
             rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (u32)b + 2, 1, &bset[b], 0, NULL);
         }
-    if (k->nbind)
-        rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, g_vk.has_dynamic_stride ? pl->stride : NULL);
+    if (k->nbind) {
+        const VkDeviceSize* stride = g_vk.has_dynamic_stride ? pl->stride : NULL;
+        if (!(g_perf_draw_fast & 1) || draw_vertices(k->nbind, vbuf, voff, vsize, stride))
+            rec_CmdBindVertexBuffers2(cb, 0, k->nbind, vbuf, voff, vsize, stride);
+    }
 
     VkViewport vp = vk_render_viewport(r);
     u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
@@ -4342,7 +4470,8 @@ retry:
     memcpy(&pc[8], scaled_words, sizeof scaled_words);
     u32 aspect_words[2] = {(u32)aspect, (u32)(aspect >> 32)};
     memcpy(&pc[10], aspect_words, sizeof aspect_words);
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
+    if (!(g_perf_draw_fast & 1) || draw_push(pc))
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
 
     vk_query_draw(cb, ch->id, r[0x574]); /* counted by the channel's samples-passed counter when it runs */
     VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};

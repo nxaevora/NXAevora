@@ -38,7 +38,9 @@ def between(text, first, last):
 
 
 HEAD = r'''
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
+static int g_perf_src_fast;
 #include "nx/gpu/vk/readwatch.h"
 #include <assert.h>
 #include <stdio.h>
@@ -453,8 +455,14 @@ static void test_level1(void) {
     assert(vk_buf_copy_writable(0x10000, 0x100, &b, &off) == 1 && g_out_write_work == 0); /* kept at level 3 only */
     reset(1);
     GfxOut* q = result(0x10200, 0x100, 5); /* no byte of the range in any result: composed as before */
-    (void)q;
     assert(read_at(1, 0x100, &b) == 2);
+    g_perf_src_fast = 1;
+    assert(read_at(1, 0x100, &b) == 0); /* SRC_FAST=1: byte-exact empty miss returns 0 */
+    q->alias = 1, q->alias_bytes = 1;
+    assert(read_at(1, 0x100, &b) == 2); /* aliased PA overlap still composes */
+    q->alias_bytes = 0, g_map_fail = 1;
+    assert(read_at(1, 0x100, &b) == 2); /* fail-closed on range_map failure */
+    g_perf_src_fast = 0, g_map_fail = 0;
 }
 /* level 4 (PERF-21): a composed writable binding enters gfx_overlay only when a result shares a byte with it */
 static int overlay_entered(int level, int bytes, int map_fail) {
@@ -490,6 +498,18 @@ static GfxOut* held_result(u64 addr, u64 size, VkBuffer buf, u64 frame_id, u64 s
     g_held_tail = o;
     g_held_count++;
     return o;
+}
+static void test_src_fast_held(void) {
+    VkBuffer b;
+    reset(1);
+    g_perf_src_fast = 1;
+    result(0x10200, 0x100, 5)->seq = 1; /* page neighbour only */
+    held_result(0x10080, 0x80, 6, 10, 2);
+    assert(read_at(1, 0x100, &b) == 2); /* later held result overlaps, so compose */
+    reset(1);
+    held_result(0x10200, 0x100, 6, 10, 1);
+    assert(read_at(1, 0x100, &b) == 0); /* release the fixture's held list on a byte miss */
+    g_perf_src_fast = 0;
 }
 /* T9-7: a capture passes over the held R and makes a new result; vk_buf_copy_writable finds R */
 static void test_capture_held_skip(void) {
@@ -545,6 +565,7 @@ int main(void) {
     test_level3();
     test_level0();
     test_level1();
+    test_src_fast_held();
     test_capture_held_skip();
     test_capture_held_compose();
     reset(0);

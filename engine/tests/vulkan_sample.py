@@ -42,6 +42,7 @@ def between(text, first, last):
 
 
 HEAD = r'''
+#include "nx/gpu/vk/own_defer.h"
 #include "nx/gpu/perf_times.h"
 #include <assert.h>
 #include <stdio.h>
@@ -68,6 +69,7 @@ typedef struct { u64 srcOffset, dstOffset, size; } VkBufferCopy;
 #define PB_INPUT 0
 #define LEN_MAX (256u << 10)
 int g_perf_times, g_perf_sample, g_patch_hash;
+static int g_perf_own_defer;
 static int g_ww = 1; /* as buffer.c's: -1 not tried, 0 not available, 1 on */
 static u32 g_vk_epoch = 100, g_wclock = 1, g_lose;
 static u32 g_pagew[LEN_MAX >> 12];      /* the write clock each page was last written at */
@@ -132,6 +134,7 @@ static void rec_CmdCopyBuffer(int cb, VkBuffer src, VkBuffer dst, u32 n, const V
     g_patches++;
 }
 static void copy_barrier(int a, int b, int c, int d) { (void)a, (void)b, (void)c, (void)d; }
+static int vk_render_is_open(void) { return 0; }
 static void vk_render_end(void) {}
 static void vk_perf_copy(int k) { (void)k; }
 static void vk_perf_copy_bytes(u64 n) { (void)n; }

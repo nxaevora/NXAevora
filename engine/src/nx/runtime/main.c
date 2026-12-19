@@ -15,6 +15,8 @@
 #include "nx/gpu/nvn/diag/draw_record.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/vk/own_defer.h"
+#include "nx/gpu/vk/src_fast.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/frame_log.h"
 #include "nx/gpu/vk/landing.h"
@@ -930,6 +932,17 @@ int snx_main(int argc, char** argv) {
             LOG("perf-probes: on, a perf-p29 line with the hash callers, the replay's draws, the releases by kind and "
                 "the page index's lookups, a perf-mem line, a perf-waits line and a perf-vklock line\n");
         }
+        const char* draw_fast = getenv("SNX_ARCEUS_PERF_DRAW_FAST");
+        g_perf_draw_fast = !draw_fast ? 7 :
+                           *draw_fast >= '0' && *draw_fast <= '7' && !draw_fast[1] ? *draw_fast - '0' : 0;
+        if (!g_perf_draw_fast && draw_fast && *draw_fast && strcmp(draw_fast, "0"))
+            WARN("SNX_ARCEUS_PERF_DRAW_FAST expects 0 through 7, disabling draw shortcuts\n");
+        int defer_bad;
+        g_perf_own_defer = vk_own_defer_parse(getenv("SNX_ARCEUS_PERF_OWN_DEFER"), &defer_bad);
+        if (defer_bad) WARN("SNX_ARCEUS_PERF_OWN_DEFER expects 0, 1, 2 or 3, using 0\n");
+        int src_fast_bad;
+        g_perf_src_fast = vk_src_fast_parse(getenv("SNX_ARCEUS_PERF_SRC_FAST"), &src_fast_bad);
+        if (src_fast_bad) WARN("SNX_ARCEUS_PERF_SRC_FAST expects 0 or 1, using 0\n");
         const char* inplace = getenv("SNX_ARCEUS_PERF_INPLACE"); /* 4 by default (gpu/perf_times.h, PERF-17) */
         g_perf_inplace = perf_level(inplace, 1, 4);
         if (g_perf_inplace) {
