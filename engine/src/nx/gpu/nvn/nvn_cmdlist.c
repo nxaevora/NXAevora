@@ -193,29 +193,43 @@ static void pool_track_call(void* ctx, uint64_t handle) {
 
 static void pool_track_list_cached(NvnPoolTracker* track, const NvnOpList* list) {
     const uint32_t depth = track->depth;
-    if (!track->capacity ||
-        (uint64_t)(track->used + 1u) * NVN_POOL_TRACK_CACHE_MAX_LOAD_DEN >
-            (uint64_t)track->capacity * NVN_POOL_TRACK_CACHE_MAX_LOAD_NUM) {
-        if (!pool_track_cache_grow(track)) return; /* cache miss: walk without caching */
-    }
-    const uint32_t slot = pool_track_cache_slot(track, list, depth);
-    const NvnPoolTrackEntry* hit = &track->cache[slot];
-    if (hit->valid) {
-        if (hit->seen) {
-            track->seen = 1;
-            track->last = hit->last;
+    /* Check the cache first. Grow only when needed; on growth failure, walk without caching. */
+    if (track->capacity) {
+        const uint32_t slot = pool_track_cache_slot(track, list, depth);
+        const NvnPoolTrackEntry* hit = &track->cache[slot];
+        if (hit->valid) {
+            if (hit->seen) {
+                track->seen = 1;
+                track->last = hit->last;
+            }
+            return;
         }
-        return;
     }
     const int previous_seen = track->seen;
     const NvnOpPool previous_last = track->last;
     track->seen = 0;
     track->last = (NvnOpPool){0, 0, 0};
     (void)nvn_oplist_walk_pool_calls_bytes(list, 0, pool_track_pool, pool_track_call, track);
-    track->cache[slot] = (NvnPoolTrackEntry){
-        .list = list, .last = track->last, .depth = depth, .valid = 1,
-        .seen = (uint8_t)(track->seen ? 1u : 0u)};
-    track->used++;
+    /* Select the insertion slot AFTER the walk: children may have used or grown the cache. */
+    if (!track->capacity ||
+        (uint64_t)(track->used + 1u) * NVN_POOL_TRACK_CACHE_MAX_LOAD_DEN >
+            (uint64_t)track->capacity * NVN_POOL_TRACK_CACHE_MAX_LOAD_NUM) {
+        if (!pool_track_cache_grow(track)) {
+            /* Cache full and cannot grow: keep the walk result, skip caching. */
+            if (!track->seen) {
+                track->seen = previous_seen;
+                track->last = previous_last;
+            }
+            return;
+        }
+    }
+    const uint32_t slot = pool_track_cache_slot(track, list, depth);
+    if (!track->cache[slot].valid) {
+        track->cache[slot] = (NvnPoolTrackEntry){
+            .list = list, .last = track->last, .depth = depth, .valid = 1,
+            .seen = (uint8_t)(track->seen ? 1u : 0u)};
+        track->used++;
+    }
     if (!track->seen) {
         track->seen = previous_seen;
         track->last = previous_last;
