@@ -51,7 +51,7 @@ int nvn_oplist_side_append(NvnOpList* list, NvnOpCode code, uint32_t op_ordinal,
                            uint32_t block_bytes) {
     if (!list || !g_nvn_asagiri_native || !nvn_opcode_has_native_side(code)) return 0;
     if (op_ordinal >= list->ops) return 0;
-    return nvn_side_append(&list->side, op_ordinal, block, block_bytes);
+    return nvn_side_append_valid(&list->side, op_ordinal, block, block_bytes);
 }
 
 int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes) {
@@ -93,6 +93,19 @@ int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, con
     return 1;
 }
 
+static void oplist_report_pool_call(const NvnOpHeader* header, const void* payload, NvnOpPoolWalkFn pool_fn,
+                                    NvnOpCallWalkFn call_fn, void* ctx) {
+    if (header->code == NVN_OP_SET_TEXTURE_POOL && header->bytes == sizeof(NvnOpPool) && pool_fn) {
+        NvnOpPool op;
+        memcpy(&op, payload, sizeof op);
+        pool_fn(ctx, &op);
+    } else if (header->code == NVN_OP_CALL && header->bytes == sizeof(NvnOpCall) && call_fn) {
+        NvnOpCall op;
+        memcpy(&op, payload, sizeof op);
+        call_fn(ctx, op.handle);
+    }
+}
+
 int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWalkFn pool_fn, NvnOpCallWalkFn call_fn,
                                void* ctx) {
     if (!list || from > list->ops) return 0;
@@ -102,20 +115,89 @@ int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWa
     const void* payload;
     uint32_t index = 0;
     while (index < list->ops && nvn_oplist_next(list, &pos, &header, &payload)) {
-        if (index >= from) {
-            if (header.code == NVN_OP_SET_TEXTURE_POOL && header.bytes == sizeof(NvnOpPool) && pool_fn) {
-                NvnOpPool op;
-                memcpy(&op, payload, sizeof op);
-                pool_fn(ctx, &op);
-            } else if (header.code == NVN_OP_CALL && header.bytes == sizeof(NvnOpCall) && call_fn) {
-                NvnOpCall op;
-                memcpy(&op, payload, sizeof op);
-                call_fn(ctx, op.handle);
-            }
-        }
+        if (index >= from) oplist_report_pool_call(&header, payload, pool_fn, call_fn, ctx);
         index++;
     }
     return 1;
+}
+
+int nvn_oplist_walk_pool_calls_bytes(const NvnOpList* list, size_t from_byte, NvnOpPoolWalkFn pool_fn,
+                                     NvnOpCallWalkFn call_fn, void* ctx) {
+    if (!list || from_byte > list->used) return 0;
+    if (from_byte == list->used || (!pool_fn && !call_fn)) return 1;
+    size_t pos = from_byte;
+    NvnOpHeader header;
+    const void* payload;
+    while (nvn_oplist_next(list, &pos, &header, &payload))
+        oplist_report_pool_call(&header, payload, pool_fn, call_fn, ctx);
+    return pos == list->used;
+}
+
+static uint32_t pool_track_slot(const NvnOpList* list, uint32_t depth) {
+    const uint64_t v = (uint64_t)(uintptr_t)list;
+    const uint64_t mixed = (v >> 4) ^ (v >> 12) ^ (uint64_t)depth * 0x9E3779B1u;
+    return (uint32_t)(mixed ^ (mixed >> 6)) & (NVN_POOL_TRACK_CACHE_SLOTS - 1u);
+}
+
+static void pool_track_pool(void* ctx, const NvnOpPool* op) {
+    NvnPoolTracker* track = ctx;
+    track->seen = 1;
+    track->last = *op;
+    track->pool_visits++;
+}
+
+static void pool_track_list_cached(NvnPoolTracker* track, const NvnOpList* list);
+
+static void pool_track_call(void* ctx, uint64_t handle) {
+    NvnPoolTracker* track = ctx;
+    if (track->depth >= NVN_CALL_DEPTH_MAX) return;
+    const NvnOpList* target = nvn_list_find(track->store, handle);
+    if (!target) return;
+    track->depth++;
+    pool_track_list_cached(track, target);
+    track->depth--;
+}
+
+static void pool_track_list_cached(NvnPoolTracker* track, const NvnOpList* list) {
+    const uint32_t depth = track->depth;
+    const uint32_t slot = pool_track_slot(list, depth);
+    const NvnPoolTrackEntry* hit = &track->cache[slot];
+    if (hit->valid && hit->list == list && hit->depth == depth) {
+        if (hit->seen) {
+            track->seen = 1;
+            track->last = hit->last;
+        }
+        return;
+    }
+    const int previous_seen = track->seen;
+    const NvnOpPool previous_last = track->last;
+    track->seen = 0;
+    track->last = (NvnOpPool){0, 0, 0};
+    (void)nvn_oplist_walk_pool_calls_bytes(list, 0, pool_track_pool, pool_track_call, track);
+    NvnPoolTrackEntry entry = {0};
+    entry.list = list;
+    entry.last = track->last;
+    entry.depth = depth;
+    entry.valid = 1;
+    entry.seen = (uint8_t)(track->seen ? 1u : 0u);
+    track->cache[slot] = entry;
+    if (!track->seen) {
+        track->seen = previous_seen;
+        track->last = previous_last;
+    }
+}
+
+int nvn_oplist_pool_track_init(NvnPoolTracker* track, const NvnListStore* store, uint32_t depth) {
+    if (!track || !store) return 0;
+    memset(track, 0, sizeof *track);
+    track->store = store;
+    track->depth = depth;
+    return 1;
+}
+
+int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, size_t from_byte) {
+    if (!track || !track->store || !list) return 0;
+    return nvn_oplist_walk_pool_calls_bytes(list, from_byte, pool_track_pool, pool_track_call, track);
 }
 
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed) {
@@ -151,7 +233,7 @@ int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, u
                 have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
             if (have_side && side_ordinal == src_k) {
                 if (nvn_opcode_has_native_side((NvnOpCode)header.code))
-                    (void)nvn_side_append(&dst->side, base + src_k, side_block, side_bytes);
+                    (void)nvn_side_append_valid(&dst->side, base + src_k, side_block, side_bytes);
                 have_side = nvn_side_next(src_side, &side_pos, &side_ordinal, &side_block, &side_bytes);
             }
         }

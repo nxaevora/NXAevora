@@ -35,6 +35,9 @@ int nvn_side_valid(const NvnNativeSide* side);
    block or side is malformed, op_ordinal is not after the last record, or memory is out of. The side is unchanged
    then. */
 int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes);
+/* The same append without the O(n) validation of the records already in the side. The caller must ensure that *side
+   is NULL or valid (nvn_side_valid(*side)). The side is unchanged on failure. */
+int nvn_side_append_valid(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes);
 /* Reads the record at *pos (start at NVN_SIDE_HEADER_BYTES), then moves *pos past it. 0 at the end or on a malformed
    side. */
 int nvn_side_next(const NvnNativeSide* side, size_t* pos, uint32_t* op_ordinal, const void** block,

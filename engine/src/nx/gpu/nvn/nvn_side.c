@@ -87,13 +87,15 @@ int nvn_side_find(const NvnNativeSide* side, uint32_t op_ordinal, const void** b
     return 0;
 }
 
-int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes) {
+static int side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes,
+                       int full_check) {
     if (!side || !side_block_valid(block, block_bytes)) return 0;
     if (block_bytes > UINT32_MAX - NVN_SIDE_RECORD_HEADER_BYTES) return 0;
     const uint32_t record_bytes = NVN_SIDE_RECORD_HEADER_BYTES + block_bytes;
     NvnNativeSide* current = *side;
     if (current) {
-        if (!side_header_valid(current) || op_ordinal <= current->last_ordinal) return 0;
+        const int ok = full_check ? nvn_side_valid(current) : side_header_valid(current);
+        if (!ok || op_ordinal <= current->last_ordinal) return 0;
     }
     const uint32_t used = current ? current->bytes : NVN_SIDE_HEADER_BYTES;
     if (used > UINT32_MAX - record_bytes) return 0;
@@ -139,6 +141,14 @@ int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block
     side_header_out->reserved = 0;
     *side = fresh;
     return 1;
+}
+
+int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes) {
+    return side_append(side, op_ordinal, block, block_bytes, 1);
+}
+
+int nvn_side_append_valid(NvnNativeSide** side, uint32_t op_ordinal, const void* block, uint32_t block_bytes) {
+    return side_append(side, op_ordinal, block, block_bytes, 0);
 }
 
 void nvn_side_free(NvnNativeSide* side) {

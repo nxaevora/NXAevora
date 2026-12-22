@@ -911,19 +911,25 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
     nvn_gpu_unmap_range(p->gpu_address, p->storage, p->size);
     nvn_gpu_unmap_range(p->block_linear_address, p->storage, p->size);
 }
-/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. */
-static void pool_record_put(u64 pool, const MemoryPoolRec* rec) {
+/* Files the record of a pool that Initialize made. Takes objs_lock exclusive, for the object table. 1 on success;
+   0 when the buffer index cannot take the pool, after it removes the object record again. */
+static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     objs_lock_take();
     NvnObj* o = nvn_objtab_put(&objs, pool, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
     if (!o) fatal("nvn-native: out of memory for the record of memory pool %llx\n", (unsigned long long)pool);
     *(MemoryPoolRec*)o->data = *rec;
+    int ok = 1;
     if (rec->gpu_address &&
-        !nvn_buffer_index_pool_set(&buffer_index_map, pool, o->generation, rec->gpu_address, rec->size))
+        !nvn_buffer_index_pool_set(&buffer_index_map, pool, o->generation, rec->gpu_address, rec->size)) {
         LOG_LIMIT(BUFFER_INDEX_LOG_LIMIT,
                   "nvn-native: memory pool index pool=%llx gpu=%llx size=%llx: cannot keep the index\n",
                   (unsigned long long)pool, (unsigned long long)rec->gpu_address, (unsigned long long)rec->size);
+        nvn_objtab_remove(&objs, pool);
+        ok = 0;
+    }
     objs_epoch_bump();
     pm_unlock(&objs_lock);
+    return ok;
 }
 /* Removes the pool record of a failed Initialize, so that the address keeps no record. Takes objs_lock exclusive. */
 static void pool_record_remove(u64 pool) {
@@ -991,7 +997,12 @@ static void h_memory_pool_initialize(CPU* c, u64 entry) {
         rec = (MemoryPoolRec){.device = b.device, .storage = b.storage, .size = b.size,
                               .gpu_address = address, .block_linear_address = block_linear, .flags = flags};
     }
-    pool_record_put(c->x[0], &rec);
+    if (!pool_record_put(c->x[0], &rec)) {
+        pool_unmap_ranges(&rec);
+        nvn_gpu_va_free(address, va_size);
+        c->x[0] = 0;
+        return;
+    }
     c->x[0] = 1;
 }
 
@@ -1452,11 +1463,14 @@ static int buffer_initialize(u64 addr, uint32_t generation, BufferRec* r, const 
     if (pool->gpu_address && b->offset <= UINT64_MAX - pool->gpu_address) {
         const u64 base = pool->gpu_address + b->offset;
         if (!nvn_buffer_index_remember(&buffer_index_map, b->pool, r->pool_generation, addr, generation, base,
-                                       b->size))
+                                       b->size)) {
             LOG_LIMIT(BUFFER_INDEX_LOG_LIMIT,
                       "nvn-native: buffer index buffer=%llx pool=%llx base=%llx size=%llx: cannot keep the index\n",
                       (unsigned long long)addr, (unsigned long long)b->pool, (unsigned long long)base,
                       (unsigned long long)b->size);
+            *r = (BufferRec){0};
+            return 0;
+        }
     }
     objs_epoch_bump();
     return 1;
@@ -4877,43 +4891,15 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
     command_unhold(&hold);
 }
 /* The record-time texture-pool cache of a command buffer follows replay order (nvn_replay.c): a pool op sets it, and a
-   CALL op runs its target list inline at its position. The ops of one list are read by nvn_oplist_walk_pool_calls;
-   this tracker recurses into CALL targets with the replay depth cap and skips dead targets. The caller holds
-   lists_lock or holds a reference to the walked list and its CALL targets. */
-typedef struct {
-    const NvnListStore* store;
-    uint32_t depth; /* replay depth of the list walked now: 0 for cb->open, 1 for a list called from cb->open */
-    int seen;
-    NvnOpPool last;
-} CommandPoolTrack;
-
-static void command_pool_track_list(CommandPoolTrack* track, const NvnOpList* list, uint32_t from);
-
-static void command_pool_track_pool(void* ctx, const NvnOpPool* op) {
-    CommandPoolTrack* track = ctx;
-    track->seen = 1;
-    track->last = *op;
-}
-
-static void command_pool_track_call(void* ctx, uint64_t handle) {
-    CommandPoolTrack* track = ctx;
-    if (track->depth >= NVN_CALL_DEPTH_MAX) return;
-    const NvnOpList* target = nvn_list_find(track->store, handle);
-    if (!target) return;
-    track->depth++;
-    command_pool_track_list(track, target, 0);
-    track->depth--;
-}
-
-static void command_pool_track_list(CommandPoolTrack* track, const NvnOpList* list, uint32_t from) {
-    (void)nvn_oplist_walk_pool_calls(list, from, command_pool_track_pool, command_pool_track_call, track);
-}
-
-/* Sets cb->texture_pool and cb->texture_pool_generation to the last pool event of list's ops in [from, ops), in
+   CALL op runs its target list inline at its position. nvn_oplist_pool_track follows CALL targets up to the replay
+   depth cap, skips dead targets and caches each target's summary. The caller holds lists_lock or holds a reference
+   to the walked list and its CALL targets. */
+/* Sets cb->texture_pool and cb->texture_pool_generation to the last pool event of list's ops in [from_byte, used), in
    replay order, when there is one; leaves the cache unchanged otherwise. */
-static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, uint32_t from, uint32_t depth) {
-    CommandPoolTrack track = {&lists, depth, 0, {0, 0, 0}};
-    command_pool_track_list(&track, list, from);
+static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size_t from_byte, uint32_t depth) {
+    NvnPoolTracker track;
+    if (!nvn_oplist_pool_track_init(&track, &lists, depth)) return;
+    (void)nvn_oplist_pool_track_list(&track, list, from_byte);
     if (track.seen) {
         cb->texture_pool = track.last.pool;
         cb->texture_pool_generation = track.last.generation;
@@ -4961,12 +4947,12 @@ static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, co
         return;
     }
     uint64_t failed = 0;
-    const uint32_t base = cb->open.ops;
+    const size_t base_byte = cb->open.used;
     if (!nvn_oplist_copy(&cb->open, src, &lists, &failed)) {
         if (failed) command_dropped(cb, operation, "handle is not a live list", failed);
         else command_dropped(cb, operation, "the command list is full", src->ops);
     }
-    command_pool_track(cb, &cb->open, base, 0);
+    command_pool_track(cb, &cb->open, base_byte, 0);
 }
 static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
     (void)entry;

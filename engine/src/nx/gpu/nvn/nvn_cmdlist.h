@@ -498,6 +498,11 @@ typedef void (*NvnOpCallWalkFn)(void* ctx, uint64_t handle);
    0 when list is NULL or from > list->ops (nothing is reported then), else 1. from == list->ops reports nothing. */
 int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWalkFn pool_fn, NvnOpCallWalkFn call_fn,
                                void* ctx);
+/* Walks the ops of list from byte offset from_byte to list->used with the same callbacks as
+   nvn_oplist_walk_pool_calls. from_byte must be 0 or a saved list->used value (an op offset). 0 when list is NULL,
+   from_byte is over list->used, or the bytes from from_byte do not form whole ops up to list->used; else 1. */
+int nvn_oplist_walk_pool_calls_bytes(const NvnOpList* list, size_t from_byte, NvnOpPoolWalkFn pool_fn,
+                                     NvnOpCallWalkFn call_fn, void* ctx);
 void nvn_oplist_free(NvnOpList* list);
 /* 1 for the op codes that keep a native side record. */
 int nvn_opcode_has_native_side(NvnOpCode code);
@@ -522,6 +527,29 @@ typedef struct {
     uint32_t next_generation;
     uint32_t leaked; /* references that an out of memory stopped from going (the lists stay) */
 } NvnListStore;
+
+#define NVN_POOL_TRACK_CACHE_SLOTS 64u /* direct-mapped last-pool summaries of called lists, by list and depth */
+typedef struct {
+    const NvnOpList* list;
+    NvnOpPool last;
+    uint32_t depth;
+    uint8_t valid, seen;
+} NvnPoolTrackEntry;
+typedef struct {
+    const NvnListStore* store;
+    NvnOpPool last;
+    uint64_t pool_visits; /* pool ops read by the uncached walks of this tracker */
+    uint32_t depth;       /* replay depth of the list walked now: 0 for cb->open, 1 for a list called from cb->open */
+    int seen;
+    NvnPoolTrackEntry cache[NVN_POOL_TRACK_CACHE_SLOTS];
+} NvnPoolTracker;
+/* Prepares tracker as an empty replay-order walk in store: a SET_TEXTURE_POOL sets last and seen, a CALL follows
+   its live target from depth + 1 up to NVN_CALL_DEPTH_MAX and caches the last-pool summary of each target by list
+   and replay depth. 1 on success, 0 when track or store is NULL. The caller keeps store and its lists unchanged. */
+int nvn_oplist_pool_track_init(NvnPoolTracker* track, const NvnListStore* store, uint32_t depth);
+/* Walks list from byte offset from_byte (0 for the whole list) with track, as nvn_oplist_pool_track_init says.
+   1 on success, 0 when track, track->store or list is NULL or from_byte is not a valid op offset in list. */
+int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, size_t from_byte);
 
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */

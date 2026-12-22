@@ -356,6 +356,30 @@ static void test_buffer_index_growth(void) {
     nvn_buffer_index_free(&pools);
 }
 
+static void test_buffer_index_insertion_failure(void) {
+    NvnBufferIndexMap map = {0};
+    uint64_t buffer = 0;
+    uint32_t generation = 0;
+    CHECK(!nvn_buffer_index_pool_set(NULL, 0x1000, 1, 0x100000, 0x1000));
+    CHECK(!nvn_buffer_index_pool_set(&map, 0, 1, 0x100000, 0x1000)); /* pool 0 is refused */
+    CHECK(map.used == 0u && map.capacity == 0u);
+    CHECK(nvn_buffer_index_pool_set(&map, 0x1000, 1, 0x100000, 0x1000));
+    CHECK(nvn_buffer_index_remember(&map, 0x1000, 1, 0xA000, 7, 0x100100, 0x100));
+    const uint32_t used = map.used;
+    /* Every refused insertion returns 0 and keeps the existing index entry intact. */
+    CHECK(!nvn_buffer_index_pool_set(&map, 0, 2, 0x200000, 0x1000));
+    CHECK(!nvn_buffer_index_remember(&map, 0x2000, 1, 0xB000, 8, 0x200000, 0x100));
+    CHECK(!nvn_buffer_index_remember(&map, 0x1000, 1, 0, 8, 0x100200, 0x100));
+    CHECK(map.used == used);
+    CHECK(!nvn_buffer_index_find_addr(&map, 0x200000, 0x10, &buffer, &generation));
+    CHECK(nvn_buffer_index_find_addr(&map, 0x100140, 0x20, &buffer, &generation));
+    CHECK(buffer == 0xA000 && generation == 7);
+    CHECK(nvn_buffer_index_remember(&map, 0x1000, 1, 0xB000, 8, 0x100200, 0x100));
+    CHECK(nvn_buffer_index_find_addr(&map, 0x100240, 0x20, &buffer, &generation));
+    CHECK(buffer == 0xB000 && generation == 8);
+    nvn_buffer_index_free(&map);
+}
+
 static void test_buffer_index_resolve_path(void) {
     NvnResolveCache cache = {0};
     NvnBufferIndexMap map = {0};
@@ -393,6 +417,7 @@ int main(void) {
     test_buffer_index_pools();
     test_buffer_index_generation();
     test_buffer_index_growth();
+    test_buffer_index_insertion_failure();
     test_buffer_index_resolve_path();
     if (failures) {
         printf("%d failures\n", failures);

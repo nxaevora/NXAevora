@@ -307,6 +307,46 @@ static void test_side_append_sequence(void) {
     nvn_side_free(side);
 }
 
+static void test_side_append_checked(void) {
+    NvnNativeRasterDiscard b16;
+    fill_raster_discard(&b16);
+    NvnNativeBindTexture b24;
+    fill_bind_texture(&b24);
+
+    NvnNativeSide* side = NULL;
+    CHECK(nvn_side_append(&side, 2u, &b16, (uint32_t)sizeof b16));
+    CHECK(nvn_side_append(&side, 5u, &b24, (uint32_t)sizeof b24));
+    CHECK(side != NULL && side->bytes == 72u && side->records == 2u && side->last_ordinal == 5u);
+    uint8_t before[128];
+    memcpy(before, side->data, 72u);
+
+    /* The outer header stays consistent, but the first record's native block is malformed. */
+    side->data[NVN_SIDE_HEADER_BYTES + NVN_SIDE_RECORD_HEADER_BYTES] = (uint8_t)(NVN_NATIVE_VERSION + 1u);
+    uint8_t corrupted[72];
+    memcpy(corrupted, side->data, sizeof corrupted);
+    CHECK(!nvn_side_valid(side));
+    CHECK(!nvn_side_append(&side, 8u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 72u && side->records == 2u && side->last_ordinal == 5u);
+    CHECK(!memcmp(side->data, corrupted, sizeof corrupted));
+    memcpy(side->data, before, 72u);
+    CHECK(nvn_side_valid(side));
+
+    CHECK(nvn_side_append_valid(&side, 7u, &b16, (uint32_t)sizeof b16));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 7u && nvn_side_valid(side));
+    memcpy(before, side->data, 96u);
+    CHECK(!nvn_side_append_valid(&side, 7u, &b16, (uint32_t)sizeof b16));
+    CHECK(!nvn_side_append_valid(&side, 8u, NULL, (uint32_t)sizeof b16));
+    CHECK(!nvn_side_append_valid(NULL, 8u, &b16, (uint32_t)sizeof b16));
+    NvnNativeBindTexture bad = b24;
+    bad.header.native_version = NVN_NATIVE_VERSION + 1u;
+    CHECK(!nvn_side_append_valid(&side, 8u, &bad, (uint32_t)sizeof bad));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 7u);
+    CHECK(!memcmp(side->data, before, 96u));
+    CHECK(nvn_side_append_valid(&side, 9u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 128u && side->records == 4u && side->last_ordinal == 9u && nvn_side_valid(side));
+    nvn_side_free(side);
+}
+
 static void test_side_alignment_and_find(void) {
     NvnNativeRasterDiscard b16;
     fill_raster_discard(&b16);
@@ -858,6 +898,7 @@ int main(void) {
     CHECK(test_live_count == 0u && test_double_frees == 0u);
     test_side_format();
     test_side_append_sequence();
+    test_side_append_checked();
     test_side_alignment_and_find();
     test_switch_and_registration();
     test_side_copy();
