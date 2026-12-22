@@ -683,6 +683,7 @@ static void test_pool_tracker(void) {
     CHECK(nvn_oplist_pool_track_list(&track, nvn_list_find(&s, prev), 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p0.pool && track.last.generation == p0.generation);
     CHECK(track.pool_visits == 1u); /* each called list is summarized once per (list, depth) */
+    nvn_oplist_pool_track_free(&track);
     nvn_list_store_free(&s);
     CHECK(nvn_list_live(&s) == 0u && !s.leaked);
 
@@ -702,11 +703,11 @@ static void test_pool_tracker(void) {
     const size_t after_call = root.used;
     CHECK(nvn_oplist_append(&root, NVN_OP_SET_TEXTURE_POOL, &p_last, sizeof p_last));
     CHECK(nvn_list_ref(&t, target_handle));
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
     CHECK(nvn_oplist_pool_track_list(&track, &root, 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_last.pool);
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
     CHECK(nvn_oplist_pool_track_list(&track, &root, after_call) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_last.pool);
@@ -716,15 +717,15 @@ static void test_pool_tracker(void) {
     CHECK(nvn_oplist_append(&order, NVN_OP_SET_TEXTURE_POOL, &p_first, sizeof p_first));
     CHECK(nvn_oplist_append(&order, NVN_OP_CALL, &call_target, sizeof call_target));
     CHECK(nvn_list_ref(&t, target_handle));
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
     CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_target.pool && track.last.generation == p_target.generation);
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, NVN_CALL_DEPTH_MAX));
     CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_first.pool); /* the depth cap skips the CALL */
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, NVN_CALL_DEPTH_MAX - 1u));
     CHECK(nvn_oplist_pool_track_list(&track, &order, 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_target.pool);
@@ -732,7 +733,7 @@ static void test_pool_tracker(void) {
     NvnOpList dead = {0};
     CHECK(nvn_oplist_append(&dead, NVN_OP_SET_TEXTURE_POOL, &p_first, sizeof p_first));
     CHECK(nvn_oplist_append(&dead, NVN_OP_CALL, &call_dead, sizeof call_dead));
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
     CHECK(nvn_oplist_pool_track_list(&track, &dead, 0) == 1);
     CHECK(track.seen == 1 && track.last.pool == p_first.pool); /* a dead target changes nothing */
@@ -740,7 +741,7 @@ static void test_pool_tracker(void) {
     NvnOpList none = {0};
     CHECK(nvn_oplist_append(&none, NVN_OP_CALL, &call_plain, sizeof call_plain));
     CHECK(nvn_list_ref(&t, plain_handle));
-    track = (NvnPoolTracker){0};
+    nvn_oplist_pool_track_free(&track);
     CHECK(nvn_oplist_pool_track_init(&track, &t, 0u));
     CHECK(nvn_oplist_pool_track_list(&track, &none, 0) == 1);
     CHECK(track.seen == 0); /* no pool op keeps the cache unchanged */
@@ -749,6 +750,7 @@ static void test_pool_tracker(void) {
     CHECK(!nvn_oplist_pool_track_list(NULL, &none, 0));
     CHECK(!nvn_oplist_pool_track_list(&track, NULL, 0));
     CHECK(!nvn_oplist_pool_track_list(&track, &none, none.used + 1u)); /* from beyond used */
+    nvn_oplist_pool_track_free(&track);
 
     nvn_list_unref(&t, target_handle);
     nvn_list_unref(&t, target_handle);

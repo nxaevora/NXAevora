@@ -4904,6 +4904,7 @@ static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, size
         cb->texture_pool = track.last.pool;
         cb->texture_pool_generation = track.last.generation;
     }
+    nvn_oplist_pool_track_free(&track);
 }
 static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     (void)entry;

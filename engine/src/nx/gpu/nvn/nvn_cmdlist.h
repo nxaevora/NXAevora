@@ -528,8 +528,9 @@ typedef struct {
     uint32_t leaked; /* references that an out of memory stopped from going (the lists stay) */
 } NvnListStore;
 
-#define NVN_POOL_TRACK_CACHE_SLOTS 16u /* set-associative last-pool summaries of called lists, by list and depth */
-#define NVN_POOL_TRACK_CACHE_WAYS 4u   /* ways per slot: a colliding list evicts only after all ways are live */
+#define NVN_POOL_TRACK_CACHE_MIN_CAPACITY 64u /* open-addressing last-pool summaries; grows at 3/4 load, no eviction */
+#define NVN_POOL_TRACK_CACHE_MAX_LOAD_NUM 3u
+#define NVN_POOL_TRACK_CACHE_MAX_LOAD_DEN 4u
 typedef struct {
     const NvnOpList* list;
     NvnOpPool last;
@@ -542,13 +543,15 @@ typedef struct {
     uint64_t pool_visits; /* pool ops read by the uncached walks of this tracker */
     uint32_t depth;       /* replay depth of the list walked now: 0 for cb->open, 1 for a list called from cb->open */
     int seen;
-    NvnPoolTrackEntry cache[NVN_POOL_TRACK_CACHE_SLOTS][NVN_POOL_TRACK_CACHE_WAYS];
-    uint8_t next_way[NVN_POOL_TRACK_CACHE_SLOTS]; /* round-robin eviction within a slot */
+    NvnPoolTrackEntry* cache; /* open-addressing table, power-of-two capacity, grows on demand */
+    uint32_t capacity, used;
 } NvnPoolTracker;
 /* Prepares tracker as an empty replay-order walk in store: a SET_TEXTURE_POOL sets last and seen, a CALL follows
    its live target from depth + 1 up to NVN_CALL_DEPTH_MAX and caches the last-pool summary of each target by list
    and replay depth. 1 on success, 0 when track or store is NULL. The caller keeps store and its lists unchanged. */
 int nvn_oplist_pool_track_init(NvnPoolTracker* track, const NvnListStore* store, uint32_t depth);
+/* Frees the cache of track. The store and its lists are not touched. */
+void nvn_oplist_pool_track_free(NvnPoolTracker* track);
 /* Walks list from byte offset from_byte (0 for the whole list) with track, as nvn_oplist_pool_track_init says.
    1 on success, 0 when track, track->store or list is NULL or from_byte is not a valid op offset in list. */
 int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, size_t from_byte);
