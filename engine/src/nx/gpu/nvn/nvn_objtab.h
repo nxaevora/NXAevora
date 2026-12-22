@@ -56,6 +56,7 @@ typedef struct {
     uint32_t capacity; /* a power of two, or 0 before the first record */
     uint32_t used;     /* slots with an address, removed ones included */
     uint32_t next_generation;
+    uint32_t epoch; /* bumped when record liveness or a generation changes */
 } NvnObjTab;
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */

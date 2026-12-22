@@ -93,6 +93,31 @@ int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, con
     return 1;
 }
 
+int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWalkFn pool_fn, NvnOpCallWalkFn call_fn,
+                               void* ctx) {
+    if (!list || from > list->ops) return 0;
+    if (from == list->ops || (!pool_fn && !call_fn)) return 1;
+    size_t pos = 0;
+    NvnOpHeader header;
+    const void* payload;
+    uint32_t index = 0;
+    while (index < list->ops && nvn_oplist_next(list, &pos, &header, &payload)) {
+        if (index >= from) {
+            if (header.code == NVN_OP_SET_TEXTURE_POOL && header.bytes == sizeof(NvnOpPool) && pool_fn) {
+                NvnOpPool op;
+                memcpy(&op, payload, sizeof op);
+                pool_fn(ctx, &op);
+            } else if (header.code == NVN_OP_CALL && header.bytes == sizeof(NvnOpCall) && call_fn) {
+                NvnOpCall op;
+                memcpy(&op, payload, sizeof op);
+                call_fn(ctx, op.handle);
+            }
+        }
+        index++;
+    }
+    return 1;
+}
+
 int nvn_oplist_copy(NvnOpList* dst, const NvnOpList* src, NvnListStore* store, uint64_t* failed) {
     if (!dst || !src || !store || !failed) return 0;
     *failed = 0;

@@ -493,6 +493,98 @@ static void test_oplist_copy(void) {
     nvn_list_store_free(&s);
 }
 
+typedef struct {
+    int is_call;
+    NvnOpPool pool;
+    uint64_t handle;
+} WalkEvent;
+
+typedef struct {
+    WalkEvent event[8];
+    uint32_t count;
+} WalkLog;
+
+static void walk_on_pool(void* ctx, const NvnOpPool* op) {
+    WalkLog* log = ctx;
+    if (log->count < 8) {
+        log->event[log->count].is_call = 0;
+        log->event[log->count].pool = *op;
+        log->event[log->count].handle = 0;
+    }
+    log->count++;
+}
+
+static void walk_on_call(void* ctx, uint64_t handle) {
+    WalkLog* log = ctx;
+    if (log->count < 8) {
+        log->event[log->count].is_call = 1;
+        log->event[log->count].pool = (NvnOpPool){0, 0, 0};
+        log->event[log->count].handle = handle;
+    }
+    log->count++;
+}
+
+static void test_walk_pool_calls(void) {
+    NvnOpList l = {0};
+    NvnOpBarrier dummy = {0x77u, 0};
+    NvnOpPool p1 = {0x1111222233334444ull, 7u, 0};
+    NvnOpCall c1 = {0x5555666677778888ull};
+    NvnOpPool p2 = {0x9999aaaabbbbccccull, 9u, 0};
+    CHECK(nvn_oplist_append(&l, NVN_OP_BARRIER, &dummy, sizeof dummy));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p1, sizeof p1));
+    CHECK(nvn_oplist_append(&l, NVN_OP_CALL, &c1, sizeof c1));
+    CHECK(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    CHECK(l.ops == 4);
+
+    WalkLog log;
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 3);
+    CHECK(!log.event[0].is_call && log.event[0].pool.pool == p1.pool && log.event[0].pool.generation == 7u);
+    CHECK(log.event[1].is_call && log.event[1].handle == c1.handle);
+    CHECK(!log.event[2].is_call && log.event[2].pool.pool == p2.pool && log.event[2].pool.generation == 9u);
+
+    memset(&log, 0, sizeof log); /* from op index 2: the call and the pool after it */
+    CHECK(nvn_oplist_walk_pool_calls(&l, 2, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 2);
+    CHECK(log.event[0].is_call && log.event[0].handle == c1.handle);
+    CHECK(!log.event[1].is_call && log.event[1].pool.pool == p2.pool && log.event[1].pool.generation == 9u);
+
+    memset(&log, 0, sizeof log); /* from ops: the end, no event */
+    CHECK(nvn_oplist_walk_pool_calls(&l, l.ops, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* a NULL list is refused */
+    CHECK(nvn_oplist_walk_pool_calls(NULL, 0, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* from beyond ops is refused */
+    CHECK(nvn_oplist_walk_pool_calls(&l, l.ops + 1u, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(log.count == 0);
+
+    memset(&log, 0, sizeof log); /* an empty list has no event */
+    NvnOpList empty = {0};
+    CHECK(nvn_oplist_walk_pool_calls(&empty, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 0);
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, NULL, NULL, &log) == 1 && log.count == 0); /* NULL callbacks are skipped */
+    CHECK(nvn_oplist_walk_pool_calls(&l, 0, walk_on_pool, NULL, &log) == 1);
+    CHECK(log.count == 2 && !log.event[0].is_call && log.event[0].pool.pool == p1.pool);
+    CHECK(!log.event[1].is_call && log.event[1].pool.pool == p2.pool);
+    nvn_oplist_free(&l);
+
+    /* an op whose payload size is not its struct size is skipped, with no read past it */
+    NvnOpList shortlist = {0};
+    uint8_t over[16] = {0};
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_SET_TEXTURE_POOL, &p1, 8u)); /* shorter than NvnOpPool */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_CALL, NULL, 0));            /* shorter than NvnOpCall */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_CALL, over, sizeof over));  /* longer than NvnOpCall */
+    CHECK(nvn_oplist_append(&shortlist, NVN_OP_SET_TEXTURE_POOL, &p2, sizeof p2));
+    memset(&log, 0, sizeof log);
+    CHECK(nvn_oplist_walk_pool_calls(&shortlist, 0, walk_on_pool, walk_on_call, &log) == 1);
+    CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p2.pool);
+    nvn_oplist_free(&shortlist);
+}
+
 static void test_owner_claim(void) {
     uint32_t owner = 0;
     const uint32_t a = 11, b = 22;
@@ -523,6 +615,7 @@ int main(void) {
     test_find_pointer_stable();
     test_call_release();
     test_oplist_copy();
+    test_walk_pool_calls();
     test_deep_chain();
     test_many_lists();
     test_owner_claim();

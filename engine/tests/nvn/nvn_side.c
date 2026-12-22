@@ -217,6 +217,163 @@ static void test_side_format(void) {
     }
 }
 
+static void test_side_append_sequence(void) {
+    NvnNativeRasterDiscard b16;
+    fill_raster_discard(&b16);
+    NvnNativeBindTexture b24;
+    fill_bind_texture(&b24);
+
+    NvnNativeSide* side = NULL;
+    CHECK(nvn_side_append(&side, 2u, &b16, (uint32_t)sizeof b16));
+    CHECK(nvn_side_append(&side, 5u, &b24, (uint32_t)sizeof b24));
+    CHECK(nvn_side_append(&side, 9u, &b16, (uint32_t)sizeof b16));
+    /* Format rules: 16-byte side header, 8-byte record prefix, 8-byte alignment. */
+    CHECK(side != NULL && side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    CHECK(nvn_side_valid(side));
+    const NvnNativeSideHeader* header = (const NvnNativeSideHeader*)side->data;
+    CHECK(header->native_version == NVN_NATIVE_VERSION && header->native_bytes == 96u);
+    CHECK(header->record_count == 3u && header->reserved == 0u);
+    NvnSideRecordHeader record;
+    memcpy(&record, side->data + 16u, sizeof record);
+    CHECK(record.op_ordinal == 2u && record.record_bytes == 24u);
+    memcpy(&record, side->data + 40u, sizeof record);
+    CHECK(record.op_ordinal == 5u && record.record_bytes == 32u);
+    memcpy(&record, side->data + 72u, sizeof record);
+    CHECK(record.op_ordinal == 9u && record.record_bytes == 24u);
+    CHECK(!memcmp(side->data + 24u, &b16, sizeof b16));
+    CHECK(!memcmp(side->data + 48u, &b24, sizeof b24));
+    CHECK(!memcmp(side->data + 80u, &b16, sizeof b16));
+
+    uint8_t snapshot[128];
+    memcpy(snapshot, side->data, 96u);
+    CHECK(!nvn_side_append(&side, 9u, &b24, (uint32_t)sizeof b24));
+    CHECK(!nvn_side_append(&side, 7u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    CHECK(!memcmp(side->data, snapshot, 96u));
+
+    NvnNativeBindTexture bad = b24;
+    bad.header.native_version = NVN_NATIVE_VERSION + 1u;
+    CHECK(!nvn_side_append(&side, 10u, &bad, (uint32_t)sizeof bad));
+    bad = b24;
+    bad.header.native_bytes = 16u;
+    CHECK(!nvn_side_append(&side, 10u, &bad, (uint32_t)sizeof bad));
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24 - 1u));
+    CHECK(!nvn_side_append(&side, 10u, NULL, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    CHECK(!memcmp(side->data, snapshot, 96u));
+
+    NvnNativeSideHeader* mutate = (NvnNativeSideHeader*)side->data;
+    mutate->record_count = 4u;
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    memcpy(side->data, snapshot, 96u);
+    mutate = (NvnNativeSideHeader*)side->data;
+    mutate->native_bytes = 88u;
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    memcpy(side->data, snapshot, 96u);
+    mutate = (NvnNativeSideHeader*)side->data;
+    mutate->reserved = 1u;
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    memcpy(side->data, snapshot, 96u);
+    mutate = (NvnNativeSideHeader*)side->data;
+    mutate->native_version = NVN_NATIVE_VERSION + 1u;
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 3u && side->last_ordinal == 9u);
+    memcpy(side->data, snapshot, 96u);
+    side->records = 4u;
+    CHECK(!nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 96u && side->records == 4u && side->last_ordinal == 9u);
+    side->records = 3u;
+    CHECK(nvn_side_valid(side));
+
+    CHECK(nvn_side_append(&side, 10u, &b24, (uint32_t)sizeof b24));
+    CHECK(side->bytes == 128u && side->records == 4u && side->last_ordinal == 10u);
+    CHECK(nvn_side_valid(side));
+    header = (const NvnNativeSideHeader*)side->data;
+    CHECK(header->native_bytes == 128u && header->record_count == 4u);
+    memcpy(&record, side->data + 96u, sizeof record);
+    CHECK(record.op_ordinal == 10u && record.record_bytes == 32u);
+    CHECK(!memcmp(side->data + 104u, &b24, sizeof b24));
+
+    const void* block = NULL;
+    uint32_t bytes = 0u;
+    CHECK(nvn_side_find(side, 2u, &block, &bytes) && bytes == 16u && !memcmp(block, &b16, sizeof b16));
+    CHECK(nvn_side_find(side, 5u, &block, &bytes) && bytes == 24u && !memcmp(block, &b24, sizeof b24));
+    CHECK(nvn_side_find(side, 9u, &block, &bytes) && bytes == 16u && !memcmp(block, &b16, sizeof b16));
+    CHECK(nvn_side_find(side, 10u, &block, &bytes) && bytes == 24u && !memcmp(block, &b24, sizeof b24));
+    CHECK(!nvn_side_find(side, 6u, &block, &bytes));
+    nvn_side_free(side);
+}
+
+static void test_side_alignment_and_find(void) {
+    NvnNativeRasterDiscard b16;
+    fill_raster_discard(&b16);
+    NvnNativeBindTexture b24;
+    fill_bind_texture(&b24);
+
+    NvnNativeSide* side = NULL;
+    CHECK(nvn_side_append(&side, 2u, &b16, (uint32_t)sizeof b16));
+    CHECK(nvn_side_append(&side, 5u, &b24, (uint32_t)sizeof b24));
+    CHECK(nvn_side_append(&side, 9u, &b16, (uint32_t)sizeof b16));
+    CHECK(side != NULL && side->bytes == 96u && side->records == 3u && nvn_side_valid(side));
+
+    size_t pos = 16u;
+    uint32_t ordinal = 0u, bytes = 0u;
+    const void* block = NULL;
+    CHECK(nvn_side_next(side, &pos, &ordinal, &block, &bytes));
+    CHECK(ordinal == 2u && bytes == 16u && pos == 40u && block == side->data + 24u);
+    CHECK(!memcmp(block, &b16, sizeof b16));
+    CHECK(nvn_side_next(side, &pos, &ordinal, &block, &bytes));
+    CHECK(ordinal == 5u && bytes == 24u && pos == 72u && block == side->data + 48u);
+    CHECK(!memcmp(block, &b24, sizeof b24));
+    CHECK(nvn_side_next(side, &pos, &ordinal, &block, &bytes));
+    CHECK(ordinal == 9u && bytes == 16u && pos == 96u && block == side->data + 80u);
+    CHECK(!memcmp(block, &b16, sizeof b16));
+    CHECK(!nvn_side_next(side, &pos, &ordinal, &block, &bytes) && pos == 96u);
+
+    const size_t unaligned[] = {17u, 18u, 19u, 20u, 21u, 22u, 23u, 41u, 49u, 73u};
+    for (size_t i = 0; i < sizeof unaligned / sizeof unaligned[0]; i++) {
+        pos = unaligned[i];
+        CHECK(!nvn_side_next(side, &pos, &ordinal, &block, &bytes));
+        CHECK(pos == unaligned[i]);
+    }
+
+    CHECK(nvn_side_find(side, 2u, &block, &bytes) && bytes == 16u && block == side->data + 24u);
+    CHECK(!memcmp(block, &b16, sizeof b16));
+    CHECK(nvn_side_find(side, 5u, &block, &bytes) && bytes == 24u && block == side->data + 48u);
+    CHECK(!memcmp(block, &b24, sizeof b24));
+    CHECK(nvn_side_find(side, 9u, &block, &bytes) && bytes == 16u && block == side->data + 80u);
+    CHECK(!memcmp(block, &b16, sizeof b16));
+    CHECK(!nvn_side_find(side, 6u, &block, &bytes));
+    nvn_side_free(side);
+
+    /* An unaligned pos is refused even when the bytes there form a valid record for each offset. */
+    for (uint32_t r = 1u; r < NVN_SIDE_ALIGN; r++) {
+        uint8_t raw[32];
+        memset(raw, 0, sizeof raw);
+        fill_block_header(raw, (uint32_t)sizeof raw);
+        const uint32_t trap_ordinal = 100u + r, trap_record_bytes = 16u;
+        const NvnNativeHeader trap_block = {NVN_NATIVE_VERSION, trap_record_bytes - 8u};
+        memcpy(raw + 8u + r, &trap_ordinal, sizeof trap_ordinal);
+        memcpy(raw + 12u + r, &trap_record_bytes, sizeof trap_record_bytes);
+        memcpy(raw + 16u + r, &trap_block, sizeof trap_block);
+        side = NULL;
+        CHECK(nvn_side_append(&side, 11u, raw, (uint32_t)sizeof raw));
+        CHECK(side != NULL && side->bytes == 56u && side->records == 1u && nvn_side_valid(side));
+        pos = 32u + r;
+        ordinal = 0u;
+        bytes = 0u;
+        block = NULL;
+        CHECK(!nvn_side_next(side, &pos, &ordinal, &block, &bytes) && pos == 32u + r);
+        CHECK(block == NULL && ordinal == 0u && bytes == 0u);
+        CHECK(nvn_side_find(side, 11u, &block, &bytes) && bytes == 32u && block == side->data + 24u);
+        CHECK(!memcmp(block, raw, sizeof raw));
+        nvn_side_free(side);
+    }
+}
+
 static unsigned produce_calls;
 static uint32_t fake_produce(void* ctx, void* block, uint32_t cap) {
     (void)ctx;
@@ -700,6 +857,8 @@ int main(void) {
     CHECK(g_nvn_asagiri_native == 0);
     CHECK(test_live_count == 0u && test_double_frees == 0u);
     test_side_format();
+    test_side_append_sequence();
+    test_side_alignment_and_find();
     test_switch_and_registration();
     test_side_copy();
     test_side_copy_failures();

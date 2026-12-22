@@ -85,11 +85,33 @@ static void test_growth(void) {
     nvn_objtab_free(&t);
 }
 
+static void test_epoch(void) {
+    NvnObjTab t = {0};
+    uint32_t epoch = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(epoch == 0);
+    NvnObj* o = nvn_objtab_put(&t, 0x5000, NVN_OBJ_BUFFER, 8);
+    CHECK(o);
+    uint32_t after_put = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(after_put == epoch + 1u);
+    CHECK(nvn_objtab_find(&t, 0x5000) == o);
+    CHECK(!nvn_objtab_find(&t, 0x6000));
+    CHECK(nvn_objtab_valid(&t, 0x5000, o->generation));
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_put); /* find and valid do not bump */
+    CHECK(nvn_objtab_remove(&t, 0x5000));
+    uint32_t after_remove = __atomic_load_n(&t.epoch, __ATOMIC_RELAXED);
+    CHECK(after_remove == after_put + 1u);
+    CHECK(!nvn_objtab_remove(&t, 0x5000)); /* a refused call changes nothing */
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_remove);
+    nvn_objtab_free(&t);
+    CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_remove + 1u);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
     test_remove();
     test_growth();
+    test_epoch();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

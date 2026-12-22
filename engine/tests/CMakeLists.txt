@@ -681,6 +681,17 @@ add_executable(snx-test-nvn-objtab nvn/nvn_objtab.c "${PROJECT_SOURCE_DIR}/src/n
 snx_test_target(snx-test-nvn-objtab 11)
 add_test(NAME nvn_objtab COMMAND snx-test-nvn-objtab)
 
+add_executable(snx-test-nvn-resolve nvn/nvn_resolve.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_resolve.c")
+snx_test_target(snx-test-nvn-resolve 11)
+add_test(NAME nvn_resolve COMMAND snx-test-nvn-resolve)
+
+add_executable(snx-test-nvn-build nvn/nvn_build.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_build.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
+snx_test_target(snx-test-nvn-build 11)
+if(NOT WIN32)
+    target_link_libraries(snx-test-nvn-build PRIVATE m)
+endif()
+add_test(NAME nvn_build COMMAND snx-test-nvn-build)
+
 add_executable(snx-test-arceus-shot arceus_shot.c)
 snx_test_target(snx-test-arceus-shot 11)
 add_test(NAME arceus_shot COMMAND snx-test-arceus-shot)

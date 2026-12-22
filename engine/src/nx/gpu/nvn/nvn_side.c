@@ -30,7 +30,7 @@ static int side_header_valid(const NvnNativeSide* side) {
 }
 
 static int side_record_at(const NvnNativeSide* side, uint32_t pos, NvnSideRecordHeader* record) {
-    if (pos < NVN_SIDE_HEADER_BYTES || pos > side->bytes ||
+    if (pos < NVN_SIDE_HEADER_BYTES || pos > side->bytes || pos % NVN_SIDE_ALIGN != 0 ||
         side->bytes - pos < NVN_SIDE_RECORD_HEADER_BYTES)
         return 0;
     memcpy(record, side->data + pos, sizeof *record);
@@ -93,7 +93,7 @@ int nvn_side_append(NvnNativeSide** side, uint32_t op_ordinal, const void* block
     const uint32_t record_bytes = NVN_SIDE_RECORD_HEADER_BYTES + block_bytes;
     NvnNativeSide* current = *side;
     if (current) {
-        if (!nvn_side_valid(current) || op_ordinal <= current->last_ordinal) return 0;
+        if (!side_header_valid(current) || op_ordinal <= current->last_ordinal) return 0;
     }
     const uint32_t used = current ? current->bytes : NVN_SIDE_HEADER_BYTES;
     if (used > UINT32_MAX - record_bytes) return 0;

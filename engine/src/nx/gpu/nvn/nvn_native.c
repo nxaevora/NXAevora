@@ -5,12 +5,14 @@
    handler stops the game unless nvn_native_missing=0. The hook order and the trace are in nvn-design.md, 2-3 and
    2-6. */
 #include "nx/gpu/nvn/nvn_native.h"
+#include "nx/gpu/nvn/nvn_build.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/nvn/nvn_frame.h"
 #include "nx/gpu/nvn/nvn_dirty.h"
 #include "nx/gpu/nvn/diag/nvn_measure.h"
 #include "nx/gpu/nvn/diag/nvn_measure_calc.h"
 #include "nx/gpu/nvn/nvn_objtab.h"
+#include "nx/gpu/nvn/nvn_resolve.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_rt.h"
 #include "nx/gpu/nvn/diag/nvn_trace.h"
@@ -42,6 +44,10 @@
    with the call. */
 static NvnObjTab objs;
 static PMutex objs_lock = PMUTEX_INIT;
+/* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
+static void objs_epoch_bump(void) {
+    __atomic_fetch_add(&objs.epoch, 1u, __ATOMIC_RELAXED);
+}
 /* The time this thread's handlers waited for objs_lock, which native_call leaves out of the nvn_measure guest time.
    Only objs_lock_take and objs_lock_take_shared write it, and only while nvn_measure is on. */
 static _Thread_local u64 t_handler_lock_ns;
@@ -906,6 +912,7 @@ static void pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     NvnObj* o = nvn_objtab_put(&objs, pool, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
     if (!o) fatal("nvn-native: out of memory for the record of memory pool %llx\n", (unsigned long long)pool);
     *(MemoryPoolRec*)o->data = *rec;
+    objs_epoch_bump();
     pm_unlock(&objs_lock);
 }
 /* Removes the pool record of a failed Initialize, so that the address keeps no record. Takes objs_lock exclusive. */
@@ -1418,6 +1425,7 @@ static int buffer_initialize(BufferRec* r, const BufferBuilderRec* b) {
         return 0;
     }
     *r = (BufferRec){.pool = b->pool, .offset = b->offset, .size = b->size, .pool_generation = o->generation};
+    objs_epoch_bump();
     return 1;
 }
 static void h_buffer_initialize(CPU* c, u64 entry) {
@@ -1427,6 +1435,7 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     u64 addr = c->x[0];
     BufferRec* r = rec_get(addr, NVN_OBJ_BUFFER, sizeof *r);
     memset(r, 0, sizeof *r);
+    objs_epoch_bump();
     int ok = buffer_initialize(r, &b);
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made buffer */
     c->x[0] = ok;
@@ -2472,61 +2481,20 @@ static uint32_t copy_format_word_cb(void* ctx, uint32_t format) {
 }
 /* The handle of a texture bind holds only the descriptor index, so each successful registration keeps its texture
    object address and pool generation for record-time resolution. */
-#define TEXTURE_INDEX_MIN_CAPACITY 64u
 #define TEXTURE_INDEX_LOG_LIMIT 8u
-typedef struct {
-    uint64_t pool, texture;
-    uint32_t pool_generation, index, mode, reserved;
-} TextureIndexEntry;
-static TextureIndexEntry* texture_index_entries;
-static uint32_t texture_index_count, texture_index_cap;
+static NvnTextureIndexMap texture_index_map;
 
-/* Caller holds objs_lock. Stores or replaces the entry of one pool, mode and index. 0 when out of memory. */
+/* Caller holds objs_lock. */
 static int texture_index_remember(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64 texture) {
-    if (!pool || !texture) return 0;
-    for (uint32_t i = 0; i < texture_index_count; i++) {
-        TextureIndexEntry* e = &texture_index_entries[i];
-        if (e->pool == pool && e->pool_generation == pool_generation && e->mode == mode && e->index == index) {
-            e->texture = texture;
-            return 1;
-        }
-    }
-    if (texture_index_count == texture_index_cap) {
-        const uint32_t cap = texture_index_cap ? texture_index_cap * 2u : TEXTURE_INDEX_MIN_CAPACITY;
-        if (cap <= texture_index_cap) return 0;
-        TextureIndexEntry* fresh = realloc(texture_index_entries, (size_t)cap * sizeof *fresh);
-        if (!fresh) return 0;
-        texture_index_entries = fresh;
-        texture_index_cap = cap;
-    }
-    texture_index_entries[texture_index_count++] =
-        (TextureIndexEntry){pool, texture, pool_generation, index, mode, 0};
-    return 1;
+    return nvn_texture_index_remember(&texture_index_map, pool, pool_generation, mode, index, texture);
 }
-
+static int texture_index_live(void* ctx, u64 pool, uint32_t pool_generation) {
+    return nvn_objtab_valid(ctx, pool, pool_generation);
+}
 /* The texture object registered for index in one pool, or the only live registration when pool is 0. 1 with *texture. */
 static int texture_index_find(u64 pool, uint32_t pool_generation, uint32_t mode, uint32_t index, u64* texture) {
-    if (!texture) return 0;
-    u64 found = 0;
-    int matches = 0;
-    for (uint32_t i = 0; i < texture_index_count; i++) {
-        const TextureIndexEntry* e = &texture_index_entries[i];
-        if (e->index != index || e->mode != mode) continue;
-        if (pool) {
-            if (e->pool != pool || e->pool_generation != pool_generation) continue;
-        } else if (!nvn_objtab_valid(&objs, e->pool, e->pool_generation)) {
-            continue;
-        }
-        if (!matches) {
-            found = e->texture;
-            matches = 1;
-        } else if (found != e->texture) {
-            return 0;
-        }
-    }
-    if (!matches) return 0;
-    *texture = found;
-    return 1;
+    return nvn_texture_index_find(&texture_index_map, pool, pool_generation, mode, index, texture_index_live, &objs,
+                                  texture);
 }
 typedef struct {
     uint64_t at;
@@ -3452,14 +3420,15 @@ static int command_record_native(CommandBufferRec* cb, u64 addr, const char* ope
         return 0;
     }
     if (!command_record_append(cb, addr, operation, code, raw, raw_bytes)) return 0;
-    if (!g_nvn_asagiri_native || !produce) return 1;
-    const uint32_t ordinal = cb->open.ops - 1u;
+    if (!nvn_native_side_wanted(g_nvn_asagiri_native ? 1u : 0u, produce ? 1u : 0u)) return 1;
+    const uint32_t ordinal = nvn_native_side_ordinal(cb->open.ops);
     const uint32_t block_bytes = nvn_side_produce(produce, produce_ctx, block, block_cap);
-    if (!block_bytes) {
+    const uint32_t append_ok = block_bytes && nvn_oplist_side_append(&cb->open, code, ordinal, block, block_bytes)
+                                   ? 1u : 0u;
+    const NvnNativeSideOutcome outcome = nvn_native_side_outcome(block_bytes, append_ok);
+    if (outcome == NVN_NATIVE_SIDE_OMIT_BUILDER) {
         COMMAND_LOG("nvn-native: %s native side omitted: builder refused ordinal=%u\n", operation, ordinal);
-        return 1;
-    }
-    if (!nvn_oplist_side_append(&cb->open, code, ordinal, block, block_bytes)) {
+    } else if (outcome == NVN_NATIVE_SIDE_OMIT_RECORD) {
         COMMAND_LOG("nvn-native: %s native side omitted: record refused ordinal=%u bytes=%u\n", operation, ordinal,
                     block_bytes);
     }
@@ -3476,216 +3445,7 @@ static void native_header_set(NvnNativeHeader* header, uint32_t bytes) {
     header->native_version = NVN_NATIVE_VERSION;
     header->native_bytes = bytes;
 }
-#define COMMAND_STATE_FACE_FRONT 1u /* the face argument of the stencil getters: low byte */
-#define COMMAND_STATE_FACE_BACK 2u  /* the face argument of the stencil getters: high byte */
-/* Decodes one BIND_STATE into its kind-specific native block. 0 for an unknown kind. Caller holds objs_lock. */
-static uint32_t bind_state_native_build(const NvnOpBindState* op, NvnNativeBindStateBlock* native) {
-    if (!op || !native || op->kind >= (uint32_t)NVN_STATE_COUNT) return 0;
-    memset(native, 0, sizeof *native);
-    const uint32_t* w = op->w;
-    switch ((NvnStateKind)op->kind) {
-    case NVN_STATE_COLOR: {
-        NvnNativeBindStateColor* out = &native->color;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->logic_op = nvn_color_state_get_logic_op(w[0]);
-        out->alpha_test = nvn_color_state_get_alpha_test(w[0]);
-        for (uint32_t i = 0; i < NVN_NATIVE_BLEND_TARGETS; i++)
-            out->blend_enable[i] = nvn_color_state_get_blend_enable(w[0], i);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_DEPTH_STENCIL: {
-        NvnNativeBindStateDepthStencil* out = &native->depth_stencil;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->depth_test_enable = nvn_depth_stencil_state_get_depth_test_enable(w[0]);
-        out->depth_write_enable = nvn_depth_stencil_state_get_depth_write_enable(w[0]);
-        out->depth_func = nvn_depth_stencil_state_get_depth_func(w[0]);
-        out->stencil_test_enable = nvn_depth_stencil_state_get_stencil_test_enable(w[0]);
-        out->front_func = nvn_depth_stencil_state_get_stencil_func(w[0], COMMAND_STATE_FACE_FRONT);
-        out->back_func = nvn_depth_stencil_state_get_stencil_func(w[0], COMMAND_STATE_FACE_BACK);
-        uint32_t op_front[3], op_back[3];
-        nvn_depth_stencil_state_get_stencil_op(w[0], COMMAND_STATE_FACE_FRONT, op_front);
-        nvn_depth_stencil_state_get_stencil_op(w[0], COMMAND_STATE_FACE_BACK, op_back);
-        out->front_fail = op_front[0];
-        out->front_zfail = op_front[1];
-        out->front_zpass = op_front[2];
-        out->back_fail = op_back[0];
-        out->back_zfail = op_back[1];
-        out->back_zpass = op_back[2];
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_BLEND: {
-        NvnNativeBindStateBlend* out = &native->blend;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->target = nvn_blend_state_get_blend_target(w[0]);
-        out->advanced_mode = nvn_blend_state_get_advanced_mode(w[0]);
-        out->advanced_overlap = nvn_blend_state_get_advanced_overlap(w[0]);
-        out->advanced_premultiplied_src = nvn_blend_state_get_advanced_premultiplied_src(w[0]);
-        out->advanced_normalized_dst = nvn_blend_state_get_advanced_normalized_dst(w[0]);
-        nvn_blend_state_get_blend_equation(w[0], &out->rgb_equation, &out->alpha_equation);
-        nvn_blend_state_get_blend_func(w[1], out->blend_func);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_POLYGON: {
-        NvnNativeBindStatePolygon* out = &native->polygon;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->cull_face = nvn_polygon_state_get_cull_face(w[0]);
-        out->front_face = nvn_polygon_state_get_front_face(w[0]);
-        out->polygon_mode = nvn_polygon_state_get_polygon_mode(w[0]);
-        out->polygon_offset_enables = nvn_polygon_state_get_polygon_offset_enables(w[0]);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_MULTISAMPLE: {
-        NvnNativeBindStateMultisample* out = &native->multisample;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->enable = nvn_multisample_state_get_multisample_enable(w[0]);
-        out->alpha_to_coverage_enable = nvn_multisample_state_get_alpha_to_coverage_enable(w[0]);
-        out->dither = nvn_multisample_state_get_alpha_to_coverage_dither(w[0]);
-        out->sample_locations_enable = nvn_multisample_state_get_sample_locations_enable(w[0]);
-        out->grid_enable = nvn_multisample_state_get_sample_locations_grid_enable(w[0]);
-        out->samples = nvn_multisample_state_get_samples(w[0]);
-        out->coverage_modulation_mode = nvn_multisample_state_get_coverage_modulation_mode(w[0]);
-        out->raster_samples = nvn_multisample_state_get_raster_samples(w[0]);
-        out->coverage_to_color_enable = nvn_multisample_state_get_coverage_to_color_enable(w[0]);
-        out->coverage_to_color_output = nvn_multisample_state_get_coverage_to_color_output(w[0]);
-        for (uint32_t i = 0; i < 4u; i++) out->sample_locations[i] = w[1u + i];
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_CHANNEL_MASK: {
-        NvnNativeBindStateChannelMask* out = &native->channel_mask;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        for (uint32_t target = 0; target < NVN_NATIVE_CHANNEL_MASK_TARGETS; target++) {
-            uint8_t mask[NVN_NATIVE_CHANNEL_MASK_CHANNELS];
-            nvn_channel_mask_state_get_channel_mask(w[0], target, mask);
-            for (uint32_t channel = 0; channel < NVN_NATIVE_CHANNEL_MASK_CHANNELS; channel++)
-                out->channel_mask[target][channel] = mask[channel];
-        }
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_PATCH_SIZE: {
-        NvnNativeBindStatePatchSize* out = &native->patch_size;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->patches = w[0];
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_INNER_TESSELLATION: {
-        NvnNativeBindStateInnerTessellation* out = &native->inner_tessellation;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        memcpy(out->inner_levels, w, sizeof out->inner_levels);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_OUTER_TESSELLATION: {
-        NvnNativeBindStateOuterTessellation* out = &native->outer_tessellation;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        memcpy(out->outer_levels, w, sizeof out->outer_levels);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_PRIMITIVE_RESTART: {
-        NvnNativeBindStatePrimitiveRestart* out = &native->primitive_restart;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->restart_enable = (w[0] & 0xFFu) != 0 ? 1u : 0u;
-        out->restart_index = w[1];
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_STATE_RENDER_ENABLE: {
-        NvnNativeBindStateRenderEnable* out = &native->render_enable;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->kind = op->kind;
-        out->form = w[0];
-        out->condition = w[0] == NVN_RENDER_ENABLE_FORM_VALUE ? ((w[1] & 0xFFu) != 0 ? 1u : 0u) : w[1];
-        out->sync = w[0] == NVN_RENDER_ENABLE_FORM_CONDITIONAL ? ((uint64_t)w[2] << 32) | w[3] : 0;
-        return (uint32_t)sizeof *out;
-    }
-    default:
-        return 0;
-    }
-}
-#define COMMAND_VERTEX_ATTRIB_ENABLE_BIT 6u
-/* Decodes one BIND_VERTEX_ATTRIB: the header then count 16-byte attribute records. */
-static uint32_t vertex_attrib_native_build(const NvnOpBindVertexAttrib* op, NvnNativeBindVertexAttrib* native) {
-    if (!op || !native || op->count > NVN_VERTEX_ATTRIB_MAX) return 0;
-    memset(native, 0, sizeof *native);
-    const uint32_t bytes = NVN_NATIVE_HEADER_BYTES + op->count * NVN_NATIVE_VERTEX_ATTRIB_BYTES;
-    native_header_set(&native->header, bytes);
-    for (uint32_t i = 0; i < op->count; i++) {
-        const uint32_t w = op->w[i];
-        uint32_t format = 0;
-        uint64_t offset = 0;
-        nvn_vertex_attrib_state_get_format(w, &format, &offset);
-        NvnNativeVertexAttrib* a = &native->attribs[i];
-        a->enabled = (w >> COMMAND_VERTEX_ATTRIB_ENABLE_BIT) & 1u;
-        a->format_index = format;
-        a->relative_offset = (uint32_t)offset;
-        a->stream_index = nvn_vertex_attrib_state_get_stream_index(w);
-    }
-    return bytes;
-}
-/* Decodes one SET_RASTER into its which-specific native block. 0 for an unknown kind. */
-static uint32_t raster_native_build(const NvnOpRaster* op, NvnNativeRasterBlock* native) {
-    if (!op || !native || op->which >= (uint32_t)NVN_RASTER_KIND_COUNT) return 0;
-    memset(native, 0, sizeof *native);
-    switch ((NvnRasterKind)op->which) {
-    case NVN_RASTER_DEPTH_BOUNDS: {
-        NvnNativeRasterDepthBounds* out = &native->depth_bounds;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        out->depth_bounds_enabled = (op->w[0] & 0xFFu) != 0 ? 1u : 0u;
-        memcpy(&out->min_depth, &op->w[1], sizeof out->min_depth);
-        memcpy(&out->max_depth, &op->w[2], sizeof out->max_depth);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_RASTER_DISCARD: {
-        NvnNativeRasterDiscard* out = &native->discard;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        out->discard = (op->w[0] & 0xFFu) == 0 ? 1u : 0u;
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_RASTER_POLYGON_OFFSET_CLAMP: {
-        NvnNativeRasterPolygonOffset* out = &native->polygon_offset;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        out->polygon_offset_factor = op->w[0];
-        float units;
-        memcpy(&units, &op->w[1], sizeof units);
-        out->polygon_offset_units = units + units;
-        memcpy(&out->polygon_offset_clamp, &op->w[2], sizeof out->polygon_offset_clamp);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_RASTER_DEPTH_CLAMP: {
-        NvnNativeRasterDepthClamp* out = &native->depth_clamp;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        out->depth_clamp_near = (op->w[0] & 0xFFu) != 0 ? 1u : 0u;
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_RASTER_LINE_WIDTH: {
-        NvnNativeRasterLineWidth* out = &native->line_width;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        memcpy(&out->line_width, &op->w[0], sizeof out->line_width);
-        return (uint32_t)sizeof *out;
-    }
-    case NVN_RASTER_POINT_SIZE: {
-        NvnNativeRasterPointSize* out = &native->point_size;
-        native_header_set(&out->header, (uint32_t)sizeof *out);
-        out->which = op->which;
-        memcpy(&out->point_size, &op->w[0], sizeof out->point_size);
-        return (uint32_t)sizeof *out;
-    }
-    default:
-        return 0;
-    }
-}
+
 /* The texture handle holds the texture index in the 20 bits below the sampler field. */
 #define COMMAND_TEXTURE_INDEX_MASK ((1u << NVN_HANDLE_SAMPLER_SHIFT) - 1u)
 #define COMMAND_BUFFER_RESOLVE_LOG_LIMIT 8u
@@ -3704,10 +3464,15 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
     *texture = found;
     return 1;
 }
+/* The per-thread cache of buffer resolves. The command handlers record under the shared objs_lock on several
+   threads, so the cache is thread-local; the epoch of the object table drops the stale entries. */
+static _Thread_local NvnResolveCache t_resolve_cache;
 /* Resolves the live buffer whose pool range contains addr..addr+size. Caller holds objs_lock. 1 with address and
    generation; an overlapping or missing match gives 0. */
 static int command_resolve_buffer(u64 addr, u64 size, u64* buffer, uint32_t* generation) {
     if (!buffer || !generation) return 0;
+    const uint32_t epoch = __atomic_load_n(&objs.epoch, __ATOMIC_RELAXED);
+    if (nvn_resolve_cache_lookup(&t_resolve_cache, addr, size, epoch, buffer, generation)) return 1;
     u64 found = 0;
     uint32_t found_generation = 0;
     int matches = 0;
@@ -3732,6 +3497,7 @@ static int command_resolve_buffer(u64 addr, u64 size, u64* buffer, uint32_t* gen
     if (!matches) return 0;
     *buffer = found;
     *generation = found_generation;
+    nvn_resolve_cache_store(&t_resolve_cache, addr, size, found, found_generation, epoch);
     return 1;
 }
 typedef struct {
@@ -4825,45 +4591,7 @@ static void h_command_buffer_dispatch_compute(CPU* c, u64 entry) {
     if (cb) command_record(cb, c->x[0], name, NVN_OP_DISPATCH, &op, sizeof op);
     command_unhold(&hold);
 }
-/* Builds the BIND_PROGRAM native header and, for a compute program, its compute stage record. Graphics stage records
-   are not decoded here. */
-static void program_native_build(const NvnOpBindProgram* op, uint32_t generation, NvnNativeBindProgram* native) {
-    memset(native, 0, sizeof *native);
-    native_header_set(&native->header, NVN_NATIVE_PROGRAM_HEADER_BYTES);
-    native->program = op->program;
-    native->generation = generation;
-    native->stage_mask = op->stage_mask;
-    native->set_ns = op->set_ns;
-    native->program_mask = op->program_mask;
-    if ((op->program_mask & (1u << NVN_PROGRAM_STAGE_COMPUTE)) && op->word_count == NVN_PROGRAM_COMPUTE_WORDS) {
-        NvnProgramComputeIn compute;
-        if (nvn_program_compute_from_words(op->words, NVN_PROGRAM_COMPUTE_WORDS, &compute)) {
-            NvnNativeProgramStage* stage = &native->stages[0];
-            stage->stage = NVN_PROGRAM_STAGE_COMPUTE;
-            stage->kind = NVN_NATIVE_PROGRAM_STAGE_KIND_COMPUTE;
-            stage->fields.compute.code_offset = compute.code_offset;
-            stage->fields.compute.cb_offset = compute.cb_offset;
-            stage->fields.compute.h6fc = compute.h6fc;
-            stage->fields.compute.h710 = compute.h710;
-            stage->fields.compute.h70c = compute.h70c;
-            stage->fields.compute.block_x = compute.block_x;
-            stage->fields.compute.block_y = compute.block_y;
-            stage->fields.compute.block_z = compute.block_z;
-            stage->fields.compute.shared_bytes = compute.shared_bytes;
-            stage->fields.compute.local_pos = compute.local_pos;
-            stage->fields.compute.local_neg = compute.local_neg;
-            stage->fields.compute.local_crs = compute.local_crs;
-            stage->fields.compute.barriers = compute.barriers;
-            stage->fields.compute.h6f8 = compute.h6f8;
-            stage->fields.compute.h778_low = compute.h778_low;
-            stage->fields.compute.h778_high = compute.h778_high;
-            stage->fields.compute.flags = compute.flags;
-            native->stage_count = 1;
-        }
-    }
-    native->header.native_bytes =
-        NVN_NATIVE_PROGRAM_HEADER_BYTES + native->stage_count * NVN_NATIVE_PROGRAM_STAGE_BYTES;
-}
+
 typedef struct {
     const NvnOpBindProgram* op;
 } ProgramNativeCtx;
@@ -5124,6 +4852,49 @@ static void h_command_buffer_set_alpha_ref(CPU* c, u64 entry) {
     if (cb) command_record(cb, c->x[0], name, NVN_OP_SET_ALPHA_REF, &op, sizeof op);
     command_unhold(&hold);
 }
+/* The record-time texture-pool cache of a command buffer follows replay order (nvn_replay.c): a pool op sets it, and a
+   CALL op runs its target list inline at its position. The ops of one list are read by nvn_oplist_walk_pool_calls;
+   this tracker recurses into CALL targets with the replay depth cap and skips dead targets. The caller holds
+   lists_lock or holds a reference to the walked list and its CALL targets. */
+typedef struct {
+    const NvnListStore* store;
+    uint32_t depth; /* replay depth of the list walked now: 0 for cb->open, 1 for a list called from cb->open */
+    int seen;
+    NvnOpPool last;
+} CommandPoolTrack;
+
+static void command_pool_track_list(CommandPoolTrack* track, const NvnOpList* list, uint32_t from);
+
+static void command_pool_track_pool(void* ctx, const NvnOpPool* op) {
+    CommandPoolTrack* track = ctx;
+    track->seen = 1;
+    track->last = *op;
+}
+
+static void command_pool_track_call(void* ctx, uint64_t handle) {
+    CommandPoolTrack* track = ctx;
+    if (track->depth >= NVN_CALL_DEPTH_MAX) return;
+    const NvnOpList* target = nvn_list_find(track->store, handle);
+    if (!target) return;
+    track->depth++;
+    command_pool_track_list(track, target, 0);
+    track->depth--;
+}
+
+static void command_pool_track_list(CommandPoolTrack* track, const NvnOpList* list, uint32_t from) {
+    (void)nvn_oplist_walk_pool_calls(list, from, command_pool_track_pool, command_pool_track_call, track);
+}
+
+/* Sets cb->texture_pool and cb->texture_pool_generation to the last pool event of list's ops in [from, ops), in
+   replay order, when there is one; leaves the cache unchanged otherwise. */
+static void command_pool_track(CommandBufferRec* cb, const NvnOpList* list, uint32_t from, uint32_t depth) {
+    CommandPoolTrack track = {&lists, depth, 0, {0, 0, 0}};
+    command_pool_track_list(&track, list, from);
+    if (track.seen) {
+        cb->texture_pool = track.last.pool;
+        cb->texture_pool_generation = track.last.generation;
+    }
+}
 static void h_command_buffer_call_commands(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -5142,12 +4913,16 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                     command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
                 } else {
                     pm_lock(&lists_lock);
-                    const int live = nvn_list_ref(&lists, op.handle);
-                    pm_unlock(&lists_lock);
-                    if (!live)
+                    const NvnOpList* target = nvn_list_find(&lists, op.handle);
+                    const int live = target && nvn_list_ref(&lists, op.handle);
+                    if (!live) {
+                        pm_unlock(&lists_lock);
                         command_dropped(cb, name, "handle is not a live list", op.handle);
-                    else
-                        command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
+                    } else {
+                        if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op))
+                            command_pool_track(cb, target, 0, 1u);
+                        pm_unlock(&lists_lock);
+                    }
                 }
             }
     }
@@ -5162,10 +4937,12 @@ static void command_copy_commands(CommandBufferRec* cb, const NvnOpList* src, co
         return;
     }
     uint64_t failed = 0;
+    const uint32_t base = cb->open.ops;
     if (!nvn_oplist_copy(&cb->open, src, &lists, &failed)) {
         if (failed) command_dropped(cb, operation, "handle is not a live list", failed);
         else command_dropped(cb, operation, "the command list is full", src->ops);
     }
+    command_pool_track(cb, &cb->open, base, 0);
 }
 static void h_command_buffer_copy_commands(CPU* c, u64 entry) {
     (void)entry;

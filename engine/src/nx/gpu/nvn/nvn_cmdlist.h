@@ -489,6 +489,15 @@ static inline int nvn_oplist_marked(const NvnOpList* list) { return g_nvn_oplist
 int nvn_oplist_append(NvnOpList* list, NvnOpCode code, const void* payload, uint32_t bytes);
 /* The op at *pos, then *pos moves to the next one. 0 at the end of the list. */
 int nvn_oplist_next(const NvnOpList* list, size_t* pos, NvnOpHeader* header, const void** payload);
+/* Receives one SET_TEXTURE_POOL payload or one CALL handle of nvn_oplist_walk_pool_calls, in op order. */
+typedef void (*NvnOpPoolWalkFn)(void* ctx, const NvnOpPool* op);
+typedef void (*NvnOpCallWalkFn)(void* ctx, uint64_t handle);
+/* Walks the ops of list with an op index in [from, list->ops) in op order, with no allocation and no list store
+   access. Reports each NVN_OP_SET_TEXTURE_POOL op with exactly sizeof(NvnOpPool) payload bytes to pool_fn and each
+   NVN_OP_CALL op with exactly sizeof(NvnOpCall) payload bytes to call_fn, each with ctx; a NULL callback is skipped.
+   0 when list is NULL or from > list->ops (nothing is reported then), else 1. from == list->ops reports nothing. */
+int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWalkFn pool_fn, NvnOpCallWalkFn call_fn,
+                               void* ctx);
 void nvn_oplist_free(NvnOpList* list);
 /* 1 for the op codes that keep a native side record. */
 int nvn_opcode_has_native_side(NvnOpCode code);
