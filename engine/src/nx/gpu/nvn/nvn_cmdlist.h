@@ -528,7 +528,8 @@ typedef struct {
     uint32_t leaked; /* references that an out of memory stopped from going (the lists stay) */
 } NvnListStore;
 
-#define NVN_POOL_TRACK_CACHE_SLOTS 64u /* direct-mapped last-pool summaries of called lists, by list and depth */
+#define NVN_POOL_TRACK_CACHE_SLOTS 16u /* set-associative last-pool summaries of called lists, by list and depth */
+#define NVN_POOL_TRACK_CACHE_WAYS 4u   /* ways per slot: a colliding list evicts only after all ways are live */
 typedef struct {
     const NvnOpList* list;
     NvnOpPool last;
@@ -541,7 +542,8 @@ typedef struct {
     uint64_t pool_visits; /* pool ops read by the uncached walks of this tracker */
     uint32_t depth;       /* replay depth of the list walked now: 0 for cb->open, 1 for a list called from cb->open */
     int seen;
-    NvnPoolTrackEntry cache[NVN_POOL_TRACK_CACHE_SLOTS];
+    NvnPoolTrackEntry cache[NVN_POOL_TRACK_CACHE_SLOTS][NVN_POOL_TRACK_CACHE_WAYS];
+    uint8_t next_way[NVN_POOL_TRACK_CACHE_SLOTS]; /* round-robin eviction within a slot */
 } NvnPoolTracker;
 /* Prepares tracker as an empty replay-order walk in store: a SET_TEXTURE_POOL sets last and seen, a CALL follows
    its live target from depth + 1 up to NVN_CALL_DEPTH_MAX and caches the last-pool summary of each target by list

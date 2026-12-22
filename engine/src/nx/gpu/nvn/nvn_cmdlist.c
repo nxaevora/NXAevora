@@ -161,26 +161,35 @@ static void pool_track_call(void* ctx, uint64_t handle) {
 static void pool_track_list_cached(NvnPoolTracker* track, const NvnOpList* list) {
     const uint32_t depth = track->depth;
     const uint32_t slot = pool_track_slot(list, depth);
-    const NvnPoolTrackEntry* hit = &track->cache[slot];
-    if (hit->valid && hit->list == list && hit->depth == depth) {
-        if (hit->seen) {
-            track->seen = 1;
-            track->last = hit->last;
+    /* Search all ways in the slot for a matching entry. */
+    for (uint32_t way = 0; way < NVN_POOL_TRACK_CACHE_WAYS; way++) {
+        const NvnPoolTrackEntry* hit = &track->cache[slot][way];
+        if (hit->valid && hit->list == list && hit->depth == depth) {
+            if (hit->seen) {
+                track->seen = 1;
+                track->last = hit->last;
+            }
+            return;
         }
-        return;
     }
     const int previous_seen = track->seen;
     const NvnOpPool previous_last = track->last;
     track->seen = 0;
     track->last = (NvnOpPool){0, 0, 0};
     (void)nvn_oplist_walk_pool_calls_bytes(list, 0, pool_track_pool, pool_track_call, track);
+    /* Store in an invalid way, or evict round-robin when all ways are live. */
+    uint32_t way = track->next_way[slot];
+    for (uint32_t w = 0; w < NVN_POOL_TRACK_CACHE_WAYS; w++) {
+        if (!track->cache[slot][w].valid) { way = w; break; }
+    }
     NvnPoolTrackEntry entry = {0};
     entry.list = list;
     entry.last = track->last;
     entry.depth = depth;
     entry.valid = 1;
     entry.seen = (uint8_t)(track->seen ? 1u : 0u);
-    track->cache[slot] = entry;
+    track->cache[slot][way] = entry;
+    track->next_way[slot] = (uint8_t)((way + 1u) % NVN_POOL_TRACK_CACHE_WAYS);
     if (!track->seen) {
         track->seen = previous_seen;
         track->last = previous_last;
