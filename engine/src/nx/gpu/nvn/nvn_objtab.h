@@ -51,12 +51,22 @@ typedef struct {
     void* data;          /* the host state, zero filled at creation */
 } NvnObj;
 
+/* Callbacks for indexes derived from the table. forget runs before a live record is replaced or removed. */
+typedef void (*NvnObjTabForgetFn)(void* ctx, uint64_t addr, uint32_t kind, void* data);
+typedef void (*NvnObjTabReleaseFn)(void* ctx);
+typedef struct {
+    void* ctx;
+    NvnObjTabForgetFn forget;
+    NvnObjTabReleaseFn release;
+} NvnObjTabHooks;
+
 typedef struct {
     NvnObj* slot;
     uint32_t capacity; /* a power of two, or 0 before the first record */
     uint32_t used;     /* slots with an address, removed ones included */
     uint32_t next_generation;
-    uint32_t epoch; /* bumped when record liveness or a generation changes */
+    uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
+    NvnObjTabHooks hooks;
 } NvnObjTab;
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */

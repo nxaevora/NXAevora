@@ -45,6 +45,7 @@ static int grow(NvnObjTab* t) {
 }
 
 void nvn_objtab_free(NvnObjTab* t) {
+    if (t->hooks.release) t->hooks.release(t->hooks.ctx);
     for (uint32_t i = 0; i < t->capacity; i++) free(t->slot[i].data);
     free(t->slot);
     t->slot = NULL;
@@ -75,6 +76,7 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
         o->addr = addr;
         t->used++;
     }
+    if (o->kind != NVN_OBJ_NONE && t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, o->kind, o->data);
     free(o->data);
     o->data = data;
     o->kind = kind;
@@ -86,6 +88,7 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
 int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o) return 0;
+    if (t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, o->kind, o->data);
     free(o->data);
     o->data = NULL;
     o->kind = NVN_OBJ_NONE;

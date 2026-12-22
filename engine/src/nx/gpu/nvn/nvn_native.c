@@ -39,10 +39,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BUFFER_INDEX_LOG_LIMIT 8u
 /* The host's records of the NVN objects. The game's object memory is never written (nvn-design.md, 2-1). Handlers
    take objs_lock for the whole call (shared for the command buffer handlers), and their pointers into a record end
    with the call. */
-static NvnObjTab objs;
+static NvnBufferIndexMap buffer_index_map;
+static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* data);
+static void buffer_index_release(void* ctx);
+static NvnObjTab objs = {
+    .hooks = {.ctx = &buffer_index_map, .forget = buffer_index_forget, .release = buffer_index_release}};
 static PMutex objs_lock = PMUTEX_INIT;
 /* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
 static void objs_epoch_bump(void) {
@@ -912,6 +917,11 @@ static void pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     NvnObj* o = nvn_objtab_put(&objs, pool, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec));
     if (!o) fatal("nvn-native: out of memory for the record of memory pool %llx\n", (unsigned long long)pool);
     *(MemoryPoolRec*)o->data = *rec;
+    if (rec->gpu_address &&
+        !nvn_buffer_index_pool_set(&buffer_index_map, pool, o->generation, rec->gpu_address, rec->size))
+        LOG_LIMIT(BUFFER_INDEX_LOG_LIMIT,
+                  "nvn-native: memory pool index pool=%llx gpu=%llx size=%llx: cannot keep the index\n",
+                  (unsigned long long)pool, (unsigned long long)rec->gpu_address, (unsigned long long)rec->size);
     objs_epoch_bump();
     pm_unlock(&objs_lock);
 }
@@ -1336,6 +1346,20 @@ DESCRIPTOR_POOL_MEMORY_HANDLERS(sampler, NVN_OBJ_SAMPLER_POOL)
 /* Buffers (G7, decision 1 of the 3c design): a buffer holds its pool (address and generation), offset and size. */
 typedef struct { uint64_t device, pool, offset, size; } BufferBuilderRec;
 typedef struct { uint64_t pool, offset, size; uint32_t pool_generation; } BufferRec;
+/* Removes the derive index entries of a live record before objtab replaces or removes it. Caller holds objs_lock. */
+static void buffer_index_forget(void* ctx, uint64_t addr, uint32_t kind, void* data) {
+    NvnBufferIndexMap* map = ctx;
+    if (!map) return;
+    if (kind == (uint32_t)NVN_OBJ_BUFFER && data) {
+        const BufferRec* b = data;
+        if (b->pool) nvn_buffer_index_remove(map, b->pool, b->pool_generation, addr);
+    } else if (kind == (uint32_t)NVN_OBJ_MEMORY_POOL) {
+        nvn_buffer_index_pool_remove(map, addr);
+    }
+}
+static void buffer_index_release(void* ctx) {
+    nvn_buffer_index_free((NvnBufferIndexMap*)ctx);
+}
 #define BUFFER_LOSS_LOG_LIMIT 8u /* a buffer used after its pool or itself ended is a game fault: log the first calls */
 static uint32_t buffer_losses;
 
@@ -1404,7 +1428,7 @@ static void h_buffer_builder_get_memory_offset(CPU* c, u64 entry) {
     c->x[0] = buffer_builder(c->x[0])->offset;
     pm_unlock(&objs_lock);
 }
-static int buffer_initialize(BufferRec* r, const BufferBuilderRec* b) {
+static int buffer_initialize(u64 addr, uint32_t generation, BufferRec* r, const BufferBuilderRec* b) {
     NvnObj* o = nvn_objtab_find(&objs, b->pool);
     if (!o || o->kind != NVN_OBJ_MEMORY_POOL) {
         LOG("nvn-native: buffer initialization %s pool=%llx\n", b->pool ? "unknown" : "null",
@@ -1425,6 +1449,15 @@ static int buffer_initialize(BufferRec* r, const BufferBuilderRec* b) {
         return 0;
     }
     *r = (BufferRec){.pool = b->pool, .offset = b->offset, .size = b->size, .pool_generation = o->generation};
+    if (pool->gpu_address && b->offset <= UINT64_MAX - pool->gpu_address) {
+        const u64 base = pool->gpu_address + b->offset;
+        if (!nvn_buffer_index_remember(&buffer_index_map, b->pool, r->pool_generation, addr, generation, base,
+                                       b->size))
+            LOG_LIMIT(BUFFER_INDEX_LOG_LIMIT,
+                      "nvn-native: buffer index buffer=%llx pool=%llx base=%llx size=%llx: cannot keep the index\n",
+                      (unsigned long long)addr, (unsigned long long)b->pool, (unsigned long long)base,
+                      (unsigned long long)b->size);
+    }
     objs_epoch_bump();
     return 1;
 }
@@ -1434,17 +1467,27 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     BufferBuilderRec b = *buffer_builder(c->x[1]);
     u64 addr = c->x[0];
     BufferRec* r = rec_get(addr, NVN_OBJ_BUFFER, sizeof *r);
+    nvn_buffer_index_remove(&buffer_index_map, r->pool, r->pool_generation, addr);
     memset(r, 0, sizeof *r);
     objs_epoch_bump();
-    int ok = buffer_initialize(r, &b);
+    NvnObj* o = nvn_objtab_find(&objs, addr);
+    int ok = o ? buffer_initialize(addr, o->generation, r, &b) : 0;
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made buffer */
     c->x[0] = ok;
     pm_unlock(&objs_lock);
 }
-/* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). */
+/* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
+   buffer index entry and cached resolves drop, so a later bind does not find a finalized buffer. */
 static void h_buffer_finalize(CPU* c, u64 entry) {
-    (void)c;
     (void)entry;
+    objs_lock_take();
+    const NvnObj* o = nvn_objtab_find(&objs, c->x[0]);
+    if (o && o->kind == (uint32_t)NVN_OBJ_BUFFER && o->data) {
+        const BufferRec* b = o->data;
+        if (nvn_buffer_index_remove(&buffer_index_map, b->pool, b->pool_generation, c->x[0]))
+            objs_epoch_bump();
+    }
+    pm_unlock(&objs_lock);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
@@ -3475,26 +3518,7 @@ static int command_resolve_buffer(u64 addr, u64 size, u64* buffer, uint32_t* gen
     if (nvn_resolve_cache_lookup(&t_resolve_cache, addr, size, epoch, buffer, generation)) return 1;
     u64 found = 0;
     uint32_t found_generation = 0;
-    int matches = 0;
-    for (uint32_t i = 0; i < objs.capacity; i++) {
-        const NvnObj* o = &objs.slot[i];
-        if (!o->addr || o->kind != (uint32_t)NVN_OBJ_BUFFER || !o->data) continue;
-        const BufferRec* b = o->data;
-        const NvnObj* po = nvn_objtab_find(&objs, b->pool);
-        if (!po || po->kind != (uint32_t)NVN_OBJ_MEMORY_POOL || po->generation != b->pool_generation || !po->data)
-            continue;
-        const MemoryPoolRec* pool = po->data;
-        if (!pool->gpu_address || b->offset > UINT64_MAX - pool->gpu_address) continue;
-        const u64 base = pool->gpu_address + b->offset;
-        if (addr < base) continue;
-        const u64 at = addr - base;
-        if (at > b->size || size > b->size - at) continue;
-        if (matches && (found != o->addr || found_generation != o->generation)) return 0;
-        found = o->addr;
-        found_generation = o->generation;
-        matches = 1;
-    }
-    if (!matches) return 0;
+    if (!nvn_buffer_index_find_addr(&buffer_index_map, addr, size, &found, &found_generation)) return 0;
     *buffer = found;
     *generation = found_generation;
     nvn_resolve_cache_store(&t_resolve_cache, addr, size, found, found_generation, epoch);

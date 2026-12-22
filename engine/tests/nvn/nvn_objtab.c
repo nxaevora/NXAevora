@@ -106,12 +106,56 @@ static void test_epoch(void) {
     CHECK(__atomic_load_n(&t.epoch, __ATOMIC_RELAXED) == after_remove + 1u);
 }
 
+typedef struct {
+    uint32_t forgets;
+    uint32_t releases;
+    uint64_t addr;
+    uint32_t kind;
+    void* data;
+} HookLog;
+
+static void hook_forget(void* ctx, uint64_t addr, uint32_t kind, void* data) {
+    HookLog* log = ctx;
+    log->forgets++;
+    log->addr = addr;
+    log->kind = kind;
+    log->data = data;
+}
+
+static void hook_release(void* ctx) {
+    HookLog* log = ctx;
+    log->releases++;
+}
+
+static void test_hooks(void) {
+    NvnObjTab t = {0};
+    HookLog log = {0};
+    t.hooks = (NvnObjTabHooks){.ctx = &log, .forget = hook_forget, .release = hook_release};
+    NvnObj* a = nvn_objtab_put(&t, 0x7000, NVN_OBJ_QUEUE, 8);
+    CHECK(a);
+    CHECK(log.forgets == 0 && log.releases == 0); /* a new record has no old index entry */
+    void* old_data = a ? a->data : NULL;
+    NvnObj* b = nvn_objtab_put(&t, 0x7000, NVN_OBJ_TEXTURE, 16);
+    CHECK(b);
+    CHECK(log.forgets == 1 && log.addr == 0x7000 && log.kind == NVN_OBJ_QUEUE && log.data == old_data);
+    CHECK(!nvn_objtab_put(&t, 0, NVN_OBJ_QUEUE, 8));
+    CHECK(log.forgets == 1); /* a refused put changes nothing */
+    void* b_data = b ? b->data : NULL;
+    CHECK(nvn_objtab_remove(&t, 0x7000));
+    CHECK(log.forgets == 2 && log.addr == 0x7000 && log.kind == NVN_OBJ_TEXTURE && log.data == b_data);
+    CHECK(!nvn_objtab_remove(&t, 0x7000));
+    CHECK(log.forgets == 2);
+    nvn_objtab_free(&t);
+    CHECK(log.releases == 1);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
     test_remove();
     test_growth();
     test_epoch();
+    test_hooks();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;
