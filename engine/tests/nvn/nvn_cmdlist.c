@@ -616,6 +616,7 @@ static void test_walk_pool_calls_bytes(void) {
     CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used + 1u, walk_on_pool, walk_on_call, &log) == 0 && log.count == 0);
     CHECK(nvn_oplist_walk_pool_calls_bytes(NULL, 0, walk_on_pool, walk_on_call, &log) == 0 && log.count == 0);
     CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used - 1u, walk_on_pool, walk_on_call, &log) == 0);
+    CHECK(nvn_oplist_walk_pool_calls_bytes(&l, l.used - 1u, NULL, NULL, &log) == 0); /* truncated op: NULL callbacks still validate */
     CHECK(nvn_oplist_walk_pool_calls_bytes(&l, mid, NULL, NULL, &log) == 1 && log.count == 0);
     CHECK(nvn_oplist_walk_pool_calls_bytes(&l, mid, walk_on_pool, NULL, &log) == 1);
     CHECK(log.count == 1 && !log.event[0].is_call && log.event[0].pool.pool == p2.pool);

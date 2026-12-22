@@ -124,7 +124,7 @@ int nvn_oplist_walk_pool_calls(const NvnOpList* list, uint32_t from, NvnOpPoolWa
 int nvn_oplist_walk_pool_calls_bytes(const NvnOpList* list, size_t from_byte, NvnOpPoolWalkFn pool_fn,
                                      NvnOpCallWalkFn call_fn, void* ctx) {
     if (!list || from_byte > list->used) return 0;
-    if (from_byte == list->used || (!pool_fn && !call_fn)) return 1;
+    if (from_byte == list->used) return 1;
     size_t pos = from_byte;
     NvnOpHeader header;
     const void* payload;
