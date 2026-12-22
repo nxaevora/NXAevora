@@ -687,6 +687,48 @@ static void test_pool_tracker(void) {
     nvn_list_store_free(&s);
     CHECK(nvn_list_live(&s) == 0u && !s.leaked);
 
+    /* Collision regression: many distinct targets per level, each with its own pool.
+       The open-addressing cache must bound pool visits to the number of unique
+       (list, depth) pairs even when targets collide in the hash. */
+    {
+        NvnListStore c = {0};
+        enum { COLLIDE_LEVELS = 4, COLLIDE_TARGETS = 8, COLLIDE_CALLS = 4 };
+        uint64_t prev_level[COLLIDE_TARGETS];
+        NvnOpPool pools[COLLIDE_TARGETS];
+        for (unsigned k = 0; k < COLLIDE_TARGETS; k++) {
+            NvnOpList leaf = {0};
+            pools[k] = (NvnOpPool){0x1000ull + k, (uint32_t)k, 0};
+            CHECK(nvn_oplist_append(&leaf, NVN_OP_SET_TEXTURE_POOL, &pools[k], sizeof pools[k]));
+            prev_level[k] = nvn_list_publish(&c, &leaf);
+            CHECK(prev_level[k]);
+        }
+        for (int level = 1; level <= COLLIDE_LEVELS; level++) {
+            uint64_t next_level[COLLIDE_TARGETS];
+            for (unsigned k = 0; k < COLLIDE_TARGETS; k++) {
+                uint64_t calls[COLLIDE_CALLS];
+                for (unsigned j = 0; j < COLLIDE_CALLS; j++)
+                    calls[j] = prev_level[(k + j) % COLLIDE_TARGETS];
+                next_level[k] = publish_call(&c, calls, COLLIDE_CALLS);
+                CHECK(next_level[k]);
+            }
+            for (unsigned k = 0; k < COLLIDE_TARGETS; k++) nvn_list_unref(&c, prev_level[k]);
+            memcpy(prev_level, next_level, sizeof prev_level);
+        }
+        NvnPoolTracker tr;
+        CHECK(nvn_oplist_pool_track_init(&tr, &c, 1u));
+        CHECK(nvn_oplist_pool_track_list(&tr, nvn_list_find(&c, prev_level[0]), 0) == 1);
+        /* Each unique (list, depth) pair is walked at most once. The graph has
+           COLLIDE_TARGETS leaves at depth COLLIDE_LEVELS+1 and COLLIDE_TARGETS
+           nodes at each of depths 1..COLLIDE_LEVELS. */
+        const uint64_t max_visits = (uint64_t)COLLIDE_TARGETS * (COLLIDE_LEVELS + 1u);
+        CHECK(tr.pool_visits <= max_visits);
+        CHECK(tr.seen == 1);
+        nvn_oplist_pool_track_free(&tr);
+        for (unsigned k = 0; k < COLLIDE_TARGETS; k++) nvn_list_unref(&c, prev_level[k]);
+        nvn_list_store_free(&c);
+        CHECK(nvn_list_live(&c) == 0u && !c.leaked);
+    }
+
     /* Replay order, dead targets, the depth cap and the no-pool case. */
     NvnListStore t = {0};
     NvnOpList target = {0}, plain = {0};
