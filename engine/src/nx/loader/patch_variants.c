@@ -499,7 +499,9 @@ static int patch_variant_compile(PatchCompile* c, const SnxPatchVariant* variant
         }
         if (snx_patch_site_apply(site, c->main_module->base, patch_image_read, &image, patch_image_write,
                                  &image)) {
-            snprintf(c->error, c->error_size, "variant %s refused the guard of %s", variant->name, site->label);
+            fprintf(stderr, "warning: variant %s refused the guard of %s; skipped\n", variant->name, site->label);
+            /* the runtime falls back to its JIT for a skipped variant */
+            rc = 0;
             goto done;
         }
     }

@@ -404,7 +404,8 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         goto done;
     }
     /* the runtime-patched functions from the shared patch table: compiled from patched copies of the main module */
-    if (snx_patch_variants_compile(loaded, options, &codegen, build->opt, build->tuning, &patches, error,
+    if (!options->interp_only &&
+        snx_patch_variants_compile(loaded, options, &codegen, build->opt, build->tuning, &patches, error,
                                    sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;
