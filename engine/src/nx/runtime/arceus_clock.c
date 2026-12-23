@@ -13,6 +13,7 @@
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/loader/patch_variants.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -64,7 +65,7 @@ static int cadence_level(int always, int every) {
 }
 static unsigned long movement_mask_value(void) {
     const char* value = getenv("SNX_ARCEUS_MOVEMENT_SITES");
-    if (!value) return 0x5fcul;
+    if (!value) return SNX_PATCH_DEFAULT_MOVEMENT_MASK;
     return *value ? strtoul(value, NULL, 16) : ~0ul;
 }
 static int climb_step_value(void) {
@@ -204,6 +205,25 @@ static int readable(u64 address, u64 size) {
     return 1;
 }
 
+static int patch_guest_read(void* user, u64 address, u32* word) {
+    (void)user;
+    if (!readable(address, 4)) return -1;
+    *word = gr32(address);
+    return 0;
+}
+static void patch_guest_write(void* user, u64 address, u32 word) {
+    (void)user;
+    gw32(address, word);
+}
+static int patch_apply_site(SnxPatchSiteId id, u64 mod_base) {
+    const SnxPatchSite* site = snx_patch_site(id);
+    return snx_patch_site_apply(site, mod_base, patch_guest_read, NULL, patch_guest_write, NULL);
+}
+static int patch_site_matches(SnxPatchSiteId id, u64 mod_base) {
+    const SnxPatchSite* site = snx_patch_site(id);
+    return snx_patch_site_match(site, mod_base, patch_guest_read, NULL);
+}
+
 /* Discord presence's tick, once a second from the engine clock's reads (DRP P3, below) */
 static int drp_ticking;
 static void drp_tick(void);
@@ -271,9 +291,8 @@ static void message_view_probe(CPU* c, u64 entry) {
 /* The default probe only observes virtual calls. The optional experiment changes the four verified
    main-loop duration writes. Build and instruction guards precede both hooks and the 60 FPS pacing override. */
 static const SnxModInfo* throw_guard_mod;
-/* The supported main module's build id: 1.1.1 */
-static const u8 arceus_main_id[32] = {0xae,0xe8,0xf1,0x50,0xdd,0xa1,0xb5,0xa8,0x38,0x80,0x6e,0x1a,0x5e,0xa6,0x82,0x7a,
-                                      0xd9,0xf3,0xc5,0x1e,0,0,0,0,0,0,0,0,0,0,0,0};
+/* The supported main module's build id: 1.1.1 (shared with the patch table) */
+#define arceus_main_id snx_patch_main_build_id
 void arceus_clock_init(void) {
     const u8* id = arceus_main_id;
     static const u64 offsets[3] = {0x278303c, 0x2783048, 0x277bef4};
@@ -364,17 +383,24 @@ static void water_fix_init(void) {
         WARN("arceus-water: refused patch without AOT function coverage\n");
         return;
     }
-    u64 address = mem_find_free(main_base + 0x5000000, main_base + 0x40000000, 4096, 4096);
-    if (!address || mem_map(address, 4096, MS_STATIC, PERM_RW)) {
-        WARN("arceus-water: could not allocate elapsed-time cell\n");
-        return;
+    const u64 address = main_base + SNX_PATCH_WATER_STEP_OFFSET;
+    if (!water_step_address) {
+        const u64 found = mem_find_free(address, main_base + 0x40000000, SNX_PATCH_CELL_SIZE, SNX_PATCH_CELL_SIZE);
+        if (found != address) {
+            WARN("arceus-water: pinned cell at main+%lx is not free (found %llx), refusing\n",
+                 (unsigned long)SNX_PATCH_WATER_STEP_OFFSET, (unsigned long long)found);
+            return;
+        }
+        if (mem_map(address, SNX_PATCH_CELL_SIZE, MS_STATIC, PERM_RW)) {
+            WARN("arceus-water: could not map pinned elapsed-time cell at main+%lx\n",
+                 (unsigned long)SNX_PATCH_WATER_STEP_OFFSET);
+            return;
+        }
+        water_step_address = address;
     }
-    water_step_address = address;
     water_step_write(step.initial_ns);
-    /* ADRP X8, cell; LDR W8,[X8,#0]. The cell is page aligned and within ADRP range. */
-    u64 pages = ((address >> 12) - (pc >> 12)) & 0x1fffff;
-    u32 adrp = 0x90000008 | (u32)((pages & 3) << 29) | (u32)((pages >> 2) << 5);
-    gw32(pc, adrp);
+    /* ADRP X8, cell; LDR W8,[X8,#0]. The cell is pinned to the page the variants were built with. */
+    gw32(pc, snx_patch_adrp(pc, 8, address));
     gw32(pc + 4, 0xb9400108);
     jit_code_changed(pc, 8);
     LOG("arceus-water: elapsed-time increment installed, cell=%llx\n", (unsigned long long)address);
@@ -1867,9 +1893,15 @@ static unsigned frame_step_sites_init(const FrameStepSite* sites, unsigned n, co
 /* One page holds the frame-step cell for every fix that loads it. The first user maps it. */
 static int frame_step_cell_init(const char* tag) {
     if (frame_step_address) return 1;
-    const u64 address = mem_find_free(main_base + 0x5000000, main_base + 0x40000000, 4096, 4096);
-    if (!address || mem_map(address, 4096, MS_STATIC, PERM_RW)) {
-        WARN("%s: could not allocate the frame-step cell\n", tag);
+    const u64 address = main_base + SNX_PATCH_FRAME_STEP_OFFSET;
+    const u64 found = mem_find_free(address, main_base + 0x40000000, SNX_PATCH_CELL_SIZE, SNX_PATCH_CELL_SIZE);
+    if (found != address) {
+        WARN("%s: pinned frame-step cell at main+%lx is not free (found %llx), refusing\n", tag,
+             (unsigned long)SNX_PATCH_FRAME_STEP_OFFSET, (unsigned long long)found);
+        return 0;
+    }
+    if (mem_map(address, SNX_PATCH_CELL_SIZE, MS_STATIC, PERM_RW)) {
+        WARN("%s: could not map the pinned frame-step cell at main+%lx\n", tag, (unsigned long)SNX_PATCH_FRAME_STEP_OFFSET);
         return 0;
     }
     pm_lock(&step_lock);
@@ -1923,22 +1955,11 @@ static const FrameStepSite gravity_sites[] = {
 };
 /* Character movement steps that add accel x 1/30 (or subtract x/30) once per call, which
    runs once per rendered frame. Gravity alone was fixed, so airborne sideways motion stayed
-   4 times fast at 120 FPS and jumps looked floaty. Each pair is a MOV/MOVK W8 of +-1/30. */
-static const FrameStepSite movement_sites[] = {
-    {0x198d7e4,0x998,0xd10503ff,0x198e020,0,"shared airborne force"},
-    {0x19843a0,0xb18,0xd102c3ff,0x1984a70,1,"shared vertical"},
-    {0x1a08560,0x4bb0,0xd103c3ff,0x1a0bee4,0,"player velocity accel"},
-    {0x1a08560,0x4bb0,0xd103c3ff,0x1a0baf0,0,"player speed accel"},
-    {0x1a08560,0x4bb0,0xd103c3ff,0x1a0b3ac,1,"player countdown +750"},
-    {0x1a0e0ec,0x118c,0xa9ba6ffc,0x1a0eea0,0,"player airborne force"},
-    {0x1a14f80,0xc54,0xd10283ff,0x1a158c8,1,"player vertical"},
-    {0x1a173b0,0x22a4,0xfc180fea,0x1a17b10,0,"player state accel"},
-    {0x1a173b0,0x22a4,0xfc180fea,0x1a17f3c,0,"player state force"},
-};
-#define MOVEMENT_SITES (sizeof movement_sites / sizeof movement_sites[0])
+   4 times fast at 120 FPS and jumps looked floaty. Each pair is a MOV/MOVK W8 of +-1/30.
+   The patched words and their guards are the shared patch table's movement sites (patch_variants.c). */
 /* Bit 9 belongs to capped_fall_init. Bit 10 changes the player's +118 horizontal
    position step from v/30 to v*elapsed, after its caller has integrated acceleration. */
-static const FrameStepSite horizontal_move_site =
+static const FrameStepSite horizontal_move_site __attribute__((unused)) =
     {0x1a0d9dc,0x11c,0xd10203ff,0x1a0da20,0,"player horizontal displacement"};
 static void movement_fix_init(void) {
     if (!main_base ||  !arceus_switch_enabled("SNX_ARCEUS_MOVEMENT_FIX", 1)) return;
@@ -1948,16 +1969,24 @@ static void movement_fix_init(void) {
     }
     if (!g_mod->nfns || !g_mod->fn_lo || !g_mod->fn_len || !g_mod->stale || !g_mod->entry_fn) return;
     if (!frame_step_cell_init("arceus-movement-fix")) return;
-    /* Optional hex mask over movement_sites (bit 0 is the first) to test sites one by one. */
+    /* Optional hex mask over the movement sites (bit 0 is the first) to test sites one by one. */
     const unsigned long mask = movement_mask_value();
-    FrameStepSite chosen[MOVEMENT_SITES + 1];
-    unsigned n = 0;
-    for (unsigned k = 0; k < MOVEMENT_SITES; k++)
-        if (mask >> k & 1) chosen[n++] = movement_sites[k];
-    if (mask & 0x400ul) chosen[n++] = horizontal_move_site;
-    const unsigned sites = frame_step_sites_init(chosen, n, "arceus-movement-fix");
+    unsigned selected = 0, sites = 0;
+    for (unsigned id = 0; id < SNX_PATCH_SITE_COUNT; id++) {
+        const SnxPatchSite* site = snx_patch_site((SnxPatchSiteId)id);
+        if (!site || site->mask_bit == SNX_PATCH_ALWAYS || !(mask >> site->mask_bit & 1)) continue;
+        selected++;
+        const u64 owner = main_base + site->owner;
+        if (!covers_exactly(owner, site->size) || !readable(owner, site->size) ||
+            patch_apply_site((SnxPatchSiteId)id, main_base)) {
+            WARN("arceus-movement-fix: refused guard %s at main+%x\n", site->label, site->owner + site->words[0].at);
+            continue;
+        }
+        jit_code_changed(owner + site->words[0].at, 8);
+        sites++;
+    }
     LOG("arceus-movement-fix: EXPERIMENT: %u of %u selected character movement sites (mask %lx) use min(1/30, elapsed), cell=%llx\n",
-        sites, n, mask, (unsigned long long)frame_step_address);
+        sites, selected, mask, (unsigned long long)frame_step_address);
 }
 /* 257AF70 advances a controller angle by param/30 up to +690 each call.
    Change only that accumulator's step, preserving the authored rate and cap. */
@@ -2142,7 +2171,10 @@ static void capped_fall_init(void) {
     }
     if (!frame_step_cell_init("arceus-capped-fall")) return;
     /* Match the census marker so it leaves this wrapper in place. */
-    gw32(pc + 0xfc, 0xb400005f);
+    if (patch_apply_site(SNX_PATCH_SITE_CAPPED_FALL, main_base)) {
+        WARN("arceus-capped-fall: refused guard\n");
+        return;
+    }
     jit_code_changed(pc, 0xb18);
     capped_fall_original = jit_wait(pc);
     if (!capped_fall_original) {
@@ -2520,7 +2552,10 @@ static void ride_swap_init(void) {
         WARN("arceus-ride-swap: refused guard at main+2537b28\n");
         return;
     }
-    gw32(pc + 0x48, 0x91000013);
+    if (patch_apply_site(SNX_PATCH_SITE_RIDE_SWAP, main_base)) {
+        WARN("arceus-ride-swap: refused guard at main+2537b28\n");
+        return;
+    }
     jit_code_changed(pc, 0x7964);
     ride_swap_original = jit_wait(pc);
     if (!ride_swap_original) {
@@ -2901,29 +2936,15 @@ static void cadence_census_init(void) {
 /* Sneasler wall climb: the climb mover 25540E8 moves direction x speed/30 per call, a cast
    distance with no elapsed time, so climbing ran four times fast at 120 FPS. With
    SNX_ARCEUS_CLIMB_STEP=1 its FMOV #30 and FDIV become a frame-step cell load and FMUL, room
-   made by storing the +D20 copy with a second STUR instead of an LDP/STP pair through X9/X8. */
-static const u32 climb_original_words[12] = {
-    0x1e27d000, 0x1e201900, 0x3cd503a1, 0x4f809020, 0xaa1303e0, 0x3c9503a0,
-    0x3d8027e0, 0x3dc34a60, 0x3c9403a0, 0xa97423a9, 0xa93323a9, 0x910d83e8,
-};
-/* ADRP X9 (filled in), LDR S0,[X9], FMUL S0,S8,S0, then the original stores and the +D20 copy. */
-static const u32 climb_patched_words[12] = {
-    0x90000009, 0xbd400120, 0x1e200900, 0x3cd503a1, 0x4f809020, 0xaa1303e0,
-    0x3c9503a0, 0x3d8027e0, 0x3dc34a60, 0x3c9403a0, 0x3c9303a0, 0x910d83e8,
-};
-/* The climb animation 2549FA0 divides the eased distance |+D50| by speed/30 for its blend and
+   made by storing the +D20 copy with a second STUR instead of an LDP/STP pair through X9/X8.
+   The climb animation 2549FA0 divides the eased distance |+D50| by speed/30 for its blend and
    playback ratio. At 254A8E0 FCMEQ, MVN, FSQRT, AND, FMOV #30, FDIV, FMOV #1, FDIV become FCMEQ,
-   BIC (AND with NOT), FSQRT, ADRP X9, LDR S2, FMUL S2,S8,S2, FMOV #1, FDIV: speed x step. */
-static const u32 climb_anim_words[8] = {
-    0x4ea0d822, 0x6e205842, 0x6ea1f821, 0x4e221c00, 0x1e27d002, 0x1e221902, 0x1e2e1008, 0x1e22182a,
-};
-static const u32 climb_anim_patched[8] = {
-    0x4ea0d822, 0x4e621c00, 0x6ea1f821, 0x90000009, 0xbd400122, 0x1e220902, 0x1e2e1008, 0x1e22182a,
-};
-/* The ADRP of a frame-step cell load at pc, for register rd. */
+   BIC (AND with NOT), FSQRT, ADRP X9, LDR S2, FMUL S2,S8,S2, FMOV #1, FDIV: speed x step.
+   Both functions' patched words and guards are the shared patch table's climb sites. */
+/* The ADRP of a frame-step cell load at pc, for register rd (the clock test calls it). */
+static u32 climb_adrp(u64 pc, u32 rd) __attribute__((unused));
 static u32 climb_adrp(u64 pc, u32 rd) {
-    const u64 pages = ((frame_step_address >> 12) - (pc >> 12)) & 0x1fffff;
-    return 0x90000000 | rd | (u32)((pages & 3) << 29) | (u32)((pages >> 2) << 5);
+    return snx_patch_adrp(pc, rd, frame_step_address);
 }
 /* SNX_ARCEUS_CLIMB_STEP=2 also fixes the climb's stop: in state +D00 == 2 the animation adds one
    to +D04 per call and eases over climbing_move_stop_frame calls. A call that does not complete
@@ -2982,32 +3003,33 @@ static void climb_step_init(void) {
     if (!g_mod->nfns || !g_mod->fn_lo || !g_mod->fn_len || !g_mod->stale || !g_mod->entry_fn) return;
     /* The function head, the speed load before the pair, the BL after the twelve words and the words themselves. */
     const u64 owner = main_base + 0x25540e8, pc = owner + 0x2f4;
-    int ok = covers_exactly(owner, 0x2c38) && readable(owner, 0x2c38) && gr32(owner) == 0x6db63bef &&
-             gr32(owner + 0x2dc) == 0xbd403188 && (gr32(pc + 0x30) & 0xfc000000) == 0x94000000;
-    for (unsigned k = 0; ok && k < 12; k++) ok = gr32(pc + 4 * k) == climb_original_words[k];
+    int ok = covers_exactly(owner, 0x2c38) && readable(owner, 0x2c38) && gr32(owner + 0x2dc) == 0xbd403188 &&
+             (gr32(pc + 0x30) & 0xfc000000) == 0x94000000 && patch_site_matches(SNX_PATCH_SITE_CLIMB_MOVER, main_base);
     if (!ok) {
         WARN("arceus-climb: refused mover guard\n");
         return;
     }
     if (!frame_step_cell_init("arceus-climb")) return;
-    for (unsigned k = 0; k < 12; k++) gw32(pc + 4 * k, k ? climb_patched_words[k] : climb_adrp(pc, 9));
+    if (patch_apply_site(SNX_PATCH_SITE_CLIMB_MOVER, main_base)) {
+        WARN("arceus-climb: refused mover guard\n");
+        return;
+    }
     jit_code_changed(pc, 0x30);
     /* Without the animation ratio fix the ratio would be 1/4 at 120 FPS, a near-still blend. */
-    const u64 anim = main_base + 0x2549fa0, at = anim + 0x940;
-    int anim_ok = covers_exactly(anim, 0xef4) && readable(anim, 0xef4) && gr32(anim) == 0xd10303ff &&
-                  gr32(anim + 0x38) == 0xaa0003f3 && gr32(anim + 0x880) == 0xbd403188;
-    for (unsigned k = 0; anim_ok && k < 8; k++) anim_ok = gr32(at + 4 * k) == climb_anim_words[k];
+    const u64 anim = main_base + 0x2549fa0;
+    int anim_ok = covers_exactly(anim, 0xef4) && readable(anim, 0xef4) && gr32(anim + 0x38) == 0xaa0003f3 &&
+                  gr32(anim + 0x880) == 0xbd403188 && patch_site_matches(SNX_PATCH_SITE_CLIMB_ANIM, main_base);
+    if (anim_ok && patch_apply_site(SNX_PATCH_SITE_CLIMB_ANIM, main_base)) anim_ok = 0;
     if (anim_ok) {
-        for (unsigned k = 0; k < 8; k++) gw32(at + 4 * k, k == 3 ? climb_adrp(at + 12, 9) : climb_anim_patched[k]);
         /* The state 2 check, the +D04 load, add and store, and the reload and signed compare before the finish. */
         const int stop_ok = enabled == 2 && gr32(anim + 0x1e4) == 0x7100091f &&
                             gr32(anim + 0x1ec) == 0xb94d0668 && gr32(anim + 0x1f0) == 0x11000508 &&
                             gr32(anim + 0x1f4) == 0xb90d0668 && gr32(anim + 0x308) == 0xb94d0668 &&
                             gr32(anim + 0x30c) == 0x6b14011f;
-        if (enabled == 2 && !stop_ok) WARN("arceus-climb: refused stop guard\n");
-        if (stop_ok) gw32(anim + 0x38, 0x91000013); /* Equivalent MOV X19,X0 -> ADD X19,X0,#0. */
+        const int stop_applied = stop_ok && patch_apply_site(SNX_PATCH_SITE_CLIMB_STOP, main_base) == 0;
+        if (enabled == 2 && !stop_applied) WARN("arceus-climb: refused stop guard\n");
         jit_code_changed(anim, 0xef4);
-        if (stop_ok) {
+        if (stop_applied) {
             climb_anim_original = jit_wait(anim);
             if (climb_anim_original) {
                 climb_stop_fix = 1;
@@ -4693,7 +4715,10 @@ static void field_waza_init(void) {
         return;
     }
     if (!frame_step_cell_init("arceus-field-waza")) return;
-    gw32(pc + 0x34, 0x91000013);
+    if (patch_apply_site(SNX_PATCH_SITE_FIELD_WAZA, main_base)) {
+        WARN("arceus-field-waza: refused guard at main+1dc32c0\n");
+        return;
+    }
     jit_code_changed(pc, 0x26c0);
     field_waza_original = jit_wait(pc);
     if (!field_waza_original) {
@@ -4746,7 +4771,10 @@ static void waza_object_init(void) {
         WARN("arceus-waza-object: refused instruction/function guard\n");
         return;
     }
-    gw32(pc + 0x34, 0x91000013);
+    if (patch_apply_site(SNX_PATCH_SITE_WAZA_OBJECT, main_base)) {
+        WARN("arceus-waza-object: refused instruction/function guard\n");
+        return;
+    }
     jit_code_changed(pc, 0x6478);
     waza_object_original = jit_wait(pc);
     if (!waza_object_original) {

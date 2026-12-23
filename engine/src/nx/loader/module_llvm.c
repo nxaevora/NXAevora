@@ -324,6 +324,8 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     SnxUnitCache* unit_cache = NULL;
     SnxLinkInput* inputs = NULL;
     SnxLinkOutput linked;
+    SnxPatchBuild patches;
+    SnxModuleVariant* patch_variants = NULL;
     unsigned char *module_object = NULL, *rtlib_object = NULL;
     size_t module_size = 0, rtlib_size = 0, first, last, count, limit, i, entry_count = 0, wrapped = 0, n = 0;
     size_t cache_count = 0, variant_count = 0, export_count = 1;
@@ -334,6 +336,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     memset(&codegen, 0, sizeof(codegen));
     memset(&q, 0, sizeof(q));
     memset(&linked, 0, sizeof(linked));
+    memset(&patches, 0, sizeof(patches));
     if (!loaded->module_count) return snx_error("no modules to generate");
     if (snx_ir_init(error, sizeof(error))) return snx_error("%s", error);
     if (options->jit_cache) {
@@ -400,20 +403,44 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         snx_error("LLVM backend: %s", error);
         goto done;
     }
-    /* only the profile cache's units name them: a module without any needs none */
-    if (emit_module(ir, &codegen, options, loaded, cache_count != 0, &wrapped, &entry_count, error, sizeof(error))) {
+    /* the runtime-patched functions from the shared patch table: compiled from patched copies of the main module */
+    if (snx_patch_variants_compile(loaded, options, &codegen, build->opt, build->tuning, &patches, error,
+                                   sizeof(error))) {
+        snx_error("LLVM backend: %s", error);
+        goto done;
+    }
+    if (patches.count) {
+        patch_variants = (SnxModuleVariant*)snx_alloc(patches.count * sizeof(*patch_variants));
+        for (i = 0; i < patches.count; ++i) {
+            patch_variants[i].table = patches.variants[i].table;
+            patch_variants[i].start = patches.variants[i].start;
+            patch_variants[i].leader_count = patches.variants[i].leader_count;
+            patch_variants[i].leaders = patches.variants[i].leaders;
+            patch_variants[i].run_count = patches.variants[i].run_count;
+            patch_variants[i].runs = patches.variants[i].runs;
+            patch_variants[i].h1 = patches.variants[i].h1;
+            patch_variants[i].h2 = patches.variants[i].h2;
+        }
+    }
+    /* the descriptor's snx_aot_ wrappers: the profile cache's units and the patched variants call entries through them */
+    if (emit_module(ir, &codegen, options, loaded, cache_count != 0 || patches.count != 0, &wrapped, &entry_count,
+                    error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;
     }
     if (build->wrappers) *build->wrappers = wrapped;
-    if (cache_count &&
-        snx_module_variants_emit(ir, cache, &variant_count, error, sizeof(error))) {
+    if ((cache_count || patches.count) &&
+        snx_module_variants_emit(ir, cache, patch_variants, patches.count, &variant_count, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
         goto done;
     }
-    if (options->jit_cache && !options->quiet)
-        printf("AOT pack: %lu cached function%s%s\n", (unsigned long)variant_count, variant_count == 1 ? "" : "s",
-               variant_count ? "" : " (the cache did not match the game)");
+    if (options->jit_cache && !options->quiet) {
+        const size_t cached = variant_count > patches.count ? variant_count - patches.count : 0;
+        printf("AOT pack: %lu cached function%s%s\n", (unsigned long)cached, cached == 1 ? "" : "s",
+               cached ? "" : " (the cache did not match the game)");
+    }
+    if (!options->quiet && patches.count)
+        printf("LLVM: %lu patched function variant%s\n", (unsigned long)patches.count, patches.count == 1 ? "" : "s");
     if ((build->keep_ir && snx_save_ir(ir, build->keep_ir, "module")) ||
         snx_ir_object(ir, build->opt, &module_object, &module_size, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
@@ -429,8 +456,8 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         snx_error("LLVM backend: %s", error);
         goto done;
     }
-    /* link: runtime library, descriptor, chunks, the profile cache's units */
-    inputs = (SnxLinkInput*)snx_alloc((q.count + 2 + cache_count) * sizeof(*inputs));
+    /* link: runtime library, descriptor, chunks, the profile cache's units and the patched variants */
+    inputs = (SnxLinkInput*)snx_alloc((q.count + 2 + cache_count + patches.count) * sizeof(*inputs));
     if (rtlib_object) {
         inputs[n].data = rtlib_object;
         inputs[n].size = rtlib_size;
@@ -449,6 +476,11 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         inputs[n].data = record->object;
         inputs[n].size = record->object_size;
         inputs[n++].name = record->name;
+    }
+    for (i = 0; i < patches.count; ++i) {
+        inputs[n].data = patches.objects[i];
+        inputs[n].size = patches.object_sizes[i];
+        inputs[n++].name = patches.variants[i].table;
     }
     exports[0] = "snx_module";
     if (variant_count) exports[export_count++] = "snx_variants";
@@ -476,6 +508,8 @@ done:
     free(rtlib_object);
     free(linked.data);
     free(tmp);
+    free(patch_variants);
+    snx_patch_variants_free(&patches);
     snx_ir_free(ir);
     snx_jit_cache_close(cache);
     snx_unit_cache_close(unit_cache);

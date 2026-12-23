@@ -704,7 +704,7 @@ add_test(NAME arceus_timing COMMAND snx-test-arceus-timing)
 add_executable(snx-test-arceus-clock arceus_clock.c
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/arceus_graphics.c")
 snx_test_target(snx-test-arceus-clock 11)
-target_link_libraries(snx-test-arceus-clock PRIVATE m)
+target_link_libraries(snx-test-arceus-clock PRIVATE snx_driver_llvm m)
 add_test(NAME arceus_clock COMMAND snx-test-arceus-clock)
 
 add_executable(snx-test-arceus-graphics arceus_graphics.c arceus_graphics_unit.c
@@ -1619,6 +1619,17 @@ snx_test_target(snx-test-aot-variants 11)
 target_link_libraries(snx-test-aot-variants PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
 add_test(NAME aot_variants COMMAND snx-test-aot-variants)
 set_tests_properties(aot_variants PROPERTIES TIMEOUT 120)
+# the shared patch table of the runtime timing fixes: guards, pinned cell addresses and variant states
+add_executable(snx-test-patch-variants patch_variants.c)
+snx_test_target(snx-test-patch-variants 11)
+target_link_libraries(snx-test-patch-variants PRIVATE snx_driver_llvm)
+add_test(NAME patch_variants COMMAND snx-test-patch-variants)
+# the AOT build precompiling the runtime-patched functions as AOT variants
+add_executable(snx-test-aot-patched-variants aot_patched_variants.c)
+snx_test_target(snx-test-aot-patched-variants 11)
+target_link_libraries(snx-test-aot-patched-variants PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
+add_test(NAME aot_patched_variants COMMAND snx-test-aot-patched-variants)
+set_tests_properties(aot_patched_variants PROPERTIES TIMEOUT 300)
 # the code units' cache (nx/loader/unit_cache.c) under the LLVM module builds, a 32-bit game's too: reuse, keys, broken
 # objects, the limit
 add_executable(snx-test-unit-cache unit_cache.c)
