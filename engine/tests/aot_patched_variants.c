@@ -381,7 +381,11 @@ int main(void) {
 
     SnxU64* seeds = (SnxU64*)calloc(FUNCTION_COUNT, sizeof(*seeds));
     CHECK(seeds != NULL);
-    if (!seeds) return 1;
+    if (!seeds) {
+        free(memory);
+        free(patched);
+        return 1;
+    }
     for (unsigned i = 0; i < FUNCTION_COUNT; ++i) seeds[i] = functions[i].owner;
     SnxFde fde = {FDE_OWNER, FDE_SIZE};
     SnxU64 hints[] = {SNX_CODE_BASE + FDE_OWNER + FDE_LEADER_AT};
@@ -430,7 +434,6 @@ int main(void) {
         free(patched);
         return 1;
     }
-    free(seeds);
 
     char* absolute = snx_absolute(output);
     CHECK(absolute != NULL);
@@ -454,6 +457,7 @@ int main(void) {
     if (!handle || !variants || variants->count != table_count) {
         if (handle) close_module(handle);
         remove(output);
+        free(seeds);
         free(memory);
         free(patched);
         return 1;
@@ -557,6 +561,7 @@ int main(void) {
     free(matched);
     close_module(handle);
     remove(output);
+    free(seeds);
     free(memory);
     free(patched);
     if (failures) {
