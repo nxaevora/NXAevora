@@ -2470,7 +2470,10 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     }
     if (program_sets_total % PROGRAM_SUMMARY_INTERVAL == 0) log_program_set_summary();
     pm_unlock(&objs_lock);
-    if (ok) program_prepare_compute(&next);
+    if (ok) {
+        nvn_asagiri_shader_cache_remove(addr);
+        program_prepare_compute(&next);
+    }
 }
 static void h_program_set_shaders_ext(CPU* c, u64 entry) {
     (void)entry;

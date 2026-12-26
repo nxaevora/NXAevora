@@ -326,6 +326,8 @@ static const char* asagiri_copy_descriptor_pool(const NvnObjTab* objs, const Des
     const MemoryPoolRec* memory =
         memory_obj && memory_obj->kind == (uint32_t)NVN_OBJ_MEMORY_POOL ? memory_obj->data : NULL;
     if (!memory) return "the backing memory pool of the descriptor pool is missing";
+    if (memory_obj->generation != pool->memory_pool_generation)
+        return "the backing memory pool generation does not match";
     if (!memory->gpu_address || pool->offset > UINT64_MAX - memory->gpu_address)
         return "the backing memory pool has no valid GPU address";
     *out = (asagiri_pool_desc){0};
@@ -930,6 +932,18 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     entry->spirv_word_count = word_count;
     entry->binding_layout = layout;
     entry->binding_layout_size = layout_size;
+    /* Recheck liveness before inserting: the program may have been removed during translation. */
+    pm_lock(lock);
+    const int still_live = nvn_objtab_valid(objs, program_address, (uint32_t)program_generation);
+    pm_unlock(lock);
+    if (!still_live) {
+        free(words);
+        free(layout);
+        free(entry);
+        WARN("asagiri: shader_get refused program=%llx generation=%llu stage=%u: the program was removed during translation\n",
+             (unsigned long long)program_address, (unsigned long long)program_generation, stage);
+        return ASAGIRI_RESULT_UNSUPPORTED;
+    }
     pm_lock(&g_asagiri_shader_lock);
     AsagiriShaderEntry* existing = asagiri_shader_cache_find_locked(program_address, program_generation, stage);
     if (existing) {
