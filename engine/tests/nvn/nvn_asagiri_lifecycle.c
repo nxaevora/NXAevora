@@ -15,10 +15,10 @@ static int failures;
         if (!(cond)) {                                                                                                 \
             printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                     \
             failures++;                                                                                                \
-        }                                                                                                              \
+        }                                                                                                             \
     } while (0)
 
-static int mock_create_calls, mock_destroy_calls, mock_log_calls;
+static int mock_create_calls, mock_destroy_calls;
 static asagiri_result mock_create_result;
 static asagiri_create_info mock_info;
 static asagiri* mock_created;
@@ -41,16 +41,9 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     return ASAGIRI_RESULT_OK;
 }
 
+#include "nvn_asagiri_test_mocks.h"
+
 #include "nx/gpu/nvn/nvn_asagiri.c"
-
-VkState g_vk;
-int g_nvn_asagiri_native;
-
-void logf_(int lvl, const char* fmt, ...) {
-    (void)lvl;
-    (void)fmt;
-    mock_log_calls++;
-}
 
 static void set_vulkan_handles(void) {
     memset(&g_vk, 0, sizeof g_vk);
@@ -100,7 +93,7 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.user_data == NULL);
     CHECK(mock_info.callbacks.memory_find(NULL, 0x1000u, 0x10u) == NULL);
     CHECK(!mock_info.callbacks.object_find(NULL, 0x1000u, 1u, NULL));
-    CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     mock_info.callbacks.submission_done(NULL, 1u);
     mock_info.callbacks.frame_done(NULL, 1u);
     mock_info.callbacks.effect_point(NULL, "target", 0u, NULL, 0u);
