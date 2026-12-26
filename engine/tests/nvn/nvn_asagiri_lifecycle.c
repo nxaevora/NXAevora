@@ -15,10 +15,10 @@ static int failures;
         if (!(cond)) {                                                                                                 \
             printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                     \
             failures++;                                                                                                \
-        }                                                                                                              \
+        }                                                                                                             \
     } while (0)
 
-static int mock_create_calls, mock_destroy_calls, mock_log_calls;
+static int mock_create_calls, mock_destroy_calls;
 static asagiri_result mock_create_result;
 static asagiri_create_info mock_info;
 static asagiri* mock_created;
@@ -41,16 +41,9 @@ asagiri_result asagiri_destroy(asagiri* instance) {
     return ASAGIRI_RESULT_OK;
 }
 
+#include "nvn_asagiri_test_mocks.h"
+
 #include "nx/gpu/nvn/nvn_asagiri.c"
-
-VkState g_vk;
-int g_nvn_asagiri_native;
-
-void logf_(int lvl, const char* fmt, ...) {
-    (void)lvl;
-    (void)fmt;
-    mock_log_calls++;
-}
 
 static void set_vulkan_handles(void) {
     memset(&g_vk, 0, sizeof g_vk);
