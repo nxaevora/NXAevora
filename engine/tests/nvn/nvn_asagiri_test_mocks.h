@@ -7,6 +7,8 @@
 #define SNX_NVN_ASAGIRI_TEST_MOCKS_H
 
 #include "nx/gpu/nvn/nvn_asagiri.h"
+#include "nx/gpu/vk/vk.h"
+#include "nx/gpu/shader/shader.h"
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,13 +105,7 @@ u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si
     return NULL;
 }
 
-int vk_dyn_ubo_index_stage(int perf, int set_index, int own_arena, u32 index) {
-    (void)perf;
-    (void)set_index;
-    (void)own_arena;
-    (void)index;
-    return -1;
-}
+/* vk_dyn_ubo_index_stage is a static inline in dyn_ubo.h (via vk.h); no mock needed. */
 
 /* ------------------------------------------------------------ Logging */
 static int mock_log_calls;

@@ -1263,11 +1263,17 @@ static void test_shader_get_stage_mapping(void) {
     CHECK(mock_shader_translate_in.tex_int_mask == 0u);
     CHECK(mock_shader_translate_in.rt_int_mask == 0u);
     CHECK(mock_shader_code_gva == 0x400000000ull + 0x9900u);
-    CHECK(fs.binding_layout_size == 32u);
+    CHECK(fs.binding_layout_size == 64u);
     CHECK(test_rd32(fs.binding_layout, 8) == NVN_PROGRAM_STAGE_FRAGMENT);
     CHECK(test_rd32(fs.binding_layout, 12) == 1u);
-    CHECK(test_rd32(fs.binding_layout, 16) == 0u);
+    CHECK(test_rd32(fs.binding_layout, 16) == 1u);
     CHECK(test_rd32(fs.binding_layout, 20) == 32u);
+    /* The single entry is the RS binding added for every fragment shader. */
+    const uint8_t* rs_entry = (const uint8_t*)fs.binding_layout + 32u;
+    CHECK(test_rd32(rs_entry, 0) == SNX_VKB_RS);
+    CHECK(test_rd32(rs_entry, 4) == (uint32_t)VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    CHECK(test_rd32(rs_entry, 8) == 1u);
+    CHECK(test_rd32(rs_entry, 12) == 4u /* ASAGIRI_BINDING_AUX */);
     nvn_asagiri_shader_cache_remove(0x16200);
 }
 
