@@ -2251,7 +2251,9 @@ static void h_program_initialize(CPU* c, u64 entry) {
     NvnObj* o = rec_obj(addr, NVN_OBJ_PROGRAM, sizeof(ProgramRec), &created, &replaced_kind, &replaced_generation);
     ProgramRec* r = o->data;
     const uint32_t generation = o->generation;
+    const uint32_t shader_revision = r->shader_revision;
     memset(r, 0, sizeof *r);
+    r->shader_revision = shader_revision;
     if (!known_record(device, NVN_OBJ_DEVICE)) {
         const int removed = nvn_objtab_remove(&objs, addr);
         LOG_LIMIT(PROGRAM_LOG_LIMIT, "nvn-native: program initialization %llx device=%llx is not a live device\n",
@@ -2265,6 +2267,7 @@ static void h_program_initialize(CPU* c, u64 entry) {
     }
     r->device = device;
     r->device_generation = nvn_objtab_find(&objs, device)->generation;
+    if (!created) nvn_asagiri_shader_cache_remove(addr);
     c->x[0] = 1;
     pm_unlock(&objs_lock);
     if (replaced_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(replaced_kind, addr, replaced_generation);
@@ -2482,11 +2485,9 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
         c->x[0] = 0;
     }
     if (program_sets_total % PROGRAM_SUMMARY_INTERVAL == 0) log_program_set_summary();
+    if (ok) nvn_asagiri_shader_cache_remove(addr);
     pm_unlock(&objs_lock);
-    if (ok) {
-        nvn_asagiri_shader_cache_remove(addr);
-        program_prepare_compute(&next);
-    }
+    if (ok) program_prepare_compute(&next);
 }
 static void h_program_set_shaders_ext(CPU* c, u64 entry) {
     (void)entry;
