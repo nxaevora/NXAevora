@@ -6,6 +6,7 @@
 #define SNX_NVN_ASAGIRI_H
 #include "common/filesystem/host.h"
 #include "nx/gpu/nvn/nvn_cmdlist.h"
+#include "nx/gpu/nvn/nvn_objtab.h"
 
 /* Creates the Asagiri instance when Asagiri is built and g_nvn_asagiri_native is not 0. Returns 1 on success, when
    Asagiri is not active, during shutdown, or when asagiri_create fails (the legacy Vulkan path continues); returns 0
@@ -24,5 +25,16 @@ int nvn_asagiri_fallen_back(void);
 /* The live list store of nvn_native.c and its lock: the Asagiri submission path reads them on the GPU thread. */
 NvnListStore* nvn_asagiri_lists_store(void);
 PMutex* nvn_asagiri_lists_lock(void);
+/* The live object table of nvn_native.c and its lock: object_find reads the object records under the lock. */
+NvnObjTab* nvn_asagiri_objtab(void);
+PMutex* nvn_asagiri_objs_lock(void);
+/* Drops the cached SPIR-V and binding layout of one program; the object removal path calls this. */
+void nvn_asagiri_shader_cache_remove(uint64_t program_address);
+/* Reports a new generation of one NVN object to Asagiri when it is active. Internal NVN kinds are ignored; a refusal
+   logs one warning and changes nothing. */
+void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
+/* Reports the removal of one NVN object to Asagiri when it is active. A removed program drops its cached shaders
+   first; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
+void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
 
 #endif

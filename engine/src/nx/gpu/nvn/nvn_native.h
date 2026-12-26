@@ -29,6 +29,56 @@ GuestFn nvn_native_handler(const char* name);
 /* The device of the host record of a queue, for the execution test. 0 when the queue has no record. */
 uint64_t nvn_native_queue_device(uint64_t queue);
 
+/* The host records of the NVN objects: read under the object lock by the Asagiri object_find callback
+   (gpu/nvn/nvn_asagiri.c). */
+typedef struct {
+    uint64_t device;
+    NvnSyncState state;
+    uint32_t syncpoint; /* the syncpoint id of the queue with the newest fence */
+    uint32_t value;     /* what that queue promises to reach for the newest fence */
+    uint32_t serial;    /* the newest fence of this sync */
+} SyncRec;
+/* The program records: the shader header stays in the game's memory, and the host copies the small control block.
+   SetShadersExt validates all entries before it replaces the table. */
+typedef struct {
+    uint64_t header;              /* the guest address of the shader header */
+    uint64_t entry_word;          /* the +0 word of the entry that named the shader */
+    uint32_t code_offset;         /* h+0x708 plus the low 32 bits of entry_word, from SetShaders */
+    uint32_t cb_offset;           /* h+0x700 plus the low 32 bits of entry_word, from SetShaders */
+    uint8_t control[0x18];
+    uint8_t has_control;
+} ProgramStageRec;
+typedef struct {
+    uint64_t device;
+    uint64_t set_ns; /* host time of the last successful program_set_shaders, 0 when not known */
+    uint32_t device_generation;
+    uint32_t stage_mask;
+    ProgramStageRec stage[NVN_PROGRAM_STAGES];
+    uint32_t compute_block[3];     /* block_x, block_y and block_z of the compute stage, else 0 */
+    uint32_t compute_shared_bytes; /* shared_bytes of the compute stage, else 0 */
+    uint32_t word_count;
+    uint32_t words[NVN_PROGRAM_WORDS_MAX];
+} ProgramRec;
+/* G2 and G5: pool state stays in host records. A pool maps its storage at its GPU address from Initialize to
+   Finalize (nvn_gpu_map_range), so the renderer reads the pool by GPU address. */
+typedef struct {
+    uint64_t device, storage, size, gpu_address;
+    /* The block linear range of a normal pool: a second range over the same storage. 0 for a virtual pool. */
+    uint64_t block_linear_address;
+    uint32_t flags;
+    /* A virtual pool owns one entry for each 64 KiB page: the CPU address that the page maps, 0 unmapped.
+       A normal pool has no table (page_cpu NULL, page_count 0). */
+    uint64_t* page_cpu;
+    uint32_t page_count;
+} MemoryPoolRec;
+typedef struct {
+    uint64_t memory_pool, offset;
+    uint32_t count;
+    uint32_t memory_pool_generation;
+} DescriptorPoolRec;
+/* An event holds the pool and the offset that its builder had at EventInitialize. Its value word lives in the pool. */
+typedef struct { uint64_t pool, offset; } EventRec;
+
 /* The bind state of one buffer slot. bound follows the library: a size 0 uniform or vertex bind is stored but not active.
    plural is 1 when the bind came from a plural function and keeps the library's packet form at the draw. */
 typedef struct { uint64_t addr, size; uint8_t bound, plural; } NvnBindEntry;
