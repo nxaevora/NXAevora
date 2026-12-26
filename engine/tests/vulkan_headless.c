@@ -300,6 +300,12 @@ static int check_depth_blit(u64 base, u32 fmt, u32 sw, u32 sh, u32 dw, u32 dh) {
     rec_CmdCopyBufferToImage(cb, upload, src->img, src->layout, 2, regions);
     vk_surf_wrote(src);
 
+    /* Transfer writes before and after the two dispatches share their scratch. */
+    u64 cap;
+    VkBuffer scratch = vk_bl_scratch(512, &cap);
+    CHECK(scratch && cap >= (u64)((dw + 3) & ~3u) * dh);
+    VkBufferCopy seed = {.srcOffset = at, .size = 16};
+    rec_CmdCopyBuffer(cb, upload, scratch, 1, &seed);
     VkRect2D from[] = {{{0, 0}, {sw, sh}}, {{1, 1}, {sw - 2, sh - 2}}};
     VkRect2D to[] = {{{0, 0}, {dw, dh}}, {{1, 1}, {dw, dh}}};
     for (u32 n = 0; n < 2; n++) {
@@ -319,9 +325,16 @@ static int check_depth_blit(u64 base, u32 fmt, u32 sw, u32 sh, u32 dw, u32 dh) {
         CHECK(!d->pending_clear && d->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     u32 stride = (5 * dw * dh + 3) & ~3u;
-    u8* data = vk_readback_buffer(stride + 5 * (dw + 2) * (dh + 2), &rb);
-    CHECK(data);
-    cb = vk_cmd();
+    u64 moved = (stride + 5 * (dw + 2) * (dh + 2) + 15) & ~15u;
+    u8* data = vk_readback_buffer(moved + 16, &rb);
+    CHECK(data && cb == vk_cmd());
+    seed.size = 512; /* a full block for the move, beyond the first transfer */
+    rec_CmdCopyBuffer(cb, upload, scratch, 1, &seed);
+    /* The first 16 bytes of a block-linear row are contiguous. */
+    VkBlMove move = {.row_bytes = 16, .height = 1, .rows = 1, .slices = 1, .lin_pitch = 16};
+    vk_bl_barrier(cb, 1);
+    CHECK(vk_bl_move(cb, &move, 0, scratch, 0, rb, moved));
+    vk_bl_barrier(cb, 0);
     for (u32 n = 0; n < 2; n++) {
         Surf* d = dst[n];
         vk_surf_use(cb, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -331,8 +344,11 @@ static int check_depth_blit(u64 base, u32 fmt, u32 sw, u32 sh, u32 dw, u32 dh) {
         regions[0].imageExtent = regions[1].imageExtent = (VkExtent3D){d->w, d->h, 1};
         rec_CmdCopyImageToBuffer(cb, d->img, d->layout, rb, 2, regions);
     }
+    u8 expected_row[16];
+    memcpy(expected_row, input, sizeof expected_row);
     vk_finish();
     vk_readback_ready();
+    CHECK(!memcmp(data + moved, expected_row, sizeof expected_row));
     CHECK(vk_rt_pages_hit(base, 4) && !vk_rt_writeback_pages_hit(base, 4));
     CHECK(src->stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     for (u32 n = 0; n < 2; n++) {

@@ -304,6 +304,12 @@ Limits:
 - A frame with more than 131,072 events is `incomplete` and stays out of the averages.
 - The analysis runs on the thread that draws, so the frame after a recorded one can be late (`analyze_us`).
 
+### Scaled depth and stencil blits
+
+In `vk_depth_blit_draw`, buffer barriers order the stencil dispatch and copy over the scratch range
+from byte zero through the last padded row. `vk_surf_use` handles the image transitions separately.
+The `vulkan_depth_blit` test reuses scratch for two blits, a transfer and a block-linear move in one command buffer.
+
 ### Coverage, diagnostics and tests
 
 `tools/nvn_coverage.py` writes `docs/records/graphics/nvn-coverage.md`. It reads the `nvn:` and `nvn-used:` lines of a trace log, or the `sdk` module name table and `nvn-calls.md`, and the `native_procs` table. `--check` writes nothing and exits 1 when the file would change.

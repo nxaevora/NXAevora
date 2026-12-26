@@ -2018,6 +2018,20 @@ static VkDescriptorSet depth_blit_set(VkImageView view, VkBuffer scratch, u64 by
     return set;
 }
 
+static void depth_blit_scratch_barrier(VkCommandBuffer cb, VkBuffer scratch, u64 bytes,
+                                       VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                                       VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+    VkBufferMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                                .srcStageMask = src_stage, .srcAccessMask = src_access,
+                                .dstStageMask = dst_stage, .dstAccessMask = dst_access,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .buffer = scratch, .offset = 0, .size = bytes};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                          .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+}
+
 /* Sample both aspects at the same texel. Stencil goes through scratch because
    a fragment shader cannot portably export a stencil reference. */
 int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full) {
@@ -2083,12 +2097,18 @@ int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full)
     rec_CmdDraw(cb, 3, 1, 0, 0);
     rec_CmdEndRendering(cb);
     if (copy_stencil) {
-        vk_bl_barrier(cb, 1);
+        const VkPipelineStageFlags2 users = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        const VkAccessFlags2 writes = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        depth_blit_scratch_barrier(cb, scratch, bytes, users,
+                                   writes | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sblt_pipe);
         rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sblt_layout, 0, 1, &sset, 0, NULL);
         rec_CmdPushConstants(cb, g_sblt_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         rec_CmdDispatch(cb, (row_words + 7) / 8, (dst.extent.height + 7) / 8, 1);
-        vk_bl_barrier(cb, 0);
+        depth_blit_scratch_barrier(cb, scratch, bytes, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT);
         vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkBufferImageCopy region = {.bufferRowLength = row_words * 4,
@@ -2097,7 +2117,8 @@ int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full)
                                     .imageOffset = {dst.offset.x, dst.offset.y, 0},
                                     .imageExtent = {dst.extent.width, dst.extent.height, 1}};
         rec_CmdCopyBufferToImage(cb, scratch, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        vk_all_barrier(cb); /* Finish reading scratch before its next compute or transfer write. */
+        depth_blit_scratch_barrier(cb, scratch, bytes, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT, users, writes);
     }
     vk_render_forget_state();
     return 1;
