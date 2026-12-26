@@ -178,12 +178,20 @@ static void record_defaults(NvnObjKind kind, void* data) {
     if (kind == NVN_OBJ_CHANNEL_MASK_STATE) nvn_channel_mask_state_defaults(data);
 }
 /* the record of kind at addr, made zeroed (with the defaults of that kind) when the game never called SetDefaults.
-   Caller holds objs_lock. *out_created is 1 only when put gave the record a new generation. */
-static NvnObj* rec_obj(u64 addr, NvnObjKind kind, size_t size, int* out_created) {
+   Caller holds objs_lock. *out_created is 1 only when put gave the record a new generation. When an existing record
+   of a different kind is replaced, *out_replaced_kind and *out_replaced_generation name it (NVN_OBJ_NONE when no
+   replacement happened); the caller reports the removal after releasing objs_lock. */
+static NvnObj* rec_obj(u64 addr, NvnObjKind kind, size_t size, int* out_created, NvnObjKind* out_replaced_kind,
+                       uint32_t* out_replaced_generation) {
     NvnObj* o = nvn_objtab_find(&objs, addr);
     if (o && o->kind == (uint32_t)kind) {
         if (out_created) *out_created = 0;
+        if (out_replaced_kind) *out_replaced_kind = NVN_OBJ_NONE;
         return o;
+    }
+    if (out_replaced_kind) {
+        *out_replaced_kind = o ? (NvnObjKind)o->kind : NVN_OBJ_NONE;
+        if (out_replaced_generation) *out_replaced_generation = o ? o->generation : 0;
     }
     o = nvn_objtab_put(&objs, addr, kind, size);
     if (!o) fatal("nvn-native: out of memory for the record of an NVN object (%llx)\n", (unsigned long long)addr);
@@ -191,7 +199,7 @@ static NvnObj* rec_obj(u64 addr, NvnObjKind kind, size_t size, int* out_created)
     if (out_created) *out_created = 1;
     return o;
 }
-static void* rec_get(u64 addr, NvnObjKind kind, size_t size) { return rec_obj(addr, kind, size, NULL)->data; }
+static void* rec_get(u64 addr, NvnObjKind kind, size_t size) { return rec_obj(addr, kind, size, NULL, NULL, NULL)->data; }
 /* Caller holds objs_lock. Removes the live record at addr when it has kind, or any kind for NVN_OBJ_NONE. Copies its
    kind and generation before the removal. 1 when a record was removed. */
 static int rec_remove(u64 addr, NvnObjKind kind, NvnObjKind* out_kind, uint32_t* out_generation) {
@@ -1034,7 +1042,7 @@ static void h_memory_pool_finalize(CPU* c, u64 entry) {
         const u64 addr = c->x[0];                                                              \
         int created = 0;                                                                       \
         objs_lock_take();                                                                      \
-        NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created);       \
+        NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created, NULL, NULL);       \
         const MemoryPoolRec* p = o->data;                                                      \
         const uint32_t generation = o->generation;                                             \
         c->x[0] = (expression);                                                                \
@@ -1050,7 +1058,7 @@ static void h_memory_pool_get_size(CPU* c, u64 entry) {
     const u64 addr = c->x[0];
     int created = 0;
     objs_lock_take();
-    NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created);
+    NvnObj* o = rec_obj(addr, NVN_OBJ_MEMORY_POOL, sizeof(MemoryPoolRec), &created, NULL, NULL);
     const MemoryPoolRec* p = o->data;
     const uint32_t generation = o->generation;
     c->x[0] = p->size;
@@ -1244,7 +1252,7 @@ static void h_event_initialize(CPU* c, u64 entry) {
                   (unsigned long long)event_addr, (unsigned long long)builder_addr);
         c->x[0] = 0;
     } else {
-        NvnObj* o = rec_obj(event_addr, NVN_OBJ_EVENT, sizeof(EventRec), &created);
+        NvnObj* o = rec_obj(event_addr, NVN_OBJ_EVENT, sizeof(EventRec), &created, NULL, NULL);
         *(EventRec*)o->data = (EventRec){b->pool, b->offset};
         if (created) generation = o->generation;
         c->x[0] = 1;
@@ -1345,7 +1353,7 @@ static void h_memory_pool_invalidate_mapped_range(CPU* c, u64 entry) {
 /* Caller holds objs_lock. Stores the pool record with its memory pool generation and gives it a fresh native epoch.
    Stores 1 in *out_created and the new generation when put made the record. */
 static void descriptor_pool_initialize(CPU* c, NvnObjKind kind, int* out_created, uint32_t* out_generation) {
-    NvnObj* o = rec_obj(c->x[0], kind, sizeof(DescriptorPoolRec), out_created);
+    NvnObj* o = rec_obj(c->x[0], kind, sizeof(DescriptorPoolRec), out_created, NULL, NULL);
     DescriptorPoolRec* p = o->data;
     if (out_created && out_generation && *out_created) *out_generation = o->generation;
     const NvnObj* memory = nvn_objtab_find(&objs, c->x[1]);
@@ -1393,7 +1401,7 @@ static void descriptor_pool_finalize(CPU* c, NvnObjKind kind) {
         const u64 addr = c->x[0];                                                                \
         int created = 0;                                                                         \
         objs_lock_take();                                                                        \
-        NvnObj* o = rec_obj(addr, kind, sizeof(DescriptorPoolRec), &created);                     \
+        NvnObj* o = rec_obj(addr, kind, sizeof(DescriptorPoolRec), &created, NULL, NULL);                     \
         const DescriptorPoolRec* p = o->data;                                                    \
         const uint32_t generation = o->generation;                                               \
         c->x[0] = p->count;                                                                      \
@@ -2238,7 +2246,9 @@ static void h_program_initialize(CPU* c, u64 entry) {
     objs_lock_take();
     const u64 addr = c->x[0], device = c->x[1];
     int created = 0;
-    NvnObj* o = rec_obj(addr, NVN_OBJ_PROGRAM, sizeof(ProgramRec), &created);
+    NvnObjKind replaced_kind = NVN_OBJ_NONE;
+    uint32_t replaced_generation = 0;
+    NvnObj* o = rec_obj(addr, NVN_OBJ_PROGRAM, sizeof(ProgramRec), &created, &replaced_kind, &replaced_generation);
     ProgramRec* r = o->data;
     const uint32_t generation = o->generation;
     memset(r, 0, sizeof *r);
@@ -2248,6 +2258,7 @@ static void h_program_initialize(CPU* c, u64 entry) {
                   (unsigned long long)addr, (unsigned long long)device);
         c->x[0] = 0;
         pm_unlock(&objs_lock);
+        if (replaced_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(replaced_kind, addr, replaced_generation);
         if (created) nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
         if (removed) nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, addr, generation);
         return;
@@ -2256,6 +2267,7 @@ static void h_program_initialize(CPU* c, u64 entry) {
     r->device_generation = nvn_objtab_find(&objs, device)->generation;
     c->x[0] = 1;
     pm_unlock(&objs_lock);
+    if (replaced_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(replaced_kind, addr, replaced_generation);
     if (created) nvn_asagiri_object_changed(NVN_OBJ_PROGRAM, addr, generation);
 }
 
@@ -3024,7 +3036,7 @@ static void h_texture_initialize(CPU* c, u64 entry) {
     NvnTextureBuilder b = *texture_builder(c->x[1]);
     const u64 addr = c->x[0];
     int created = 0;
-    NvnObj* o = rec_obj(addr, NVN_OBJ_TEXTURE, sizeof(TextureRec), &created);
+    NvnObj* o = rec_obj(addr, NVN_OBJ_TEXTURE, sizeof(TextureRec), &created, NULL, NULL);
     TextureRec* t = o->data;
     const uint32_t generation = o->generation;
     memset(t, 0, sizeof *t);
@@ -7294,7 +7306,7 @@ static void h_sync_initialize(CPU* c, u64 entry) {
     objs_lock_take();
     const u64 addr = c->x[0];
     int created = 0;
-    NvnObj* o = rec_obj(addr, NVN_OBJ_SYNC, sizeof(SyncRec), &created);
+    NvnObj* o = rec_obj(addr, NVN_OBJ_SYNC, sizeof(SyncRec), &created, NULL, NULL);
     SyncRec* s = o->data;
     const uint32_t generation = o->generation;
     s->device = c->x[1];

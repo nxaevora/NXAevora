@@ -683,6 +683,16 @@ static void asagiri_binding_add_aux(const ShaderInfo* si, int tr_stage, asagiri_
         };
         asagiri_binding_push(entries, count, &smap);
     }
+    /* The existing renderer binds the resolution-scale buffer for every fragment shader (render.c:2600). */
+    if (tr_stage == ST_FS) {
+        const asagiri_binding_entry rs = {
+            .binding = SNX_VKB_RS,
+            .descriptor_type = (uint32_t)VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptor_count = 1u,
+            .kind = ASAGIRI_BINDING_AUX,
+        };
+        asagiri_binding_push(entries, count, &rs);
+    }
 }
 
 static void asagiri_binding_sort(asagiri_binding_entry* entries, uint32_t count) {
