@@ -75,6 +75,42 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return mock_submit_result;
 }
 
+static asagiri_result mock_changed_result = ASAGIRI_RESULT_OK, mock_removed_result = ASAGIRI_RESULT_OK;
+static asagiri* mock_event_instance;
+static int mock_changed_calls, mock_removed_calls;
+static asagiri_object_event mock_changed_event, mock_removed_event;
+static int mock_removed_shader_cache_has_address;
+
+asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
+    mock_changed_calls++;
+    mock_event_instance = instance;
+    if (object) mock_changed_event = *object;
+    return mock_changed_result;
+}
+
+asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
+    mock_removed_calls++;
+    mock_event_instance = instance;
+    if (object) mock_removed_event = *object;
+    mock_removed_shader_cache_has_address = 0;
+    if (object) {
+        for (const AsagiriShaderEntry* entry = g_asagiri_shaders; entry; entry = entry->next)
+            if (entry->program_address == object->address) mock_removed_shader_cache_has_address = 1;
+    }
+    return mock_removed_result;
+}
+
+static void reset_object_events(void) {
+    mock_changed_result = ASAGIRI_RESULT_OK;
+    mock_removed_result = ASAGIRI_RESULT_OK;
+    mock_event_instance = NULL;
+    mock_changed_calls = 0;
+    mock_removed_calls = 0;
+    memset(&mock_changed_event, 0, sizeof mock_changed_event);
+    memset(&mock_removed_event, 0, sizeof mock_removed_event);
+    mock_removed_shader_cache_has_address = 0;
+}
+
 static NvnObjTab g_objtab;
 static PMutex g_objs_lock = PMUTEX_INIT;
 static PMutex mock_lists_lock = PMUTEX_INIT;
@@ -1256,7 +1292,151 @@ static void test_shader_shutdown_frees_cache(void) {
     CHECK(was_freed(layout));
 }
 
+/* ------------------------------------------------------------ object lifecycle notifications */
+
+/* The expected kind of each NVN object that Asagiri tracks; 0 for every internal NVN kind. */
+static int expected_object_kind(NvnObjKind kind, asagiri_object_kind* out) {
+    switch (kind) {
+    case NVN_OBJ_TEXTURE:
+        *out = ASAGIRI_OBJECT_TEXTURE;
+        return 1;
+    case NVN_OBJ_MEMORY_POOL:
+    case NVN_OBJ_TEXTURE_POOL:
+    case NVN_OBJ_SAMPLER_POOL:
+        *out = ASAGIRI_OBJECT_POOL;
+        return 1;
+    case NVN_OBJ_PROGRAM:
+        *out = ASAGIRI_OBJECT_PROGRAM;
+        return 1;
+    case NVN_OBJ_EVENT:
+        *out = ASAGIRI_OBJECT_EVENT;
+        return 1;
+    case NVN_OBJ_SYNC:
+        *out = ASAGIRI_OBJECT_SYNC;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void check_event(const asagiri_object_event* event, asagiri_object_kind kind, uint64_t address,
+                        uint32_t generation) {
+    CHECK(event->size == (uint32_t)sizeof(asagiri_object_event));
+    CHECK(event->version == ASAGIRI_INTERFACE_VERSION);
+    CHECK(event->kind == kind);
+    CHECK(event->address == address);
+    CHECK(event->generation == (uint64_t)generation);
+}
+
+static void test_object_events_inactive(void) {
+    reset_object_events();
+    for (int i = 0; i < NVN_OBJ_KIND_COUNT; i++) {
+        const NvnObjKind kind = (NvnObjKind)i;
+        nvn_asagiri_object_changed(kind, 0x17000u + (uint64_t)i * 0x10u, (uint32_t)i + 1u);
+        nvn_asagiri_object_removed(kind, 0x17000u + (uint64_t)i * 0x10u, (uint32_t)i + 1u);
+    }
+    CHECK(mock_changed_calls == 0);
+    CHECK(mock_removed_calls == 0);
+}
+
+static void test_object_events_active(void) {
+    reset_object_events();
+    for (int i = 0; i < NVN_OBJ_KIND_COUNT; i++) {
+        const NvnObjKind kind = (NvnObjKind)i;
+        asagiri_object_kind expected = ASAGIRI_OBJECT_TEXTURE;
+        const int mapped = expected_object_kind(kind, &expected);
+        const uint64_t address = 0x17100000ull + (uint64_t)i * 0x10u;
+        const uint32_t generation = 0x80000000u + (uint32_t)i;
+        const int changed_before = mock_changed_calls;
+        const int removed_before = mock_removed_calls;
+        nvn_asagiri_object_changed(kind, address, generation);
+        if (mapped) {
+            CHECK(mock_changed_calls == changed_before + 1);
+            CHECK(mock_event_instance == (asagiri*)&mock_instance_marker);
+            check_event(&mock_changed_event, expected, address, generation);
+        } else {
+            CHECK(mock_changed_calls == changed_before);
+        }
+        nvn_asagiri_object_removed(kind, address, generation);
+        if (mapped) {
+            CHECK(mock_removed_calls == removed_before + 1);
+            CHECK(mock_event_instance == (asagiri*)&mock_instance_marker);
+            check_event(&mock_removed_event, expected, address, generation);
+        } else {
+            CHECK(mock_removed_calls == removed_before);
+        }
+    }
+}
+
+static void test_object_event_errors(void) {
+    reset_object_events();
+    mock_changed_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
+    const int changed_log = mock_log_calls;
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 0x1710, 3u);
+    CHECK(mock_changed_calls == 1);
+    CHECK(mock_log_calls == changed_log + 1);
+    mock_changed_result = ASAGIRI_RESULT_OK;
+    const int ok_changed_log = mock_log_calls;
+    nvn_asagiri_object_changed(NVN_OBJ_TEXTURE, 0x1710, 3u);
+    CHECK(mock_changed_calls == 2);
+    CHECK(mock_log_calls == ok_changed_log);
+    mock_removed_result = ASAGIRI_RESULT_OUT_OF_MEMORY;
+    const int removed_log = mock_log_calls;
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 0x1710, 3u);
+    CHECK(mock_removed_calls == 1);
+    CHECK(mock_log_calls == removed_log + 1);
+    mock_removed_result = ASAGIRI_RESULT_OK;
+    const int ok_removed_log = mock_log_calls;
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, 0x1710, 3u);
+    CHECK(mock_removed_calls == 2);
+    CHECK(mock_log_calls == ok_removed_log);
+    /* A refused Asagiri call and an internal NVN kind change no further log line or lifecycle state. */
+    mock_changed_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
+    const int internal_calls = mock_changed_calls, internal_log = mock_log_calls;
+    nvn_asagiri_object_changed(NVN_OBJ_BUFFER, 0x1720, 4u);
+    CHECK(mock_changed_calls == internal_calls);
+    CHECK(mock_log_calls == internal_log);
+    reset_object_events();
+}
+
+static void test_object_event_program_cache(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program;
+    memset(&program, 0, sizeof program);
+    program.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX;
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0xAA00u;
+    const uint64_t address = 0x17200u;
+    const uint64_t generation = put_record(address, NVN_OBJ_PROGRAM, &program, sizeof program);
+    mock_shader_translate_words = 5u;
+    asagiri_shader out;
+    memset(&out, 0, sizeof out);
+    CHECK(mock_info.callbacks.shader_get(NULL, address, generation, NVN_PROGRAM_STAGE_VERTEX, &out) ==
+          ASAGIRI_RESULT_OK);
+    const void* words = out.spirv_words;
+    const void* layout = out.binding_layout;
+    CHECK(g_asagiri_shaders != NULL);
+    freed_reset();
+    reset_object_events();
+    nvn_asagiri_object_removed(NVN_OBJ_TEXTURE, address, (uint32_t)generation);
+    CHECK(mock_removed_calls == 1);
+    CHECK(mock_removed_shader_cache_has_address == 1);
+    CHECK(!was_freed(words));
+    nvn_asagiri_object_removed(NVN_OBJ_PROGRAM, address, (uint32_t)generation);
+    CHECK(mock_removed_calls == 2);
+    CHECK(mock_removed_event.kind == ASAGIRI_OBJECT_PROGRAM);
+    CHECK(mock_removed_event.address == address);
+    CHECK(mock_removed_event.generation == generation);
+    CHECK(mock_removed_shader_cache_has_address == 0);
+    CHECK(was_freed(words));
+    CHECK(was_freed(layout));
+    CHECK(g_asagiri_shaders == NULL);
+    reset_objtab();
+    reset_object_events();
+}
+
 int main(void) {
+    test_object_events_inactive();
     start_asagiri();
     check_layouts();
     test_refusals();
@@ -1270,6 +1450,9 @@ int main(void) {
     test_shader_get_refusals();
     test_shader_get_layout();
     test_shader_get_stage_mapping();
+    test_object_events_active();
+    test_object_event_errors();
+    test_object_event_program_cache();
     test_shader_shutdown_frees_cache();
     reset_objtab();
     if (failures) {

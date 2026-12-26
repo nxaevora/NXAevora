@@ -30,5 +30,11 @@ NvnObjTab* nvn_asagiri_objtab(void);
 PMutex* nvn_asagiri_objs_lock(void);
 /* Drops the cached SPIR-V and binding layout of one program; the object removal path calls this. */
 void nvn_asagiri_shader_cache_remove(uint64_t program_address);
+/* Reports a new generation of one NVN object to Asagiri when it is active. Internal NVN kinds are ignored; a refusal
+   logs one warning and changes nothing. */
+void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
+/* Reports the removal of one NVN object to Asagiri when it is active. A removed program drops its cached shaders
+   first; internal NVN kinds are ignored; a refusal logs one warning and changes nothing. */
+void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation);
 
 #endif

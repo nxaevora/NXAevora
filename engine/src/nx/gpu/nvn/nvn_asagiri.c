@@ -1091,6 +1091,40 @@ void nvn_asagiri_shutdown(void) {
 
 int nvn_asagiri_active(void) { return g_asagiri_active; }
 
+/* Fills the event of one NVN object kind. Returns 0 for an internal NVN kind. */
+static int asagiri_object_event_init(NvnObjKind nvn_kind, uint64_t address, uint32_t generation,
+                                     asagiri_object_event* out_event) {
+    if (!out_event) return 0;
+    asagiri_object_kind kind;
+    size_t payload_size = 0;
+    if (!asagiri_object_type((uint32_t)nvn_kind, &kind, &payload_size)) return 0;
+    *out_event = (asagiri_object_event){.size = (uint32_t)sizeof *out_event,
+                                        .version = ASAGIRI_INTERFACE_VERSION,
+                                        .kind = kind,
+                                        .address = address,
+                                        .generation = generation};
+    return 1;
+}
+
+void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
+    asagiri_object_event event;
+    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    const asagiri_result result = asagiri_object_changed(g_asagiri_instance, &event);
+    if (result != ASAGIRI_RESULT_OK)
+        WARN("asagiri: object_changed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
+             (unsigned long long)address, (unsigned)generation, (int)result);
+}
+
+void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
+    asagiri_object_event event;
+    if (!nvn_asagiri_active() || !asagiri_object_event_init(nvn_kind, address, generation, &event)) return;
+    if (nvn_kind == NVN_OBJ_PROGRAM) nvn_asagiri_shader_cache_remove(address);
+    const asagiri_result result = asagiri_object_removed(g_asagiri_instance, &event);
+    if (result != ASAGIRI_RESULT_OK)
+        WARN("asagiri: object_removed failed kind=%u address=%llx generation=%u (result %d)\n", (unsigned)nvn_kind,
+             (unsigned long long)address, (unsigned)generation, (int)result);
+}
+
 int nvn_asagiri_fallen_back(void) {
     return __atomic_load_n(&g_asagiri_fallen_back, __ATOMIC_ACQUIRE) != 0;
 }
@@ -1232,4 +1266,14 @@ int nvn_asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_fra
 }
 int nvn_asagiri_fallen_back(void) { return 0; }
 void nvn_asagiri_shader_cache_remove(uint64_t program_address) { (void)program_address; }
+void nvn_asagiri_object_changed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
+    (void)nvn_kind;
+    (void)address;
+    (void)generation;
+}
+void nvn_asagiri_object_removed(NvnObjKind nvn_kind, uint64_t address, uint32_t generation) {
+    (void)nvn_kind;
+    (void)address;
+    (void)generation;
+}
 #endif
