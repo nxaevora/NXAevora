@@ -28,5 +28,7 @@ PMutex* nvn_asagiri_lists_lock(void);
 /* The live object table of nvn_native.c and its lock: object_find reads the object records under the lock. */
 NvnObjTab* nvn_asagiri_objtab(void);
 PMutex* nvn_asagiri_objs_lock(void);
+/* Drops the cached SPIR-V and binding layout of one program; the object removal path calls this. */
+void nvn_asagiri_shader_cache_remove(uint64_t program_address);
 
 #endif

@@ -133,6 +133,76 @@ void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
 
 VkState g_vk;
 int g_nvn_asagiri_native;
+int g_perf_dyn_ubo;
+int g_perf_own_arena;
+
+static uint64_t mock_shader_code_gva;
+static u64 mock_shader_code_size;
+static int mock_shader_code_calls;
+
+void gmem_read_code(u64 gva, void* dst, u64 size) {
+    mock_shader_code_gva = gva;
+    mock_shader_code_size = size;
+    mock_shader_code_calls++;
+    if (dst && size) memset(dst, 0, (size_t)size);
+}
+
+int shader_vk_set(int stage) {
+    switch (stage) {
+    case ST_TCS: return 2;
+    case ST_TES: return 3;
+    case ST_GS: return 4;
+    case ST_FS: return 1;
+    default: return 0;
+    }
+}
+
+static int mock_shader_translate_calls;
+static int mock_shader_translate_stage;
+static ShaderInfo mock_shader_translate_in;
+static ShaderInfo mock_shader_translate_out;
+static uint32_t* mock_shader_translate_last_spv;
+static size_t mock_shader_translate_words;
+static int mock_shader_translate_mode; /* 0 ok, 1 NULL, 2 unsupported with words */
+
+u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, size_t* words, VkCbReader read,
+                        VkCbReads* reads) {
+    (void)code;
+    (void)max_bytes;
+    (void)read;
+    (void)reads;
+    mock_shader_translate_calls++;
+    mock_shader_translate_stage = stage;
+    mock_shader_translate_in = *si;
+    *si = mock_shader_translate_out;
+    *words = 0;
+    if (mock_shader_translate_mode == 1) return NULL;
+    const size_t n = mock_shader_translate_words;
+    u32* spv = malloc(n * sizeof *spv);
+    if (!spv) return NULL;
+    for (size_t i = 0; i < n; i++)
+        spv[i] = 0x20000000u + (u32)mock_shader_translate_calls * 0x100u + (u32)i;
+    *words = n;
+    if (mock_shader_translate_mode == 2) {
+        si->unsupported = 1;
+        snprintf(si->first_unsupported, sizeof si->first_unsupported, "mock unsupported");
+    }
+    mock_shader_translate_last_spv = spv;
+    return spv;
+}
+
+static void reset_shader_mock(void) {
+    mock_shader_code_gva = 0;
+    mock_shader_code_size = 0;
+    mock_shader_code_calls = 0;
+    mock_shader_translate_calls = 0;
+    mock_shader_translate_stage = -1;
+    memset(&mock_shader_translate_in, 0, sizeof mock_shader_translate_in);
+    memset(&mock_shader_translate_out, 0, sizeof mock_shader_translate_out);
+    mock_shader_translate_last_spv = NULL;
+    mock_shader_translate_words = 7u;
+    mock_shader_translate_mode = 0;
+}
 
 static int mock_log_calls;
 
@@ -886,6 +956,306 @@ static void test_storage(void) {
     CHECK(mock_objs_lock_depth == 0);
 }
 
+static uint32_t test_rd32(const void* base, size_t offset) {
+    uint32_t v;
+    memcpy(&v, (const uint8_t*)base + offset, sizeof v);
+    return v;
+}
+
+static int test_valid_descriptor_type(uint32_t type) {
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void check_shader_refused(uint64_t addr, uint64_t gen, uint32_t stage, asagiri_result expected) {
+    asagiri_shader out;
+    memset(&out, 0xAB, sizeof out);
+    const asagiri_shader before = out;
+    const int log_before = mock_log_calls;
+    const asagiri_result got = mock_info.callbacks.shader_get(NULL, addr, gen, stage, &out);
+    CHECK(got == expected);
+    CHECK(mock_log_calls == log_before + 1);
+    CHECK(memcmp(&out, &before, sizeof out) == 0);
+    CHECK(mock_objs_lock_depth == 0);
+    CHECK(mock_inflight_lock_depth == 0);
+}
+
+/* ------------------------------------------------------------ shader_get refusals */
+static void test_shader_get_refusals(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program;
+    memset(&program, 0, sizeof program);
+    program.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX;
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0x1234u;
+    const uint64_t gen = put_record(0x15000, NVN_OBJ_PROGRAM, &program, sizeof program);
+
+    const int log_before = mock_log_calls;
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x15000, gen, 0, NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
+    CHECK(mock_log_calls == log_before + 1);
+    check_shader_refused(0x15000, gen, NVN_PROGRAM_STAGES, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    check_shader_refused(0x15000, 0u, 0, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    check_shader_refused(0x15000, (uint64_t)UINT32_MAX + 1ull, 0, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    check_shader_refused(0x15000, gen + 1u, 0, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    check_shader_refused(0xDEADBEEFull, gen, 0, ASAGIRI_RESULT_UNSUPPORTED);
+    check_shader_refused(0x15000, gen, NVN_PROGRAM_STAGE_FRAGMENT, ASAGIRI_RESULT_UNSUPPORTED);
+
+    SyncRec sync;
+    memset(&sync, 0, sizeof sync);
+    const uint64_t sync_gen = put_record(0x15100, NVN_OBJ_SYNC, &sync, sizeof sync);
+    check_shader_refused(0x15100, sync_gen, 0, ASAGIRI_RESULT_UNSUPPORTED);
+
+    ProgramRec stage2;
+    memset(&stage2, 0, sizeof stage2);
+    stage2.stage_mask = 1u << 2;
+    const uint64_t stage2_gen = put_record(0x15200, NVN_OBJ_PROGRAM, &stage2, sizeof stage2);
+    check_shader_refused(0x15200, stage2_gen, 2, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_shader_translate_calls == 0);
+    CHECK(mock_shader_code_calls == 0);
+
+    mock_shader_translate_mode = 1;
+    check_shader_refused(0x15000, gen, NVN_PROGRAM_STAGE_VERTEX, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_shader_translate_calls == 1);
+    CHECK(mock_shader_code_calls == 1);
+    CHECK(mock_shader_code_gva == 0x400000000ull + 0x1234u);
+    CHECK(mock_shader_code_size == 0x20000u);
+
+    mock_shader_translate_mode = 2;
+    freed_reset();
+    check_shader_refused(0x15000, gen, NVN_PROGRAM_STAGE_VERTEX, ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_shader_translate_calls == 2);
+    CHECK(mock_shader_translate_last_spv != NULL);
+    CHECK(was_freed(mock_shader_translate_last_spv));
+    CHECK(g_asagiri_shaders == NULL);
+}
+
+/* ------------------------------------------------------------ shader_get layout and cache */
+static void test_shader_get_layout(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program;
+    memset(&program, 0, sizeof program);
+    program.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX;
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0x2A000u;
+    const uint64_t gen = put_record(0x16000, NVN_OBJ_PROGRAM, &program, sizeof program);
+
+    mock_shader_translate_out.cbuf_mask = (1u << 0) | (1u << 3);
+    mock_shader_translate_out.cbuf_max[0] = 0x40u;
+    mock_shader_translate_out.cbuf_max[3] = 0x1234u;
+    mock_shader_translate_out.ngbuf = 2;
+    mock_shader_translate_out.gbuf_cbuf_off[0] = 0x110u;
+    mock_shader_translate_out.gbuf_cbuf_off[1] = (5u << 16) | 0x40u;
+    mock_shader_translate_out.gbuf_wmask = 2u;
+    mock_shader_translate_out.ntex = 2;
+    mock_shader_translate_out.tex[0] = (ShTex){.cbuf_off = 0x30u,
+                                               .type = 1u,
+                                               .array = 0u,
+                                               .shadow = 0u,
+                                               .bindless = 1u,
+                                               .bl_cbuf = 2u,
+                                               .bl2 = 1u,
+                                               .bl2_cbuf = 7u,
+                                               .flags = 0u,
+                                               .bl2_off = 0x12u};
+    mock_shader_translate_out.tex[1] = (ShTex){.cbuf_off = 0x55u,
+                                               .type = 2u,
+                                               .array = 1u,
+                                               .shadow = 1u,
+                                               .bindless = 0u,
+                                               .bl_cbuf = 0u,
+                                               .bl2 = 0u,
+                                               .bl2_cbuf = 0u,
+                                               .flags = SNX_TEX_INDEXED,
+                                               .bl2_off = 0u};
+    mock_shader_translate_out.nimg = 2;
+    mock_shader_translate_out.img[0].cbuf_off = 0x22u;
+    mock_shader_translate_out.img[0].type = 0u;
+    mock_shader_translate_out.img[0].bindless = 1u;
+    mock_shader_translate_out.img[0].bl_cbuf = 4u;
+    mock_shader_translate_out.img[0].kind = 1u;
+    mock_shader_translate_out.img[1].cbuf_off = 0x33u;
+    mock_shader_translate_out.img[1].type = 1u;
+    mock_shader_translate_out.img[1].bindless = 0u;
+    mock_shader_translate_out.img[1].bl_cbuf = 0u;
+    mock_shader_translate_out.img[1].kind = 2u;
+    mock_shader_translate_out.in_mask = 0x5u;
+    mock_shader_translate_out.out_mask = 0x3u;
+
+    asagiri_shader shader;
+    memset(&shader, 0xAB, sizeof shader);
+    const int log_before = mock_log_calls;
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16000, gen, NVN_PROGRAM_STAGE_VERTEX, &shader) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(mock_log_calls == log_before);
+    CHECK(mock_shader_translate_calls == 1);
+    CHECK(mock_shader_code_calls == 1);
+    CHECK(mock_shader_code_gva == 0x400000000ull + 0x2A000u);
+    CHECK(mock_shader_code_size == 0x20000u);
+    CHECK(mock_shader_translate_stage == ST_VS);
+    CHECK(mock_shader_translate_in.attr_int_mask == 0u);
+    CHECK(mock_shader_translate_in.attr_sint_mask == 0u);
+    CHECK(mock_shader_translate_in.stage_key.clip_enable == 0u);
+    CHECK(mock_shader_translate_in.tex_int_mask == 0u);
+    CHECK(mock_shader_translate_in.rt_int_mask == 0u);
+    CHECK(mock_shader_translate_in.xfb.count[0] == 0u);
+    CHECK(shader.size == (uint32_t)sizeof shader);
+    CHECK(shader.version == ASAGIRI_INTERFACE_VERSION);
+    CHECK(shader.spirv_words != NULL);
+    CHECK(shader.spirv_word_count == 7u);
+    CHECK(shader.binding_layout != NULL);
+    CHECK(shader.binding_layout_size == 416u);
+    const uint8_t* bytes = shader.binding_layout;
+    CHECK(test_rd32(bytes, 0) == 32u);
+    CHECK(test_rd32(bytes, 4) == ASAGIRI_INTERFACE_VERSION);
+    CHECK(test_rd32(bytes, 8) == NVN_PROGRAM_STAGE_VERTEX);
+    CHECK(test_rd32(bytes, 12) == 0u);
+    CHECK(test_rd32(bytes, 16) == 12u);
+    CHECK(test_rd32(bytes, 20) == 32u);
+    CHECK(test_rd32(bytes, 24) == 0x5u);
+    CHECK(test_rd32(bytes, 28) == 0x3u);
+    static const uint32_t expected[12][8] = {
+        {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 0u, 0u, 0x40u, 0u, 0u},
+        {3u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 0u, 3u, 0x1234u, 0u, 0u},
+        {18u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 1u, 0u, 0x110u, 1u, 0u},
+        {19u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 1u, 5u, 0x40u, 0u, 1u},
+        {34u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, 2u, 2u, 0x30u, 7u, 0x301012u},
+        {98u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, 3u, 4u, 0x22u, 0u, 0x14u},
+        {108u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
+        {110u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u, 3u, 0u, 0x33u, 0u, 0x21u},
+        {117u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256u, 2u, 0u, 0x55u, 0u, 0x040E0000u},
+        {118u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
+        {119u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256u, 4u, 0u, 0u, 0u, 0u},
+        {120u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, 4u, 0u, 0u, 0u, 0u},
+    };
+    for (uint32_t i = 0; i < 12u; i++) {
+        const size_t at = 32u + (size_t)i * 32u;
+        for (uint32_t f = 0; f < 8u; f++) CHECK(test_rd32(bytes, at + (size_t)f * 4u) == expected[i][f]);
+        CHECK(test_valid_descriptor_type(test_rd32(bytes, at + 4u)));
+    }
+
+    const uint32_t* words = shader.spirv_words;
+    const void* layout = shader.binding_layout;
+    const uint32_t first_word = words[0];
+    asagiri_shader again;
+    memset(&again, 0, sizeof again);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16000, gen, NVN_PROGRAM_STAGE_VERTEX, &again) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(again.spirv_words == words);
+    CHECK(again.binding_layout == layout);
+    CHECK(again.spirv_word_count == 7u);
+    CHECK(mock_shader_translate_calls == 1);
+
+    const void* spv0 = mock_shader_translate_last_spv;
+    freed_reset();
+    nvn_asagiri_shader_cache_remove(0x16000);
+    CHECK(was_freed(spv0));
+    CHECK(was_freed(layout));
+    asagiri_shader fresh;
+    memset(&fresh, 0, sizeof fresh);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16000, gen, NVN_PROGRAM_STAGE_VERTEX, &fresh) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(mock_shader_translate_calls == 2);
+    CHECK(fresh.spirv_words != NULL);
+    CHECK(fresh.binding_layout != NULL);
+    CHECK(fresh.spirv_words[0] != first_word);
+    CHECK(fresh.binding_layout_size == 416u);
+    CHECK(fresh.spirv_word_count == 7u);
+    nvn_asagiri_shader_cache_remove(0x16000);
+}
+
+/* ------------------------------------------------------------ shader_get compute and fragment stages */
+static void test_shader_get_stage_mapping(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec compute;
+    memset(&compute, 0, sizeof compute);
+    compute.stage_mask = 1u << NVN_PROGRAM_STAGE_COMPUTE;
+    compute.stage[NVN_PROGRAM_STAGE_COMPUTE].code_offset = 0x8800u;
+    compute.compute_block[0] = 4u;
+    compute.compute_block[1] = 2u;
+    compute.compute_block[2] = 1u;
+    compute.compute_shared_bytes = 0x80u;
+    const uint64_t compute_gen = put_record(0x16100, NVN_OBJ_PROGRAM, &compute, sizeof compute);
+
+    mock_shader_translate_words = 3u;
+    asagiri_shader cs;
+    memset(&cs, 0, sizeof cs);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16100, compute_gen, NVN_PROGRAM_STAGE_COMPUTE, &cs) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(mock_shader_translate_stage == ST_CS);
+    CHECK(mock_shader_translate_in.cs_local[0] == 4u);
+    CHECK(mock_shader_translate_in.cs_local[1] == 2u);
+    CHECK(mock_shader_translate_in.cs_local[2] == 1u);
+    CHECK(mock_shader_translate_in.shared_size == 0x80);
+    CHECK(mock_shader_translate_in.attr_int_mask == 0u);
+    CHECK(mock_shader_translate_in.tex_int_mask == 0u);
+    CHECK(mock_shader_translate_in.rt_int_mask == 0u);
+    CHECK(mock_shader_code_gva == 0x400000000ull + 0x8800u);
+    CHECK(cs.spirv_word_count == 3u);
+    CHECK(cs.binding_layout_size == 32u);
+    CHECK(test_rd32(cs.binding_layout, 8) == NVN_PROGRAM_STAGE_COMPUTE);
+    CHECK(test_rd32(cs.binding_layout, 12) == 0u);
+    CHECK(test_rd32(cs.binding_layout, 16) == 0u);
+    CHECK(test_rd32(cs.binding_layout, 20) == 32u);
+    nvn_asagiri_shader_cache_remove(0x16100);
+
+    reset_shader_mock();
+    ProgramRec fragment;
+    memset(&fragment, 0, sizeof fragment);
+    fragment.stage_mask = 1u << NVN_PROGRAM_STAGE_FRAGMENT;
+    fragment.stage[NVN_PROGRAM_STAGE_FRAGMENT].code_offset = 0x9900u;
+    const uint64_t fragment_gen = put_record(0x16200, NVN_OBJ_PROGRAM, &fragment, sizeof fragment);
+    mock_shader_translate_words = 3u;
+    asagiri_shader fs;
+    memset(&fs, 0, sizeof fs);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16200, fragment_gen, NVN_PROGRAM_STAGE_FRAGMENT, &fs) ==
+          ASAGIRI_RESULT_OK);
+    CHECK(mock_shader_translate_stage == ST_FS);
+    CHECK(mock_shader_translate_in.attr_int_mask == 0u);
+    CHECK(mock_shader_translate_in.tex_int_mask == 0u);
+    CHECK(mock_shader_translate_in.rt_int_mask == 0u);
+    CHECK(mock_shader_code_gva == 0x400000000ull + 0x9900u);
+    CHECK(fs.binding_layout_size == 32u);
+    CHECK(test_rd32(fs.binding_layout, 8) == NVN_PROGRAM_STAGE_FRAGMENT);
+    CHECK(test_rd32(fs.binding_layout, 12) == 1u);
+    CHECK(test_rd32(fs.binding_layout, 16) == 0u);
+    CHECK(test_rd32(fs.binding_layout, 20) == 32u);
+    nvn_asagiri_shader_cache_remove(0x16200);
+}
+
+/* ------------------------------------------------------------ shader cache lifetime at shutdown */
+static void test_shader_shutdown_frees_cache(void) {
+    reset_objtab();
+    reset_shader_mock();
+    ProgramRec program;
+    memset(&program, 0, sizeof program);
+    program.stage_mask = 1u << NVN_PROGRAM_STAGE_VERTEX;
+    program.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = 0xAA00u;
+    const uint64_t gen = put_record(0x16300, NVN_OBJ_PROGRAM, &program, sizeof program);
+    mock_shader_translate_words = 5u;
+    asagiri_shader out;
+    memset(&out, 0, sizeof out);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x16300, gen, NVN_PROGRAM_STAGE_VERTEX, &out) ==
+          ASAGIRI_RESULT_OK);
+    const void* words = out.spirv_words;
+    const void* layout = out.binding_layout;
+    freed_reset();
+    nvn_asagiri_shutdown();
+    CHECK(nvn_asagiri_active() == 0);
+    CHECK(g_asagiri_shaders == NULL);
+    CHECK(was_freed(words));
+    CHECK(was_freed(layout));
+}
+
 int main(void) {
     start_asagiri();
     check_layouts();
@@ -897,6 +1267,10 @@ int main(void) {
     test_event();
     test_sync();
     test_storage();
+    test_shader_get_refusals();
+    test_shader_get_layout();
+    test_shader_get_stage_mapping();
+    test_shader_shutdown_frees_cache();
     reset_objtab();
     if (failures) {
         printf("%d failures\n", failures);
