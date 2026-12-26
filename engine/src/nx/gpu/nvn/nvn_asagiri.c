@@ -8,6 +8,7 @@
 #include <asagiri/asagiri.h>
 #include <stdlib.h>
 #include <time.h>
+#include "nx/gpu/nvn/nvn_native.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/platform/log.h"
 
@@ -24,9 +25,130 @@ extern int g_nvn_asagiri_native; /* defined in nvn_cmdlist.c, set from SNX_ARCEU
 #define NVN_ASAGIRI_SHUTDOWN_WAIT_NS 100000
 #endif
 
+#define ASAGIRI_SWIZZLE_COUNT 4u
+#define ASAGIRI_PROGRAM_STAGE_SLOTS 6u
+#define ASAGIRI_COMPUTE_BLOCK_AXES 3u
+#define ASAGIRI_RESERVED_BYTES 3u
+/* NVN_SHADER_REGION_BASE of nvn_native.c: the program shader offsets are relative to this GPU base. */
+#define ASAGIRI_SHADER_REGION_BASE 0x400000000ull
+
+typedef enum {
+    ASAGIRI_POOL_MEMORY = 0,
+    ASAGIRI_POOL_TEXTURE = 1,
+    ASAGIRI_POOL_SAMPLER = 2
+} asagiri_pool_kind;
+
+/* The object descriptor payloads of the Asagiri interface (Unit 4). Each starts with size and version. */
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t address;
+    uint64_t pool;
+    uint64_t pool_offset;
+    uint64_t storage_size;
+    uint64_t layer_stride;
+    uint32_t pool_generation;
+    uint32_t flags;
+    uint32_t target;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t levels;
+    uint32_t samples;
+    uint32_t linear_stride;
+    uint32_t swizzle[ASAGIRI_SWIZZLE_COUNT];
+    uint32_t depth_stencil_mode;
+    uint8_t bytes_per_block;
+    uint8_t block_width;
+    uint8_t block_height;
+    uint8_t dim;
+    uint8_t tile_x;
+    uint8_t tile_y;
+    uint8_t tile_z;
+    uint8_t kind;
+    uint8_t depth_stencil;
+    uint8_t reserved[ASAGIRI_RESERVED_BYTES];
+} asagiri_texture_desc;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint32_t pool_kind;
+    uint32_t flags;
+    uint64_t gpu_address;
+    uint64_t block_linear_address;
+    uint64_t storage_address;
+    uint64_t byte_size;
+    uint64_t memory_pool;
+    uint32_t memory_pool_generation;
+    uint32_t entry_count;
+} asagiri_pool_desc;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t device;
+    uint64_t set_ns;
+    uint32_t device_generation;
+    uint32_t stage_mask;
+    uint64_t shader_base;
+    uint32_t stage_code_offset[ASAGIRI_PROGRAM_STAGE_SLOTS];
+    uint32_t stage_cb_offset[ASAGIRI_PROGRAM_STAGE_SLOTS];
+    uint32_t compute_block[ASAGIRI_COMPUTE_BLOCK_AXES];
+    uint32_t compute_shared_bytes;
+} asagiri_program_desc;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t pool;
+    uint64_t offset;
+    uint64_t gpu_address;
+    uint64_t cpu_address;
+} asagiri_event_desc;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t device;
+    uint32_t state;
+    uint32_t syncpoint;
+    uint32_t value;
+    uint32_t serial;
+} asagiri_sync_desc;
+
+_Static_assert(sizeof(asagiri_texture_desc) == 120u && _Alignof(asagiri_texture_desc) == 8u,
+               "asagiri_texture_desc is 120 bytes, aligned 8");
+_Static_assert(sizeof(asagiri_pool_desc) == 64u && _Alignof(asagiri_pool_desc) == 8u,
+               "asagiri_pool_desc is 64 bytes, aligned 8");
+_Static_assert(sizeof(asagiri_program_desc) == 104u && _Alignof(asagiri_program_desc) == 8u,
+               "asagiri_program_desc is 104 bytes, aligned 8");
+_Static_assert(sizeof(asagiri_event_desc) == 40u && _Alignof(asagiri_event_desc) == 8u,
+               "asagiri_event_desc is 40 bytes, aligned 8");
+_Static_assert(sizeof(asagiri_sync_desc) == 32u && _Alignof(asagiri_sync_desc) == 8u,
+               "asagiri_sync_desc is 32 bytes, aligned 8");
+_Static_assert(ASAGIRI_PROGRAM_STAGE_SLOTS == NVN_PROGRAM_STAGES, "the program descriptor has every NVN stage");
+
+/* One descriptor of one object_find call: data lives until submission_done of the owning submission. */
+typedef struct AsagiriObjectBlock {
+    struct AsagiriObjectBlock* next;
+    void* data;
+} AsagiriObjectBlock;
+
+static void asagiri_object_blocks_free(AsagiriObjectBlock* block) {
+    while (block) {
+        AsagiriObjectBlock* next = block->next;
+        free(block->data);
+        free(block);
+        block = next;
+    }
+}
+
 typedef struct AsagiriInFlight {
     uint64_t sync_token;
     VkFence fence;
+    AsagiriObjectBlock* objects;
     struct AsagiriInFlight* next;
 } AsagiriInFlight;
 
@@ -36,6 +158,7 @@ static int g_asagiri_fallen_back; /* atomic: 1 after an unsupported submission o
 static int g_asagiri_shutting_down; /* atomic: 1 from shutdown until the instance is destroyed */
 static int g_asagiri_active_submissions; /* atomic: submissions between admission and return */
 static AsagiriInFlight* g_asagiri_in_flight;
+static AsagiriInFlight* g_asagiri_current_submission; /* the submission that runs submission_submit on this thread */
 static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
 static uint64_t g_asagiri_sync_token, g_asagiri_frame_number; /* GPU thread only */
 
@@ -72,6 +195,7 @@ static VkFence asagiri_in_flight_take(uint64_t sync_token) {
         if (entry->sync_token == sync_token) {
             *link = entry->next;
             const VkFence fence = entry->fence;
+            asagiri_object_blocks_free(entry->objects);
             free(entry);
             return fence;
         }
@@ -87,13 +211,265 @@ static void* asagiri_cb_memory_find(void* user_data, uint64_t address, uint64_t 
     return NULL;
 }
 
+/* Caller holds the object lock. */
+static const char* asagiri_copy_texture(const NvnTexture* texture, asagiri_texture_desc* out) {
+    if (!texture || !out) return "the texture record is missing";
+    *out = (asagiri_texture_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->address = texture->address;
+    out->pool = texture->builder.pool;
+    out->pool_offset = texture->builder.offset;
+    out->storage_size = texture->layout.size;
+    out->layer_stride = texture->layout.layer_stride;
+    out->pool_generation = texture->pool_generation;
+    out->flags = texture->builder.flags;
+    out->target = texture->builder.target;
+    out->format = texture->builder.format;
+    out->width = texture->layout.width;
+    out->height = texture->layout.height;
+    out->depth = texture->layout.depth;
+    out->levels = texture->layout.levels;
+    out->samples = texture->layout.samples;
+    out->linear_stride = texture->layout.linear_stride;
+    for (uint32_t i = 0; i < ASAGIRI_SWIZZLE_COUNT; i++) out->swizzle[i] = texture->builder.swizzle[i];
+    out->depth_stencil_mode = texture->builder.depth_stencil_mode;
+    out->bytes_per_block = texture->layout.bytes_per_block;
+    out->block_width = texture->layout.block_width;
+    out->block_height = texture->layout.block_height;
+    out->dim = texture->layout.dim;
+    out->tile_x = texture->layout.tile_x;
+    out->tile_y = texture->layout.tile_y;
+    out->tile_z = texture->layout.tile_z;
+    out->kind = texture->layout.kind;
+    out->depth_stencil = texture->layout.depth_stencil;
+    return NULL;
+}
+
+/* Caller holds the object lock. */
+static const char* asagiri_copy_memory_pool(const MemoryPoolRec* pool, asagiri_pool_desc* out) {
+    if (!pool || !out) return "the memory pool record is missing";
+    *out = (asagiri_pool_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->pool_kind = (uint32_t)ASAGIRI_POOL_MEMORY;
+    out->flags = pool->flags;
+    out->gpu_address = pool->gpu_address;
+    out->block_linear_address = pool->block_linear_address;
+    out->storage_address = pool->storage;
+    out->byte_size = pool->size;
+    out->entry_count = pool->page_count;
+    return NULL;
+}
+
+/* Caller holds the object lock. */
+static const char* asagiri_copy_descriptor_pool(const NvnObjTab* objs, const DescriptorPoolRec* pool,
+                                                uint32_t pool_kind, asagiri_pool_desc* out) {
+    if (!objs || !pool || !out) return "the descriptor pool record is missing";
+    const NvnObj* memory_obj = nvn_objtab_find(objs, pool->memory_pool);
+    const MemoryPoolRec* memory =
+        memory_obj && memory_obj->kind == (uint32_t)NVN_OBJ_MEMORY_POOL ? memory_obj->data : NULL;
+    if (!memory) return "the backing memory pool of the descriptor pool is missing";
+    if (!memory->gpu_address || pool->offset > UINT64_MAX - memory->gpu_address)
+        return "the backing memory pool has no valid GPU address";
+    *out = (asagiri_pool_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->pool_kind = pool_kind;
+    out->gpu_address = memory->gpu_address + pool->offset;
+    const uint32_t entry_bytes =
+        pool_kind == (uint32_t)ASAGIRI_POOL_TEXTURE ? NVN_TEXTURE_DESCRIPTOR_BYTES : NVN_SAMPLER_DESCRIPTOR_BYTES;
+    out->byte_size = (uint64_t)pool->count * entry_bytes;
+    out->memory_pool = pool->memory_pool;
+    out->memory_pool_generation = pool->memory_pool_generation;
+    out->entry_count = pool->count;
+    return NULL;
+}
+
+/* Caller holds the object lock. */
+static const char* asagiri_copy_program(const ProgramRec* program, asagiri_program_desc* out) {
+    if (!program || !out) return "the program record is missing";
+    *out = (asagiri_program_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->device = program->device;
+    out->set_ns = program->set_ns;
+    out->device_generation = program->device_generation;
+    out->stage_mask = program->stage_mask;
+    out->shader_base = ASAGIRI_SHADER_REGION_BASE;
+    for (uint32_t stage = 0; stage < ASAGIRI_PROGRAM_STAGE_SLOTS; stage++) {
+        if (!(program->stage_mask & (1u << stage))) continue;
+        out->stage_code_offset[stage] = program->stage[stage].code_offset;
+        out->stage_cb_offset[stage] = program->stage[stage].cb_offset;
+    }
+    for (uint32_t i = 0; i < ASAGIRI_COMPUTE_BLOCK_AXES; i++) out->compute_block[i] = program->compute_block[i];
+    out->compute_shared_bytes = program->compute_shared_bytes;
+    return NULL;
+}
+
+/* Caller holds the object lock. An invalid backing pool leaves the two addresses 0. */
+static const char* asagiri_copy_event(const NvnObjTab* objs, const EventRec* event, asagiri_event_desc* out) {
+    if (!objs || !event || !out) return "the event record is missing";
+    *out = (asagiri_event_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->pool = event->pool;
+    out->offset = event->offset;
+    const NvnObj* pool_obj = nvn_objtab_find(objs, event->pool);
+    const MemoryPoolRec* pool =
+        pool_obj && pool_obj->kind == (uint32_t)NVN_OBJ_MEMORY_POOL ? pool_obj->data : NULL;
+    if (!pool || !nvn_pool_range_fits(pool->size, event->offset, sizeof(uint32_t))) return NULL;
+    if (pool->gpu_address && event->offset <= UINT64_MAX - pool->gpu_address)
+        out->gpu_address = pool->gpu_address + event->offset;
+    const uint64_t cpu_base = nvn_memory_pool_map(pool->flags, pool->storage);
+    if (cpu_base && event->offset <= UINT64_MAX - cpu_base) out->cpu_address = cpu_base + event->offset;
+    return NULL;
+}
+
+/* Caller holds the object lock. */
+static const char* asagiri_copy_sync(const SyncRec* sync, asagiri_sync_desc* out) {
+    if (!sync || !out) return "the sync record is missing";
+    *out = (asagiri_sync_desc){0};
+    out->size = (uint32_t)sizeof *out;
+    out->version = ASAGIRI_INTERFACE_VERSION;
+    out->device = sync->device;
+    out->state = (uint32_t)sync->state;
+    out->syncpoint = sync->syncpoint;
+    out->value = sync->value;
+    out->serial = sync->serial;
+    return NULL;
+}
+
+static int asagiri_object_type(uint32_t nvn_kind, asagiri_object_kind* out_kind, size_t* out_size) {
+    if (!out_kind || !out_size) return 0;
+    switch (nvn_kind) {
+    case NVN_OBJ_TEXTURE:
+        *out_kind = ASAGIRI_OBJECT_TEXTURE;
+        *out_size = sizeof(asagiri_texture_desc);
+        return 1;
+    case NVN_OBJ_MEMORY_POOL:
+    case NVN_OBJ_TEXTURE_POOL:
+    case NVN_OBJ_SAMPLER_POOL:
+        *out_kind = ASAGIRI_OBJECT_POOL;
+        *out_size = sizeof(asagiri_pool_desc);
+        return 1;
+    case NVN_OBJ_PROGRAM:
+        *out_kind = ASAGIRI_OBJECT_PROGRAM;
+        *out_size = sizeof(asagiri_program_desc);
+        return 1;
+    case NVN_OBJ_EVENT:
+        *out_kind = ASAGIRI_OBJECT_EVENT;
+        *out_size = sizeof(asagiri_event_desc);
+        return 1;
+    case NVN_OBJ_SYNC:
+        *out_kind = ASAGIRI_OBJECT_SYNC;
+        *out_size = sizeof(asagiri_sync_desc);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Caller holds the object lock. Returns NULL on success, else the refusal reason. */
+static const char* asagiri_copy_object(const NvnObjTab* objs, const NvnObj* object, void* payload) {
+    if (!objs || !object || !object->data || !payload) return "the object record has no data";
+    switch (object->kind) {
+    case NVN_OBJ_TEXTURE:
+        return asagiri_copy_texture(object->data, payload);
+    case NVN_OBJ_MEMORY_POOL:
+        return asagiri_copy_memory_pool(object->data, payload);
+    case NVN_OBJ_TEXTURE_POOL:
+        return asagiri_copy_descriptor_pool(objs, object->data, (uint32_t)ASAGIRI_POOL_TEXTURE, payload);
+    case NVN_OBJ_SAMPLER_POOL:
+        return asagiri_copy_descriptor_pool(objs, object->data, (uint32_t)ASAGIRI_POOL_SAMPLER, payload);
+    case NVN_OBJ_PROGRAM:
+        return asagiri_copy_program(object->data, payload);
+    case NVN_OBJ_EVENT:
+        return asagiri_copy_event(objs, object->data, payload);
+    case NVN_OBJ_SYNC:
+        return asagiri_copy_sync(object->data, payload);
+    default:
+        return "the object kind is not an Asagiri object";
+    }
+}
+
 static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t generation,
                                    asagiri_object_desc* out_desc) {
     (void)user_data;
-    (void)address;
-    (void)generation;
-    (void)out_desc;
-    return false;
+    if (!out_desc) {
+        WARN("asagiri: object_find refused: output descriptor is NULL\n");
+        return false;
+    }
+    if (generation == 0 || generation > UINT32_MAX) {
+        WARN("asagiri: object_find refused object=%llx: generation %llu is not valid\n", (unsigned long long)address,
+             (unsigned long long)generation);
+        return false;
+    }
+    if (!address) {
+        WARN("asagiri: object_find refused: address is 0\n");
+        return false;
+    }
+    pm_lock(&g_asagiri_in_flight_lock);
+    AsagiriInFlight* submission = g_asagiri_current_submission;
+    pm_unlock(&g_asagiri_in_flight_lock);
+    if (!submission) {
+        WARN("asagiri: object_find refused object=%llx: no active submission\n", (unsigned long long)address);
+        return false;
+    }
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    PMutex* lock = nvn_asagiri_objs_lock();
+    if (!objs || !lock) {
+        WARN("asagiri: object_find refused object=%llx: object table is not available\n", (unsigned long long)address);
+        return false;
+    }
+    asagiri_object_kind kind = ASAGIRI_OBJECT_TEXTURE;
+    size_t payload_size = 0;
+    AsagiriObjectBlock* block = NULL;
+    const char* reason = NULL;
+    pm_lock(lock);
+    if (!nvn_objtab_valid(objs, address, (uint32_t)generation)) {
+        reason = "the address and generation do not name a live object";
+    } else {
+        const NvnObj* object = nvn_objtab_find(objs, address);
+        if (!object || !object->data) {
+            reason = "the object record has no data";
+        } else if (!asagiri_object_type(object->kind, &kind, &payload_size)) {
+            reason = "the object kind is not an Asagiri object";
+        } else {
+            block = calloc(1, sizeof *block);
+            void* payload = block ? calloc(1, payload_size) : NULL;
+            if (!block || !payload) {
+                free(payload);
+                free(block);
+                block = NULL;
+                reason = "out of memory for the descriptor";
+            } else {
+                block->data = payload;
+                reason = asagiri_copy_object(objs, object, payload);
+                if (reason) {
+                    free(block->data);
+                    free(block);
+                    block = NULL;
+                }
+            }
+        }
+    }
+    pm_unlock(lock);
+    if (reason) {
+        WARN("asagiri: object_find refused object=%llx generation=%llu: %s\n", (unsigned long long)address,
+             (unsigned long long)generation, reason);
+        return false;
+    }
+    pm_lock(&g_asagiri_in_flight_lock);
+    block->next = submission->objects;
+    submission->objects = block;
+    pm_unlock(&g_asagiri_in_flight_lock);
+    out_desc->size = (uint32_t)sizeof *out_desc;
+    out_desc->version = ASAGIRI_INTERFACE_VERSION;
+    out_desc->kind = kind;
+    out_desc->data = block->data;
+    out_desc->data_size = payload_size;
+    return true;
 }
 
 static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_address, uint64_t program_generation,
@@ -341,7 +717,13 @@ static int asagiri_submit_frame(const uint64_t* handles, uint32_t count, int is_
         .is_frame_last = is_frame_last ? 1u : 0u,
     };
     const char* reason = NULL;
+    pm_lock(&g_asagiri_in_flight_lock);
+    g_asagiri_current_submission = entry;
+    pm_unlock(&g_asagiri_in_flight_lock);
     const asagiri_result result = asagiri_submission_submit(g_asagiri_instance, &submission, &reason);
+    pm_lock(&g_asagiri_in_flight_lock);
+    g_asagiri_current_submission = NULL;
+    pm_unlock(&g_asagiri_in_flight_lock);
     for (uint32_t i = 0; i < count; i++) nvn_asagiri_buffer_free(&buffers[i]);
     free(cmd_lists);
     free(buffers);

@@ -124,6 +124,9 @@ static PMutex lists_lock = PMUTEX_INIT;
 /* The live list store and its lock, for the Asagiri submission path (gpu/nvn/nvn_asagiri.c). */
 NvnListStore* nvn_asagiri_lists_store(void) { return &lists; }
 PMutex* nvn_asagiri_lists_lock(void) { return &lists_lock; }
+/* The live object table and its lock, for the Asagiri object_find callback (gpu/nvn/nvn_asagiri.c). */
+NvnObjTab* nvn_asagiri_objtab(void) { return &objs; }
+PMutex* nvn_asagiri_objs_lock(void) { return &objs_lock; }
 /* The frame line counters (3c decision 12). The four guarded by objs_lock are read and written with it; the other two
    are atomic because missing_handler and the recorder run without it. */
 static uint32_t frame_acquires, frame_submitted_lists, frame_skipped_lists, frame_unmet_event_waits;
@@ -156,32 +159,8 @@ typedef struct {
     uint8_t states[NVN_WINDOW_MAX_TEXTURES];
     int32_t last_index;
 } WindowRec;
-typedef struct {
-    uint64_t device;
-    NvnSyncState state;
-    uint32_t syncpoint; /* the syncpoint id of the queue with the newest fence */
-    uint32_t value;     /* what that queue promises to reach for the newest fence */
-    uint32_t serial;    /* the newest fence of this sync */
-} SyncRec;
 /* nvnQueueFenceSync flag bit 0: the call also posts the pending frame. Other bits have no host meaning. */
 #define NVN_QUEUE_FENCE_FLUSH_FOR_CPU 1u
-/* The program records: the shader header stays in the game's memory, and the host copies the small control block.
-   SetShadersExt validates all entries before it replaces the table. */
-typedef struct {
-    uint64_t header;     /* the guest address of the shader header */
-    uint64_t entry_word; /* the +0 word of the entry that named the shader */
-    uint8_t control[0x18];
-    uint8_t has_control;
-} ProgramStageRec;
-typedef struct {
-    uint64_t device;
-    uint64_t set_ns; /* host time of the last successful program_set_shaders, 0 when not known */
-    uint32_t device_generation;
-    uint32_t stage_mask;
-    ProgramStageRec stage[NVN_PROGRAM_STAGES];
-    uint32_t word_count;
-    uint32_t words[NVN_PROGRAM_WORDS_MAX];
-} ProgramRec;
 
 /* Writes the defaults of a record of that kind into its zeroed data. */
 static void record_defaults(NvnObjKind kind, void* data) {
@@ -780,24 +759,6 @@ uint64_t nvn_native_queue_device(uint64_t queue) {
     return device;
 }
 
-/* G2 and G5: pool state stays in host records. A pool maps its storage at its GPU address from Initialize to
-   Finalize (nvn_gpu_map_range), so the renderer reads the pool by GPU address. */
-typedef struct {
-    uint64_t device, storage, size, gpu_address;
-    /* The block linear range of a normal pool: a second range over the same storage. 0 for a virtual pool. */
-    uint64_t block_linear_address;
-    uint32_t flags;
-    /* A virtual pool owns one entry for each 64 KiB page: the CPU address that the page maps, 0 unmapped.
-       A normal pool has no table (page_cpu NULL, page_count 0). */
-    uint64_t* page_cpu;
-    uint32_t page_count;
-} MemoryPoolRec;
-typedef struct {
-    uint64_t memory_pool, offset;
-    uint32_t count;
-    uint32_t memory_pool_generation;
-} DescriptorPoolRec;
-
 /* Makes a GPU-visible queue pool of size bytes and maps its storage at its GPU address. The storage and its GPU
    range are never freed: QueueFinalize has no handler. Returns 0 after a log line. */
 static int queue_pool_create(uint64_t size, uint64_t* storage, uint64_t* gpu) {
@@ -1170,8 +1131,6 @@ static void h_memory_pool_map_virtual(CPU* c, u64 entry) {
 
 /* The event builder (pool, offset). A builder that the game never gave to SetDefaults starts zero, as calloc gives. */
 typedef struct { uint64_t pool, offset; } EventBuilderRec;
-/* An event holds the pool and the offset that its builder had at EventInitialize. Its value word lives in the pool. */
-typedef struct { uint64_t pool, offset; } EventRec;
 static EventBuilderRec* event_builder(u64 addr) { return rec_get(addr, NVN_OBJ_EVENT_BUILDER, sizeof(EventBuilderRec)); }
 static void h_event_builder_set_defaults(CPU* c, u64 entry) {
     (void)entry;
@@ -2296,6 +2255,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     ProgramRec next = *r;
     next.stage_mask = 0;
     memset(next.stage, 0, sizeof next.stage);
+    memset(next.compute_block, 0, sizeof next.compute_block);
+    next.compute_shared_bytes = 0;
     int ok = 1;
     const NvnProgramCountCheck count_check = nvn_program_count_check(count, entries);
     if (count_check != NVN_PROGRAM_COUNT_OK) {
@@ -2363,6 +2324,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                 ok = 0;
             } else {
                 vertex = &vertex_in;
+                next.stage[NVN_PROGRAM_STAGE_VERTEX].code_offset = vertex_in.code_offset;
+                next.stage[NVN_PROGRAM_STAGE_VERTEX].cb_offset = vertex_in.cb_offset;
             }
         }
         if (ok && (next.stage_mask & (1u << NVN_PROGRAM_STAGE_FRAGMENT))) {
@@ -2373,6 +2336,8 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                 ok = 0;
             } else {
                 fragment = &fragment_in;
+                next.stage[NVN_PROGRAM_STAGE_FRAGMENT].code_offset = fragment_in.code_offset;
+                next.stage[NVN_PROGRAM_STAGE_FRAGMENT].cb_offset = fragment_in.cb_offset;
                 frag.present = 1;
                 program_read_fragment_in(next.stage[NVN_PROGRAM_STAGE_FRAGMENT].header, &frag);
             }
@@ -2385,6 +2350,12 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
                 ok = 0;
             } else {
                 compute = &compute_in;
+                next.stage[NVN_PROGRAM_STAGE_COMPUTE].code_offset = compute_in.code_offset;
+                next.stage[NVN_PROGRAM_STAGE_COMPUTE].cb_offset = compute_in.cb_offset;
+                next.compute_block[0] = compute_in.block_x;
+                next.compute_block[1] = compute_in.block_y;
+                next.compute_block[2] = compute_in.block_z;
+                next.compute_shared_bytes = compute_in.shared_bytes;
             }
         }
         if (ok && compute && (vertex || fragment)) {
