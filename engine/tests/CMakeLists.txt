@@ -945,6 +945,24 @@ if(NOT WIN32)
 endif()
 add_test(NAME nvn_replay COMMAND snx-test-nvn-replay)
 
+if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    # The native handlers use the runtime's object tables, guest memory and channel interfaces.
+    add_executable(snx-test-nvn-native nvn/nvn_native.c
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_build.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmdlist.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_side.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c")
+    snx_test_target(snx-test-nvn-native 11)
+    target_link_libraries(snx-test-nvn-native PRIVATE scarletnx-nx SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(snx-test-nvn-native PRIVATE user32 advapi32)
+    else()
+        target_link_libraries(snx-test-nvn-native PRIVATE m)
+    endif()
+    set_target_properties(snx-test-nvn-native PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME nvn_native COMMAND snx-test-nvn-native)
+endif()
+
 add_executable(snx-test-nvn-rt nvn/nvn_rt.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_rt.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_params.c")
 snx_test_target(snx-test-nvn-rt 11)
 if(NOT WIN32)
