@@ -35,6 +35,8 @@
 /* the failures, the program's memory, and what snx_error said since the last forget() */
 static struct {
     int failures;
+    char* output_root;
+    unsigned next_output;
     unsigned char memory[TEXT_OFF + TEXT_SIZE];
     char said[16][1024];
     int said_count;
@@ -104,8 +106,25 @@ static void arm_program(unsigned add) {
     for (i = 0; i < sizeof code / sizeof *code; ++i)
         for (j = 0; j < 4; ++j) memory[TEXT_OFF + 4 * i + j] = (unsigned char)(code[i] >> (8 * j));
 }
+/* The linker replaces the destination with a temporary file. On Windows a loaded DLL can block that
+   replacement. Give each build a fresh directory and keep the basename, which is part of the DLL's exports,
+   identical for the byte comparisons. Keep the files until all the runs have finished. */
+static int fresh_output(char** output) {
+    char* dir = snx_format("%s/%u", g_unit_cache.output_root, g_unit_cache.next_output++);
+    free(*output);
+#ifdef _WIN32
+    *output = snx_path_join(dir, "module.dll");
+#else
+    *output = snx_path_join(dir, "module.so");
+#endif
+    int failed = snx_mkdirs(dir) || snx_is_file(*output);
+    if (failed) fprintf(stderr, "cannot prepare a fresh module path: %s\n", *output);
+    free(dir);
+    return failed;
+}
+
 /* the AArch32 module build (module_arm.c) of arm_program's code, each block a unit, through the cache in folder */
-static int build_arm(const char* folder, const char* output) {
+static int build_arm(const char* folder, char** output) {
     SnxModuleImage image = {0};
     SnxProgram loaded = {0};
     SnxCodegenOptions options = {0};
@@ -126,7 +145,8 @@ static int build_arm(const char* folder, const char* output) {
     options.abi = SNX_ABI;
     options.quiet = 1;
     options.chunk_instrs = 1;
-    llvm.output = output;
+    if (fresh_output(output)) return 1;
+    llvm.output = *output;
     llvm.opt = '2';
     llvm.jobs = 1;
     llvm.quiet = 1;
@@ -135,7 +155,7 @@ static int build_arm(const char* folder, const char* output) {
     return snx_build_module_arm(&loaded, &options, &llvm);
 }
 
-static int build(const char* folder, const char* output, SnxU64 limit) {
+static int build(const char* folder, char** output, SnxU64 limit) {
     SnxModuleImage image = {0};
     SnxProgram loaded = {0};
     SnxCodegenOptions options = {0};
@@ -158,7 +178,8 @@ static int build(const char* folder, const char* output, SnxU64 limit) {
     options.abi = SNX_ABI;
     options.quiet = 1;
     options.chunk_instrs = 1; /* each function a unit */
-    llvm.output = output;
+    if (fresh_output(output)) return 1;
+    llvm.output = *output;
     llvm.opt = '2';
     llvm.jobs = 1;
     llvm.quiet = 1;
@@ -198,7 +219,8 @@ static u64 run(const char* output) {
     get = handle ? (ModuleFn)dlsym(handle, "snx_module") : NULL;
 #endif
     free(path);
-    if (!get) return 0;
+    if (!handle) return 0;
+    if (!get) goto unload;
     mod = get();
     rt.undef = undefined;
     rt.poll = poll_clear;
@@ -217,10 +239,11 @@ static u64 run(const char* output) {
             x0 = cpu.x[0];
         }
     free(cpu.disp);
+unload:
 #ifdef _WIN32
-    FreeLibrary(handle);
+    CHECK(FreeLibrary(handle));
 #else
-    dlclose(handle);
+    CHECK(!dlclose(handle));
 #endif
     return x0;
 }
@@ -397,25 +420,13 @@ static void trim(void) {
 }
 
 int main(void) {
-#ifdef _WIN32
-#define SUFFIX ".dll"
-#else
-#define SUFFIX ".so"
-#endif
-    /* a module of its own for each run, as one loaded before is not loaded again from a file of its name: one file
-       name in a folder each, as a Windows module names its file in its exports, and two names are never the same
-       bytes */
-    static const char* const dirs[] = {"snx-test-unit-cache.0", "snx-test-unit-cache.1", "snx-test-unit-cache.2",
-                                       "snx-test-unit-cache.3", "snx-test-unit-cache.4", "snx-test-unit-cache.5"};
-    static const char* const out[] = {"snx-test-unit-cache.0/module" SUFFIX, "snx-test-unit-cache.1/module" SUFFIX,
-                                      "snx-test-unit-cache.2/module" SUFFIX, "snx-test-unit-cache.3/module" SUFFIX,
-                                      "snx-test-unit-cache.4/module" SUFFIX, "snx-test-unit-cache.5/module" SUFFIX};
+    char *cold_output = NULL, *output = NULL;
     const char* folder = "snx-test-unit-cache.d";
     SnxUnitIdentity identity = {"any", '2', NULL};
     SnxUnitCache* cache;
     char f1[2][80], f1a[80], f1b[80], error[512], llvm[128], *path_a, *path_b;
     unsigned char* object;
-    size_t size = 0, i;
+    size_t size = 0;
     SnxU64 now, total;
 
     snx_error_sink(sink);
@@ -424,9 +435,10 @@ int main(void) {
     keys();
     trim();
     snx_remove_tree(folder);
-    for (i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
-        snx_remove_tree(dirs[i]);
-        CHECK(!snx_mkdirs(dirs[i]));
+    g_unit_cache.output_root = snx_temp_dir(".");
+    if (!g_unit_cache.output_root) {
+        fprintf(stderr, "cannot create the module output directory\n");
+        return 1;
     }
 
     /* a compiled unit's line: its time, and the memory the process holds where the system tells it */
@@ -447,16 +459,14 @@ int main(void) {
         const char* arm = "snx-test-unit-cache.arm";
         snx_remove_tree(arm);
         arm_program(1);
-        CHECK(!build_arm(arm, out[4]) && objects(arm, NULL) >= 2);
+        CHECK(!build_arm(arm, &cold_output) && objects(arm, NULL) >= 2);
         {
             size_t cold = objects(arm, NULL);
-            CHECK(!build_arm(arm, out[5]) && objects(arm, NULL) == cold && same_file(out[4], out[5]));
+            CHECK(!build_arm(arm, &output) && objects(arm, NULL) == cold && same_file(cold_output, output));
             arm_program(5);
-            CHECK(!build_arm(arm, out[5]) && objects(arm, NULL) == cold + 1 && !same_file(out[4], out[5]));
+            CHECK(!build_arm(arm, &output) && objects(arm, NULL) == cold + 1 && !same_file(cold_output, output));
         }
         snx_remove_tree(arm);
-        snx_remove_tree(out[4]);
-        snx_remove_tree(out[5]);
     }
     /* a build's last word on its units, from the 32-bit build as from the 64-bit one; nothing when quiet. A file in
        binary, whose newline Windows leaves alone */
@@ -481,22 +491,22 @@ int main(void) {
     program(1);
     forget();
     snx_abort_request(1);
-    CHECK(build(folder, out[0], 0) && said("aborted by the player, 0 of 2 code units compiled", NULL));
+    CHECK(build(folder, &cold_output, 0) && said("aborted by the player, 0 of 2 code units compiled", NULL));
     CHECK(objects(folder, NULL) == 0);
     snx_abort_request(0);
     /* cold: both units compiled and kept */
-    CHECK(!build(folder, out[0], 0) && run(out[0]) == 42);
+    CHECK(!build(folder, &cold_output, 0) && run(cold_output) == 42);
     CHECK(g_unit_cache.wrappers == 0); /* no profile cache, whose units alone call them */
     CHECK(objects(folder, f1) == 2 && f1[0][0] && !f1[1][0]);
     strcpy(f1a, f1[0]);
     /* warm: the same module, byte for byte, from the same two objects */
-    CHECK(!build(folder, out[1], 0));
+    CHECK(!build(folder, &output, 0));
     if (objects(folder, NULL) != 2) fprintf(stderr, "%zu objects after the warm build\n", objects(folder, NULL));
     CHECK(objects(folder, NULL) == 2);
-    CHECK(same_file(out[0], out[1]));
+    CHECK(same_file(cold_output, output));
     /* f1 changed: its unit compiled and kept beside the old one, f0's reused */
     program(5);
-    CHECK(!build(folder, out[1], 0) && run(out[1]) == 46);
+    CHECK(!build(folder, &output, 0) && run(output) == 46);
     CHECK(objects(folder, f1) == 3 && f1[1][0]);
     strcpy(f1b, strcmp(f1[0], f1a) ? f1[0] : f1[1]);
     CHECK(strcmp(f1a, f1b) != 0);
@@ -516,64 +526,64 @@ int main(void) {
     }
     free(object);
     program(1);
-    CHECK(!build(folder, out[2], 0) && run(out[2]) == 46);
+    CHECK(!build(folder, &output, 0) && run(output) == 46);
     snx_remove_tree(path_a); /* compiled again, and kept */
-    CHECK(!build(folder, out[3], 0) && run(out[3]) == 42 && same_file(out[0], out[3]) && snx_is_file(path_a));
+    CHECK(!build(folder, &output, 0) && run(output) == 42 && same_file(cold_output, output) && snx_is_file(path_a));
 
     /* objects that are not whole: compiled again, said, and kept whole again */
     size = (size_t)snx_file_size(path_a);
     CHECK(size > 2 * SNX_UNIT_TRAILER);
     forget();
-    CHECK(!damage(path_a, size - 100, 0) && !build(folder, out[1], 0) && same_file(out[0], out[1]));
+    CHECK(!damage(path_a, size - 100, 0) && !build(folder, &output, 0) && same_file(cold_output, output));
     CHECK(said(path_a, "not a whole object") && said("which do not end in the SNXUNIT1 check", "code_001"));
     CHECK(snx_file_size(path_a) == size);
     forget();
-    CHECK(!damage(path_a, 0, size / 2) && !build(folder, out[1], 0) && same_file(out[0], out[1]));
+    CHECK(!damage(path_a, 0, size / 2) && !build(folder, &output, 0) && same_file(cold_output, output));
     CHECK(said(path_a, "whose SHA-256 is not the one its check holds") && snx_file_size(path_a) == size);
     forget();
-    CHECK(!damage(path_a, 10, 0) && !build(folder, out[1], 0) && same_file(out[0], out[1]));
+    CHECK(!damage(path_a, 10, 0) && !build(folder, &output, 0) && same_file(cold_output, output));
     CHECK(said(path_a, "10 bytes, fewer than its 40-byte check") && snx_file_size(path_a) == size);
     forget();
-    CHECK(!build(folder, out[1], 0) && !g_unit_cache.said_count); /* whole again: nothing to say */
+    CHECK(!build(folder, &output, 0) && !g_unit_cache.said_count); /* whole again: nothing to say */
     /* a whole object under another unit's name: its check holds that unit's key, not this one's */
     object = snx_read_file(path_b, &size);
     CHECK(object && !snx_write_file(path_a, object, size));
     free(object);
     forget();
-    CHECK(!build(folder, out[5], 0) && run(out[5]) == 42 && said(path_a, "whose SHA-256 is not the one"));
+    CHECK(!build(folder, &output, 0) && run(output) == 42 && said(path_a, "whose SHA-256 is not the one"));
 
     /* a reuse renews the time, which the size limit goes by */
     CHECK(!snx_set_file_time(path_a, 1000) && !snx_set_file_time(path_b, 2000));
     now = (SnxU64)time(NULL);
-    CHECK(!build(folder, out[1], 0) && snx_file_time(path_a) + 60 >= now && snx_file_time(path_b) == 2000);
+    CHECK(!build(folder, &output, 0) && snx_file_time(path_a) + 60 >= now && snx_file_time(path_b) == 2000);
     /* a byte under what the three hold, after the build: f1+5's object, reused longest ago, goes */
     {
         SnxUnitTrim t;
         CHECK(!snx_unit_cache_trim(folder, 0, &t, error, sizeof error) && t.files == 3);
         total = t.held;
     }
-    CHECK(!build(folder, out[1], total - 1) && objects(folder, NULL) == 2);
+    CHECK(!build(folder, &output, total - 1) && objects(folder, NULL) == 2);
     CHECK(snx_is_file(path_a) && !snx_is_file(path_b));
-    CHECK(!build(folder, out[4], 1) && objects(folder, NULL) == 0 && run(out[4]) == 42);
+    CHECK(!build(folder, &output, 1) && objects(folder, NULL) == 0 && run(output) == 42);
 
     /* the disk keeps a tenth of itself free (a disk of 1000 GB here): short of it, a new object takes the place of the
        cache's oldest; with no room even so it is not kept, said with the disk's numbers; a disk whose room cannot be
        read keeps nothing, said with why. The module is built all the same */
     program(1);
-    CHECK(!build(folder, out[4], 0) && objects(folder, NULL) == 2 && snx_is_file(path_a));
+    CHECK(!build(folder, &output, 0) && objects(folder, NULL) == 2 && snx_is_file(path_a));
     CHECK(!snx_set_file_time(path_a, 1000)); /* f1+1's, the oldest once f0's is reused */
     g_unit_cache.disk = fake_disk;
     g_unit_cache.disk_total = 1000000000000ull;
     g_unit_cache.disk_free = 100000000000ull; /* the tenth: a new object needs its own size made */
     program(5);
     forget();
-    CHECK(!build(folder, out[5], 0) && run(out[5]) == 46 && !g_unit_cache.said_count);
+    CHECK(!build(folder, &output, 0) && run(output) == 46 && !g_unit_cache.said_count);
     CHECK(!snx_is_file(path_a) && snx_is_file(path_b));
     g_unit_cache.disk_free = 0;
     CHECK(!snx_remove_tree(folder)); /* none reused: each unit needs room, whatever the times left kept */
     program(1);
     forget();
-    CHECK(!build(folder, out[1], 0) && run(out[1]) == 42 && !snx_is_file(path_a));
+    CHECK(!build(folder, &output, 0) && run(output) == 42 && !snx_is_file(path_a));
     { /* both units without room: the disk's numbers said once, both counted at the close */
         int lines = 0, i;
         for (i = 0; i < g_unit_cache.said_count; ++i) lines += strstr(g_unit_cache.said[i], "it leaves free") != NULL;
@@ -583,13 +593,13 @@ int main(void) {
     }
     g_unit_cache.disk_fails = 2;
     forget();
-    CHECK(!build(folder, out[1], 0) && run(out[1]) == 42 && !snx_is_file(path_a));
+    CHECK(!build(folder, &output, 0) && run(output) == 42 && !snx_is_file(path_a));
     CHECK(said("unit cache: cannot read the free space of ", "units are not cached") &&
           said("unit cache: 2 unit(s) (", "MB) not cached in "));
     /* one unit's room unreadable, the other's short: each reason said, not only the first unit's */
     g_unit_cache.disk_fails = 1;
     forget();
-    CHECK(!build(folder, out[1], 0) && run(out[1]) == 42 && !snx_is_file(path_a));
+    CHECK(!build(folder, &output, 0) && run(output) == 42 && !snx_is_file(path_a));
     CHECK(said("unit cache: cannot read the free space of ", "units are not cached") &&
           said("unit cache: 0.0 GB free on ", "it leaves free: units without room are not cached") &&
           said("unit cache: 2 unit(s) (", "MB) not cached in "));
@@ -598,9 +608,8 @@ int main(void) {
 
     /* a cache folder that cannot be made stops the build, saying why */
     CHECK(!snx_write_file("snx-test-unit-cache.file", "x", 1));
-    remove(out[2]);
     forget();
-    CHECK(build("snx-test-unit-cache.file/units", out[2], 0) && !snx_is_file(out[2]));
+    CHECK(build("snx-test-unit-cache.file/units", &output, 0) && !snx_is_file(output));
     CHECK(said("unit cache: cannot make the folder snx-test-unit-cache.file/units", NULL));
     remove("snx-test-unit-cache.file");
 
@@ -608,7 +617,10 @@ int main(void) {
     free(path_a);
     free(path_b);
     snx_remove_tree(folder);
-    for (i = 0; i < sizeof dirs / sizeof *dirs; ++i) snx_remove_tree(dirs[i]);
+    snx_remove_tree(g_unit_cache.output_root);
+    free(g_unit_cache.output_root);
+    free(cold_output);
+    free(output);
     snx_error_sink(NULL);
     if (g_unit_cache.failures) {
         fprintf(stderr, "%d failure(s)\n", g_unit_cache.failures);
