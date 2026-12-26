@@ -13,7 +13,7 @@ VkState g_vk;
 int g_perf_times, g_perf_pass_why, g_perf_copyable_fast;
 static int cached, rt_hit, full_rect;
 _Atomic int g_gfx_img_any;
-static int dst_rt, src_image, dst_image, src_release, dst_release;
+static int packed_depth, dst_rt, src_image, dst_image, src_release, dst_release;
 static int scratch_id, grow;
 void vk_release_need(u64 a, u64 n) {
     assert(n && (a == SRC || a == DST));
@@ -69,8 +69,9 @@ int vk_rt_overlay(u64 a, u64 n, VkBuffer b, u64 at) {
 }
 int vk_rt_pages_hit(u64 a, u64 n) {
     assert(a == DST && n == (tiled ? 512 : full_rect ? 16 : 64));
-    return dst_rt;
+    return dst_rt || packed_depth;
 }
+int vk_rt_writeback_pages_hit(u64 a, u64 n) { return vk_rt_pages_hit(a, n) && !packed_depth; }
 int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
     assert(!src_release && !src_image && !dst_image && !dst_rt);
     assert(src->addr == SRC && span == 64 && scr == BUF(scratch_id) && !at && pitch == 16);
@@ -212,6 +213,9 @@ int main(void) {
     dst_image = 1;
     run("0", 0, 0, 0, 0, "LESSRONSDOIKMPGXU"); /* destination overlay forbids an early snapshot */
     dst_image = g_gfx_img_any = 0;
+    packed_depth = 1;
+    run("1", 0, 0, 0, 0, "LEFSQAWKMCGU"); /* packed depth cannot overlay guest bytes */
+    packed_depth = 0;
     dst_rt = 1;
     run("1", 0, 0, 0, 0, "LEFSSRONSDOIKMPGXU"); /* target flush failed */
     dst_rt = cached = 0;

@@ -10,6 +10,8 @@ extern const u32 post_vs_spv[];
 extern const u64 post_vs_spv_size; /* in bytes */
 extern const u32 depth_blit_fs_spv[];
 extern const u64 depth_blit_fs_spv_size;
+extern const u32 stencil_blit_cs_spv[];
+extern const u64 stencil_blit_cs_spv_size;
 extern const u32 present_blit_fs_spv[];
 extern const u64 present_blit_fs_spv_size;
 extern const u32 fxaa_fs_spv[];

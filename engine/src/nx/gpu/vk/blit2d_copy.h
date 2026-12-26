@@ -27,10 +27,10 @@ static inline int vk_blit2d_use_color_copy(int enabled, int unscaled, int same_o
 }
 
 static inline int vk_blit2d_use_depth_shader(int mode, int unscaled, int has_blit, int sampled_ok, int ds_att_ok,
-                                             int single_layer, int full_cover, int dst_defined, int stencil) {
-    /* The fragment shader exports depth only. A packed copy must preserve both aspects. */
-    return !stencil && mode >= 2 && !unscaled && !has_blit && sampled_ok && ds_att_ok && single_layer &&
-           (full_cover || dst_defined);
+                                             int transfer_dst_ok, int single_layer, int full_cover, int dst_defined,
+                                             int stencil) {
+    return mode >= 2 && !unscaled && !has_blit && sampled_ok && ds_att_ok && (!stencil || transfer_dst_ok) &&
+           single_layer && (full_cover || dst_defined);
 }
 
 /* The shader computes pixel * source + source / 2 in 32 bits on each axis. */

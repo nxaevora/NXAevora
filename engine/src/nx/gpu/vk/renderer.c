@@ -1219,10 +1219,17 @@ static void vkr_reset(void) {
     g_vk.shader_generation++; /* the shaders found at guest addresses: the code there is the state's */
     vk_unlock();
 }
+static void vkr_shutdown(void) {
+    nvn_asagiri_shutdown();
+    vk_lock();
+    vk_depth_blit_free();
+    vk_unlock();
+}
+
 const Renderer vk_renderer = {
     .name = "Vulkan",
     .start = vkr_start,
-    .shutdown = nvn_asagiri_shutdown,
+    .shutdown = vkr_shutdown,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
     .clear = vkr_clear,

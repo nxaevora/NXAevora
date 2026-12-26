@@ -962,6 +962,16 @@ static u32 rt_pending_over(u64 gva, u64 size, Surf** local, u32 nlocal, Surf*** 
     return n;
 }
 
+/* The page index also covers clean targets and packed depth images. Use the same
+   flush_bytes filter as vk_rt_overlay, including raw D16 and D32 writebacks. */
+int vk_rt_writeback_pages_hit(u64 gva, u64 size) {
+    if (!vk_rt_pages_hit(gva, size)) return 0;
+    Surf *local[16], **list;
+    u32 count = rt_pending_over(gva, size, local, 16, &list);
+    if (list != local) free(list);
+    return count != 0;
+}
+
 /* The last overlay wins only if no earlier target needs a writeback outside this range. */
 int vk_rt_blit_src(const GpuDmaSide* src, u64 span, VkBuffer scr, u64 at, u32 pitch) {
     Surf *local[16], **list;
@@ -1928,38 +1938,122 @@ static VkPipeline depth_blit_pipeline(VkFormat format) {
     return g_dblt_pipes[i].pipe;
 }
 
-static VkDescriptorSet depth_blit_set(VkImageView view) {
-    VkDescriptorSet set = vk_desc_alloc(g_dblt_dsl);
-    VkDescriptorImageInfo di = {g_dblt_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                               .dstSet = set,
-                               .descriptorCount = 1,
-                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                               .pImageInfo = &di};
+static VkDescriptorSetLayout g_sblt_dsl;
+static VkPipelineLayout g_sblt_layout;
+static VkPipeline g_sblt_pipe;
+
+static VkPipeline stencil_blit_pipeline(void) {
+    if (g_sblt_pipe) return g_sblt_pipe;
+    VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo dsl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = 2,
+                                           .pBindings = bindings};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DepthBlitPC)};
+    VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                         .setLayoutCount = 1,
+                                         .pSetLayouts = &g_sblt_dsl,
+                                         .pushConstantRangeCount = 1,
+                                         .pPushConstantRanges = &pc};
+    VkDescriptorSetLayout set;
+    VkPipelineLayout pl;
+    if (!g_sblt_dsl) {
+        if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dsl, NULL, &set))) return VK_NULL_HANDLE;
+        g_sblt_dsl = set;
+    }
+    if (!g_sblt_layout) {
+        if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &layout, NULL, &pl))) return VK_NULL_HANDLE;
+        g_sblt_layout = pl;
+    }
+    VkShaderModule cs = vk_module_spv(stencil_blit_cs_spv, (size_t)(stencil_blit_cs_spv_size / 4));
+    if (!cs) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                                                .module = cs,
+                                                .pName = "main"},
+                                      .layout = g_sblt_layout};
+    VkPipeline pipe;
+    if (VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &pipe))) g_sblt_pipe = pipe;
+    vkDestroyShaderModule(g_vk.dev, cs, NULL);
+    return g_sblt_pipe;
+}
+
+void vk_depth_blit_free(void) {
+    if (!g_dblt_sampler) return;
+    vk_finish();
+    vkDestroyPipeline(g_vk.dev, g_sblt_pipe, NULL);
+    vkDestroyPipelineLayout(g_vk.dev, g_sblt_layout, NULL);
+    vkDestroyDescriptorSetLayout(g_vk.dev, g_sblt_dsl, NULL);
+    g_sblt_pipe = VK_NULL_HANDLE;
+    g_sblt_layout = VK_NULL_HANDLE;
+    g_sblt_dsl = VK_NULL_HANDLE;
+    for (u32 i = 0; i < 4; i++) vkDestroyPipeline(g_vk.dev, g_dblt_pipes[i].pipe, NULL);
+    memset(g_dblt_pipes, 0, sizeof g_dblt_pipes);
+    vkDestroySampler(g_vk.dev, g_dblt_sampler, NULL);
+    vkDestroyPipelineLayout(g_vk.dev, g_dblt_layout, NULL);
+    vkDestroyDescriptorSetLayout(g_vk.dev, g_dblt_dsl, NULL);
+    g_dblt_sampler = VK_NULL_HANDLE;
+}
+
+static VkDescriptorSet depth_blit_set(VkImageView view, VkBuffer scratch, u64 bytes) {
+    VkDescriptorSet set = vk_desc_alloc(scratch ? g_sblt_dsl : g_dblt_dsl);
     if (!set) return VK_NULL_HANDLE;
-    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+    VkDescriptorImageInfo di = {g_dblt_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo bi = {scratch, 0, bytes};
+    VkWriteDescriptorSet wr[] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &di},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &bi}};
+    vkUpdateDescriptorSets(g_vk.dev, scratch ? 2 : 1, wr, 0, NULL);
     return set;
 }
 
-/* Devices without depth blits can still sample depth and write it through a fragment shader.
-   Only depth-only formats qualify because this shader cannot export source stencil. */
-static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full) {
+/* Sample both aspects at the same texel. Stencil goes through scratch because
+   a fragment shader cannot portably export a stencil reference. */
+int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full) {
     if (!dt->att || !vk_blit2d_depth_extents_ok(src.extent.width, src.extent.height, dst.extent.width,
                                                 dst.extent.height))
         return 0;
+    const int copy_stencil = st->f.stencil && dt->f.stencil;
+    const u32 row_words = (dst.extent.width + 3u) / 4u;
+    const u64 bytes = (u64)row_words * 4 * dst.extent.height;
+    if (copy_stencil && (bytes > g_vk.alloc_cap || bytes > g_vk.props.limits.maxStorageBufferRange)) return 0;
     const VkComponentMapping identity = {0};
     VkImageView view = vk_tex_view(st, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
     if (!view) return 0;
     VkPipeline pipe = depth_blit_pipeline(dt->f.vk);
     if (!pipe) return 0;
-    VkDescriptorSet set = depth_blit_set(view);
+    VkImageView stencil = VK_NULL_HANDLE;
+    VkBuffer scratch = VK_NULL_HANDLE;
+    VkDescriptorSet sset = VK_NULL_HANDLE;
+    VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (copy_stencil) {
+        u64 cap;
+        stencil = vk_tex_view(st, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 1);
+        if (!stencil || !stencil_blit_pipeline()) return 0;
+        /* Grow scratch before acquiring any per-submit resources. */
+        scratch = vk_bl_scratch(bytes, &cap);
+        if (!scratch || cap < bytes) return 0;
+        stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
+    VkDescriptorSet set = depth_blit_set(view, VK_NULL_HANDLE, 0);
     if (!set) return 0;
+    if (copy_stencil && !(sset = depth_blit_set(stencil, scratch, bytes))) return 0;
 
-    /* Only discard a pending clear once the pass is ready to replace every pixel. */
+    /* A partial blit must let vk_surf_use flush both deferred aspects before LOAD. */
     if (full) dt->pending_clear = 0;
     VkCommandBuffer cb = vk_cmd();
-    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    vk_surf_use(cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
@@ -1988,6 +2082,23 @@ static int depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int f
     rec_CmdSetScissor(cb, 0, 1, &dst);
     rec_CmdDraw(cb, 3, 1, 0, 0);
     rec_CmdEndRendering(cb);
+    if (copy_stencil) {
+        vk_bl_barrier(cb, 1);
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sblt_pipe);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sblt_layout, 0, 1, &sset, 0, NULL);
+        rec_CmdPushConstants(cb, g_sblt_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        rec_CmdDispatch(cb, (row_words + 7) / 8, (dst.extent.height + 7) / 8, 1);
+        vk_bl_barrier(cb, 0);
+        vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy region = {.bufferRowLength = row_words * 4,
+                                    .bufferImageHeight = dst.extent.height,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, dt->base_layer, 1},
+                                    .imageOffset = {dst.offset.x, dst.offset.y, 0},
+                                    .imageExtent = {dst.extent.width, dst.extent.height, 1}};
+        rec_CmdCopyBufferToImage(cb, scratch, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        vk_all_barrier(cb); /* Finish reading scratch before its next compute or transfer write. */
+    }
     vk_render_forget_state();
     return 1;
 }
@@ -2031,8 +2142,9 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     const int use_copy = vk_blit2d_use_depth_copy(g_perf_blit2d_copy, unscaled, has_xfer);
     const int full = dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh;
     const int single = !st->member && !dt->member && st->layers == 1 && dt->layers == 1;
+    const int transfer_dst = ds_att && blit_ok(st->f.vk, VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
     const int use_shader = vk_blit2d_use_depth_shader(g_perf_blit2d_copy, unscaled, has_blit, sampled, ds_att,
-                                                     single, full, vk_surf_defined(dt),
+                                                     transfer_dst, single, full, vk_surf_defined(dt),
                                                      st->f.stencil || dt->f.stencil);
     if (!use_copy && !has_blit && !use_shader) return 0;
     vk_rt_note_read(st);
@@ -2040,7 +2152,7 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     if (use_shader) {
         VkRect2D src = {{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
         VkRect2D dst = {{dx, dy}, {(u32)(X1 - dx), (u32)(Y1 - dy)}};
-        if (!depth_blit_draw(st, dt, src, dst, full)) return 0;
+        if (!vk_depth_blit_draw(st, dt, src, dst, full)) return 0;
     } else {
         VkCommandBuffer cb = vk_cmd();
         VkPipelineStageFlags2 stage = use_copy ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;

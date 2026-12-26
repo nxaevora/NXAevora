@@ -155,6 +155,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_predicate.comp NAME query_predicate_sp
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/ftz_probe.comp NAME ftz_probe_spv HEADER nx/gpu/vk/ftz_probe_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/post.vert NAME post_vs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/depth_blit.frag NAME depth_blit_fs_spv HEADER nx/gpu/vk/post_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/stencil_blit.comp NAME stencil_blit_cs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/present_blit.frag NAME present_blit_fs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/fxaa.frag NAME fxaa_fs_spv HEADER nx/gpu/vk/post_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shaders/bicubic.frag NAME bicubic_fs_spv HEADER nx/gpu/vk/post_spv.h)
@@ -335,6 +336,10 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     target_link_libraries(snx-test-vulkan PRIVATE SDL3::SDL3)
     snx_glsl_spirv(snx-test-vulkan SOURCE "${PROJECT_SOURCE_DIR}/tests/atlas_probe.comp"
                    NAME atlas_probe_spv HEADER "${PROJECT_SOURCE_DIR}/tests/atlas_probe_spv.h")
+    add_test(NAME vulkan_depth_blit COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_depth_blit PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_DEPTH_BLIT=1;SNX_NO_WW=1;VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1"
+        FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")
     add_test(NAME vulkan_headless_atlas COMMAND snx-test-vulkan -H --vk_validation=1)
     set_tests_properties(vulkan_headless_atlas PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_ATLAS_ONLY=1;SNX_NO_WW=1"
         FAIL_REGULAR_EXPRESSION "failed: VK_ERROR")

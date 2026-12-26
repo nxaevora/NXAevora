@@ -51,13 +51,13 @@ static void check_depth_shader(void) {
     for (int mode = 0; mode <= 2; mode++) {
         assert(vk_blit2d_use_depth_copy(mode, 1, 1) == (mode != 0));
         assert(vk_blit2d_use_color_copy(mode, 1, 1, 1) == (mode != 0));
-        for (unsigned mask = 0; mask < 256; mask++) {
+        for (unsigned mask = 0; mask < 512; mask++) {
             int unscaled = mask & 1, blit = mask & 2, sampled = mask & 4, attachment = mask & 8;
             int single = mask & 16, full = mask & 32, defined = mask & 64;
-            int stencil = mask & 128;
-            int expected = !stencil && mode == 2 && (mask & 31) == 28 && (full || defined);
-            assert(vk_blit2d_use_depth_shader(mode, unscaled, blit, sampled, attachment, single, full, defined, stencil)
-                   == expected);
+            int stencil = mask & 128, transfer = mask & 256;
+            int expected = (!stencil || transfer) && mode == 2 && (mask & 31) == 28 && (full || defined);
+            assert(vk_blit2d_use_depth_shader(mode, unscaled, blit, sampled, attachment, transfer, single,
+                                               full, defined, stencil) == expected);
         }
     }
 }

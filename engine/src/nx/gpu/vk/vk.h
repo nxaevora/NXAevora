@@ -616,6 +616,7 @@ int vk_gfx_image_in_flight(int unsubmitted);
 /* the submissions up to sub are done: the write-backs recorded in them land (cmd.c's landing, vk_lock) */
 void vk_gfx_image_frame_done(u64 sub);
 int vk_rt_pages_hit(u64 gva, u64 size); /* PERF-37: a render target pending over the range */
+int vk_rt_writeback_pages_hit(u64 gva, u64 size);
 /* PERF-37: a queued release, a graphics result, a compute result pending over the range's pages (vk_lock held) */
 int vk_release_pages_hit(u64 gva, u64 len);
 int vk_buf_pages_hit(u64 gva, u64 len);
@@ -685,6 +686,8 @@ u64 vk_mem_trimmed(void); /* statistics: the bytes vk_mem_trim freed */
    forced trim makes room for later, and images as big fail at once for the rest of the present. bytes: the device
    memory it takes */
 int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, u64* bytes);
+void vk_depth_blit_free(void);
+int vk_depth_blit_draw(Surf* st, Surf* dt, VkRect2D src, VkRect2D dst, int full);
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy);
 

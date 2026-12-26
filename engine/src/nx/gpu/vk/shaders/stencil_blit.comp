@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform usampler2D u_stencil;
+layout(set = 0, binding = 1, std430) writeonly buffer StencilOut { uint words[]; } dst_buf;
+layout(push_constant) uniform DepthBlitPC {
+    uvec4 src_rect;
+    uvec4 dst_rect;
+    uvec4 src_clamp;
+} pc;
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    uint row_words = (pc.dst_rect.z + 3u) >> 2u;
+    if (id.x >= row_words || id.y >= pc.dst_rect.w) return;
+
+    // Match depth_blit.frag at pixel centers. One invocation owns the whole word, including row padding.
+    uint word = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint px = id.x * 4u + k;
+        if (px >= pc.dst_rect.z) break;
+        uvec2 extent = pc.src_rect.zw;
+        uvec2 offset = (uvec2(px, id.y) * extent + (extent >> 1u)) / pc.dst_rect.zw;
+        uvec2 coord = clamp(pc.src_rect.xy + offset, pc.src_clamp.xy, pc.src_clamp.zw);
+        word |= (texelFetch(u_stencil, ivec2(coord), 0).r & 255u) << (8u * k);
+    }
+    dst_buf.words[id.y * row_words + id.x] = word;
+}

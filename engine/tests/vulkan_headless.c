@@ -7,6 +7,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/perf_times.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/defer_clear.h"
 #include "nx/gpu/vk/readwatch.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/maxwell/engines_int.h"
@@ -265,6 +266,118 @@ static int check_packed_depth(void) {
             }
         }
     }
+    return 0;
+}
+
+/* Use the shader path directly even on drivers that support native depth blits.
+   The second pass reuses scratch with different source coordinates before either result is read. */
+static int check_depth_blit(u64 base, u32 fmt, u32 sw, u32 sh, u32 dw, u32 dh) {
+    Surf* src = vk_zt_array(base, sw, sh, fmt, 0x1000, 1, 0);
+    Surf* dst[] = {vk_zt_array(base + 0x1000000, dw, dh, fmt, 0x1000, 1, 0),
+                   vk_zt_array(base + 0x1100000, dw + 2, dh + 2, fmt, 0x1000, 1, 0)};
+    CHECK(src && dst[0] && dst[1] && src->f.stencil);
+    const int floating = src->f.vk == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    VkBuffer upload, rb;
+    u64 at;
+    u32 pixels = sw * sh;
+    u8* input = vk_stage(5 * pixels, vk_stage_align(), &upload, &at);
+    CHECK(input);
+    for (u32 i = 0; i < pixels; i++) {
+        float f = (float)i / 4194304.0f;
+        if (floating)
+            memcpy(input + 4 * i, &f, 4);
+        else
+            memcpy(input + 4 * i, &i, 4);
+        input[4 * pixels + i] = (u8)(i * 37 + i / 256);
+    }
+    VkBufferImageCopy regions[] = {
+        {.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {sw, sh, 1}},
+        {.bufferOffset = at + 4 * pixels, .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1},
+         .imageExtent = {sw, sh, 1}}};
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    rec_CmdCopyBufferToImage(cb, upload, src->img, src->layout, 2, regions);
+    vk_surf_wrote(src);
+
+    VkRect2D from[] = {{{0, 0}, {sw, sh}}, {{1, 1}, {sw - 2, sh - 2}}};
+    VkRect2D to[] = {{{0, 0}, {dw, dh}}, {{1, 1}, {dw, dh}}};
+    for (u32 n = 0; n < 2; n++) {
+        Surf* d = dst[n];
+        d->pending_clear = VK_PC_DEPTH | VK_PC_STENCIL;
+        d->pending_clear_val.depthStencil = (VkClearDepthStencilValue){1.0f, 0xa5};
+        d->pending_clear_rect = (VkRect2D){{0, 0}, {d->w, d->h}};
+        if (!n) {
+            u64 cap = g_vk.alloc_cap;
+            g_vk.alloc_cap = 1;
+            int recorded = vk_depth_blit_draw(src, d, from[n], to[n], 1);
+            g_vk.alloc_cap = cap;
+            CHECK(!recorded && d->pending_clear == (VK_PC_DEPTH | VK_PC_STENCIL));
+            CHECK(d->layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        }
+        CHECK(vk_depth_blit_draw(src, d, from[n], to[n], !n));
+        CHECK(!d->pending_clear && d->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    u32 stride = (5 * dw * dh + 3) & ~3u;
+    u8* data = vk_readback_buffer(stride + 5 * (dw + 2) * (dh + 2), &rb);
+    CHECK(data);
+    cb = vk_cmd();
+    for (u32 n = 0; n < 2; n++) {
+        Surf* d = dst[n];
+        vk_surf_use(cb, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        regions[0].bufferOffset = n * stride;
+        regions[1].bufferOffset = n * stride + 4 * d->w * d->h;
+        regions[0].imageExtent = regions[1].imageExtent = (VkExtent3D){d->w, d->h, 1};
+        rec_CmdCopyImageToBuffer(cb, d->img, d->layout, rb, 2, regions);
+    }
+    vk_finish();
+    vk_readback_ready();
+    CHECK(vk_rt_pages_hit(base, 4) && !vk_rt_writeback_pages_hit(base, 4));
+    CHECK(src->stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    for (u32 n = 0; n < 2; n++) {
+        Surf* d = dst[n];
+        u8* out = data + n * stride;
+        for (u32 y = 0; y < d->h; y++)
+            for (u32 x = 0; x < d->w; x++) {
+                u32 p = y * d->w + x, z, expected = floating ? 0x3f800000 : 0xffffff;
+                u8 stencil = 0xa5;
+                if (x - n < dw && y - n < dh) {
+                    u32 sx = n + (2 * (x - n) + 1) * (sw - 2 * n) / (2 * dw);
+                    u32 sy = n + (2 * (y - n) + 1) * (sh - 2 * n) / (2 * dh);
+                    u32 i = sy * sw + sx;
+                    float f = (float)i / 4194304.0f;
+                    expected = i;
+                    if (floating) memcpy(&expected, &f, 4);
+                    stencil = (u8)(i * 37 + i / 256);
+                }
+                memcpy(&z, out + 4 * p, 4);
+                CHECK((floating ? z : z & 0xffffff) == expected);
+                CHECK(out[4 * d->w * d->h + p] == stencil);
+            }
+    }
+    return 0;
+}
+
+static int check_depth_blits(void) {
+    const u32 messages = g_vk_validation_messages;
+    vk_lock();
+    CHECK(!check_depth_blit(0x4000000, 0x14, 1920, 1080, 480, 270));
+    CHECK(!check_depth_blit(0x6000000, 0x19, 19, 11, 7, 5));
+    Surf* color = vk_rt(0x8000000, 16, 16, 0xcf, 0x1000, 0, 64);
+    Surf* raw = vk_zt_array(0x8100000, 16, 16, 0x0a, 0x1000, 1, 0);
+    CHECK(color && raw);
+    color->pending_clear = VK_PC_COLOR;
+    raw->pending_clear = VK_PC_DEPTH;
+    vk_surf_wrote(color);
+    vk_surf_wrote(raw);
+    CHECK(vk_rt_writeback_pages_hit(color->gva, 4));
+    CHECK(vk_rt_writeback_pages_hit(raw->gva, 4));
+    CHECK(!vk_rt_writeback_pages_hit(color->gva + 1024, 4));
+    vk_depth_blit_free();
+    vk_unlock();
+    CHECK(g_vk_validation_messages == messages);
+    puts("PASS headless Vulkan scaled depth and stencil");
     return 0;
 }
 
@@ -1422,7 +1535,8 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
     snprintf(g_exedir, 1024, "%s/", root);
     /* Keep unrelated cached pipelines out of each validation run. */
-    if (getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") || getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
+    if (getenv("SNX_TEST_DEPTH_BLIT") || getenv("SNX_TEST_ATLAS_ONLY") || getenv("SNX_TEST_XS1_POSE") ||
+        getenv("SNX_TEST_XS1_EMPTY_CONTROLS"))
         snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
@@ -1432,6 +1546,7 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
+    if (getenv("SNX_TEST_DEPTH_BLIT")) return check_depth_blits();
     if (getenv("SNX_TEST_ATLAS_ONLY")) {
         const u32 startup_messages = g_vk_validation_messages;
         CHECK(!check_atlas());
