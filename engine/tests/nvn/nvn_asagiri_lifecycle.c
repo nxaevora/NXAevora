@@ -100,7 +100,7 @@ static void test_create_and_shutdown(void) {
     CHECK(mock_info.user_data == NULL);
     CHECK(mock_info.callbacks.memory_find(NULL, 0x1000u, 0x10u) == NULL);
     CHECK(!mock_info.callbacks.object_find(NULL, 0x1000u, 1u, NULL));
-    CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_UNSUPPORTED);
+    CHECK(mock_info.callbacks.shader_get(NULL, 0x1000u, 1u, 0u, NULL) == ASAGIRI_RESULT_INVALID_ARGUMENT);
     mock_info.callbacks.submission_done(NULL, 1u);
     mock_info.callbacks.frame_done(NULL, 1u);
     mock_info.callbacks.effect_point(NULL, "target", 0u, NULL, 0u);

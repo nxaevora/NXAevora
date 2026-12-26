@@ -253,8 +253,8 @@ void fatal(const char* fmt, ...) {
     exit(1);
 }
 
-VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* info, const VkAllocationCallbacks* alloc,
-                       VkFence* out) {
+static VkResult mock_vkCreateFence(VkDevice device, const VkFenceCreateInfo* info, const VkAllocationCallbacks* alloc,
+                                   VkFence* out) {
     (void)device;
     (void)info;
     (void)alloc;
@@ -262,11 +262,14 @@ VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* info, const VkA
     return VK_SUCCESS;
 }
 
-void vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks* alloc) {
+static void mock_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks* alloc) {
     (void)device;
     (void)fence;
     (void)alloc;
 }
+
+PFN_vkCreateFence vkCreateFence = mock_vkCreateFence;
+PFN_vkDestroyFence vkDestroyFence = mock_vkDestroyFence;
 
 VkResult vk_submit_external_cbs(const VkCommandBuffer* cbs, u32 count, VkFence fence) {
     (void)cbs;
