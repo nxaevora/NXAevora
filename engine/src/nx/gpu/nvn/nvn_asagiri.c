@@ -884,6 +884,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     uint32_t code_offset = 0;
     uint32_t compute_block[ASAGIRI_COMPUTE_BLOCK_AXES] = {0};
     uint32_t compute_shared = 0;
+    uint32_t shader_revision = 0;
     pm_lock(lock);
     const NvnObj* object = nvn_objtab_find(objs, program_address);
     if (!object || object->kind != (uint32_t)NVN_OBJ_PROGRAM || !object->data) {
@@ -899,6 +900,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
             code_offset = program->stage[stage].code_offset;
             for (uint32_t i = 0; i < ASAGIRI_COMPUTE_BLOCK_AXES; i++) compute_block[i] = program->compute_block[i];
             compute_shared = program->compute_shared_bytes;
+            shader_revision = program->shader_revision;
         }
     }
     pm_unlock(lock);
@@ -942,16 +944,22 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     entry->spirv_word_count = word_count;
     entry->binding_layout = layout;
     entry->binding_layout_size = layout_size;
-    /* Recheck liveness before inserting: the program may have been removed during translation. */
+    /* Recheck liveness and shader revision atomically with cache insertion: hold objs_lock from the check
+       through insertion under g_asagiri_shader_lock (object-lock-before-cache-lock order). */
     pm_lock(lock);
-    const int still_live = nvn_objtab_valid(objs, program_address, (uint32_t)program_generation);
-    pm_unlock(lock);
-    if (!still_live) {
+    const NvnObj* check_obj = nvn_objtab_find(objs, program_address);
+    const int still_live = check_obj && check_obj->kind == (uint32_t)NVN_OBJ_PROGRAM && check_obj->data &&
+                           nvn_objtab_valid(objs, program_address, (uint32_t)program_generation);
+    const uint32_t current_revision =
+        still_live ? ((const ProgramRec*)check_obj->data)->shader_revision : 0;
+    if (!still_live || current_revision != shader_revision) {
+        pm_unlock(lock);
         free(words);
         free(layout);
         free(entry);
-        WARN("asagiri: shader_get refused program=%llx generation=%llu stage=%u: the program was removed during translation\n",
-             (unsigned long long)program_address, (unsigned long long)program_generation, stage);
+        WARN("asagiri: shader_get refused program=%llx generation=%llu stage=%u: %s during translation\n",
+             (unsigned long long)program_address, (unsigned long long)program_generation, stage,
+             !still_live ? "the program was removed" : "the shader was updated");
         return ASAGIRI_RESULT_UNSUPPORTED;
     }
     pm_lock(&g_asagiri_shader_lock);
@@ -959,6 +967,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     if (existing) {
         asagiri_shader_fill(existing, out_shader);
         pm_unlock(&g_asagiri_shader_lock);
+        pm_unlock(lock);
         free(words);
         free(layout);
         free(entry);
@@ -968,6 +977,7 @@ static asagiri_result asagiri_cb_shader_get(void* user_data, uint64_t program_ad
     g_asagiri_shaders = entry;
     asagiri_shader_fill(entry, out_shader);
     pm_unlock(&g_asagiri_shader_lock);
+    pm_unlock(lock);
     return ASAGIRI_RESULT_OK;
 }
 

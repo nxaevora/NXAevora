@@ -2470,6 +2470,7 @@ static void program_set_shaders(CPU* c, const ProgramEntryLayout* layout) {
     program_sets_total++;
     if (ok) {
         next.set_ns = plat_ns();
+        next.shader_revision = r->shader_revision + 1u;
         *r = next;
         /* The first set of each stage mask is logged in full, the rest only counts in the summary. */
         if (program_sets_by_mask[next.stage_mask]++ == 0)

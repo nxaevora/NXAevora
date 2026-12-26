@@ -53,6 +53,7 @@ typedef struct {
     uint64_t set_ns; /* host time of the last successful program_set_shaders, 0 when not known */
     uint32_t device_generation;
     uint32_t stage_mask;
+    uint32_t shader_revision; /* incremented on each successful program_set_shaders; shader_get snapshots it */
     ProgramStageRec stage[NVN_PROGRAM_STAGES];
     uint32_t compute_block[3];     /* block_x, block_y and block_z of the compute stage, else 0 */
     uint32_t compute_shared_bytes; /* shared_bytes of the compute stage, else 0 */
