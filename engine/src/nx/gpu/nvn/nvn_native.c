@@ -2253,7 +2253,8 @@ static void h_program_initialize(CPU* c, u64 entry) {
     const uint32_t generation = o->generation;
     const uint32_t shader_revision = r->shader_revision;
     memset(r, 0, sizeof *r);
-    r->shader_revision = shader_revision;
+    /* A re-init invalidates the in-flight translations and never reuses a revision within the generation. */
+    r->shader_revision = shader_revision + 1u;
     if (!known_record(device, NVN_OBJ_DEVICE)) {
         const int removed = nvn_objtab_remove(&objs, addr);
         LOG_LIMIT(PROGRAM_LOG_LIMIT, "nvn-native: program initialization %llx device=%llx is not a live device\n",
