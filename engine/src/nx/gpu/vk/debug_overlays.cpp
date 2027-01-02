@@ -861,10 +861,12 @@ float DrawDetailedMemory(ImDrawList* draw, float x, float width, float y, const 
     DrawPoolItem(draw, x + half, std::max(0.0f, half - m.list_gap), y, m, "Other programs", other, secondary_soft,
                  alpha);
     y += m.line_medium + m.block_gap;
-    DrawBetweenRow(draw, x, width, y, "Commit", kUnknownValue, theme.label_large, theme.label_medium,
+    char commit_pair[kLineTextMax];
+    FormatGbPair(commit_pair, sizeof commit_pair, stats.commit_used_mb, stats.commit_total_mb);
+    DrawBetweenRow(draw, x, width, y, "Commit", commit_pair, theme.label_large, theme.label_medium,
                    theme.scheme.on_surface, theme.scheme.on_surface_variant, alpha);
     y += m.line_large + m.block_gap;
-    const float commit_fraction[1] = {0.0f};
+    const float commit_fraction[1] = {MemoryUsageFraction(stats.commit_used_mb, stats.commit_total_mb)};
     const ImU32 commit_colors[1] = {md3::ToImU32(theme.scheme.secondary_container)};
     DrawSegmentedBarAt(ImVec2(x, y), commit_fraction, commit_colors, 1, width, -1.0f, alpha, theme);
     (void)s;

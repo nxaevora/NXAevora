@@ -9,6 +9,7 @@
 #include "nx/runtime/platform/plat.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
 /* debug_stats.c's runtime on the host: no thread starts, no line is logged, and one thread uses the lock */
@@ -106,6 +107,25 @@ static void test_cpu_percent(void) {
           "cpu_percent does not change the arrays");
 }
 
+static void test_commit_mb(void) {
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    int used = 0, total = 0;
+    debug_stats_commit_mb(32ull * gib, 20ull * gib, &used, &total);
+    check(used == 12288 && total == 32768, "commit 32 GiB total, 20 GiB avail");
+    debug_stats_commit_mb(0, 0, &used, &total);
+    check(used == -1 && total == -1, "commit zero total is unknown");
+    debug_stats_commit_mb(16ull * gib, 20ull * gib, &used, &total);
+    check(used == 0 && total == 16384, "commit avail above total clamps used to zero");
+    debug_stats_commit_mb(((uint64_t)INT_MAX + 5) * 1048576ull, 0, &used, &total);
+    check(used == INT_MAX && total == INT_MAX, "commit clamps both values to INT_MAX");
+    used = 123;
+    total = 456;
+    debug_stats_commit_mb(32ull * gib, 20ull * gib, NULL, &total);
+    check(used == 123 && total == 456, "commit NULL used output writes nothing");
+    debug_stats_commit_mb(32ull * gib, 20ull * gib, &used, NULL);
+    check(used == 123 && total == 456, "commit NULL total output writes nothing");
+}
+
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
@@ -117,6 +137,7 @@ static void test_stats(void) {
     debug_stats_get(&s);
     check(s.uptime_s == 0.0f, "uptime before the clock moves");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields start unknown");
+    check(s.commit_used_mb == -1 && s.commit_total_mb == -1, "commit fields start unknown");
     g_fake_ns = 2500000000ull;
     debug_stats_get(&s);
     check(s.uptime_s == 2.5f, "uptime after a zero first plat_ns");
@@ -150,6 +171,7 @@ static void test_stats(void) {
     check(s.cpu_percent >= 0.0f, "cpu_percent with nonzero frames");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
+    check(s.commit_used_mb == -1 && s.commit_total_mb == -1, "commit fields stay unknown without a poll");
     /* prep_ms, pipeline_wait_ms and texture_uploads read the latest record; cpu_ms is the mean over the
        last AVERAGED_FRAMES (60) records because GetProcessTimes is too coarse for a single frame */
     now += 10000000ull;
@@ -181,6 +203,7 @@ static void test_stats(void) {
 int main(void) {
     test_lows();
     test_cpu_percent();
+    test_commit_mb();
     test_stats();
     puts("debug_stats: ok");
     return 0;

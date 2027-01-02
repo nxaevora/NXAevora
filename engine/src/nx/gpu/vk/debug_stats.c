@@ -2,6 +2,7 @@
    Copyright 2026 the NXAevora contributors */
 #include "nx/gpu/vk/debug_stats.h"
 #include <stddef.h>
+#include <limits.h>
 #include <string.h>
 #include "common/filesystem/host.h"
 #include "common/utilities/ascii.h"
@@ -78,6 +79,18 @@ float debug_stats_cpu_percent(const float* cpu_ms, const float* ms, int n) {
         ++used;
     }
     return used && frame > 0 ? (float)(100.0 * cpu / frame) : -1;
+}
+
+void debug_stats_commit_mb(uint64_t total_pagefile_bytes, uint64_t avail_pagefile_bytes, int* used_mb, int* total_mb) {
+    uint64_t used_bytes, used, total;
+    if (!used_mb || !total_mb) return;
+    *used_mb = *total_mb = -1;
+    if (total_pagefile_bytes == 0) return;
+    used_bytes = avail_pagefile_bytes <= total_pagefile_bytes ? total_pagefile_bytes - avail_pagefile_bytes : 0;
+    used = used_bytes / MB;
+    total = total_pagefile_bytes / MB;
+    *used_mb = used > (uint64_t)INT_MAX ? INT_MAX : (int)used;
+    *total_mb = total > (uint64_t)INT_MAX ? INT_MAX : (int)total;
 }
 
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads) {
@@ -184,6 +197,8 @@ void debug_stats_get(DebugStats* out) {
     out->ram_used_mb = g_hw.ram_used_mb;
     out->ram_total_mb = g_hw.ram_total_mb;
     out->game_ram_mb = g_hw.game_ram_mb;
+    out->commit_used_mb = g_hw.commit_used_mb;
+    out->commit_total_mb = g_hw.commit_total_mb;
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -339,6 +354,7 @@ static void system_poll(DebugStats* s) {
     if (GlobalMemoryStatusEx(&mem)) {
         s->ram_total_mb = (int)(mem.ullTotalPhys / MB);
         s->ram_used_mb = (int)((mem.ullTotalPhys - mem.ullAvailPhys) / MB);
+        debug_stats_commit_mb(mem.ullTotalPageFile, mem.ullAvailPageFile, &s->commit_used_mb, &s->commit_total_mb);
     }
 }
 #else
@@ -350,6 +366,7 @@ static DebugStats unknown_machine(void) {
     s.gpu_load = s.gpu_temp = s.gpu_power = s.vram_used_mb = s.vram_total_mb = s.vram_clock_mhz = -1;
     s.gpu_clock_mhz = -1;
     s.cpu_load = s.cpu_temp = s.cpu_power = s.ram_used_mb = s.ram_total_mb = s.game_ram_mb = -1;
+    s.commit_used_mb = s.commit_total_mb = -1;
     return s;
 }
 

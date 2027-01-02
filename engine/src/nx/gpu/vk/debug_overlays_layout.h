@@ -104,6 +104,9 @@ void FormatDashedTenths(char* out, size_t size, float value, const char* unit);
 void FormatGbTenths(char* out, size_t size, int megabytes);
 // Formats a used/total megabyte pair as "%.1f GB / %.1f GB", or an em dash.
 void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes);
+// The used fraction in 0..1 of a used/total megabyte pair, or 0 when either
+// value is unknown or the total is not positive.
+float MemoryUsageFraction(int used_megabytes, int total_megabytes);
 // Formats seconds as HH:MM:SS, or an em dash when negative or not finite.
 void FormatUptime(char* out, size_t size, float seconds);
 // The GPU estimate: frame_last_ms - prep_ms - pipeline_wait_ms clamped to

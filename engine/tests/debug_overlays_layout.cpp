@@ -339,6 +339,10 @@ void FormatFallback() {
     assert(std::strcmp(out, dash) == 0);
     debug_overlay::FormatGbPair(out, sizeof out, 1536, 32768);
     assert(std::strcmp(out, "1.5 GB / 32.0 GB") == 0);
+    debug_overlay::FormatGbPair(out, sizeof out, 1536, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatGbPair(out, sizeof out, -1, -1);
+    assert(std::strcmp(out, dash) == 0);
     debug_overlay::FormatDashedTenths(out, sizeof out, -1.0f, "ms");
     assert(std::strcmp(out, dash) == 0);
     debug_overlay::FormatDashedTenths(out, sizeof out, 2.5f, "ms");
@@ -368,6 +372,17 @@ void BoundBadgeRules() {
     assert(debug_overlay::BoundBadge(-1, -1) == nullptr);
     assert(debug_overlay::BoundBadge(-1, 40) == nullptr);
     assert(debug_overlay::BoundBadge(40, -1) == nullptr);
+}
+
+void MemoryUsageFractionRules() {
+    assert(Near(debug_overlay::MemoryUsageFraction(-1, 32768), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(1024, -1), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(-1, -1), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(0, 0), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(1024, 0), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(0, 32768), 0.0f));
+    assert(Near(debug_overlay::MemoryUsageFraction(16384, 32768), 0.5f));
+    assert(Near(debug_overlay::MemoryUsageFraction(40000, 32768), 1.0f));
 }
 
 void GpuEstimateMsRules() {
@@ -580,6 +595,7 @@ int main() {
     MinimalStandardPlacement();
     PerfCardMetrics();
     FormatFallback();
+    MemoryUsageFractionRules();
     BoundBadgeRules();
     GpuEstimateMsRules();
     Rows();

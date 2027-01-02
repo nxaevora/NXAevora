@@ -637,7 +637,8 @@ add_test(NAME menu_rows COMMAND snx-test-menu-rows)
 # The debug overlays' pure rules (src/nx/gpu/vk/debug_overlays_layout.cpp): the
 # place of each overlay, the rows of each performance level and the HUD line.
 add_executable(snx-test-debug-overlays-layout debug_overlays_layout.cpp
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/debug_overlays_layout.cpp")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/debug_overlays_layout.cpp"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/md3/md3_layout.cpp")
 set_target_properties(snx-test-debug-overlays-layout PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 snx_test_target(snx-test-debug-overlays-layout 11)
 add_test(NAME debug_overlays_layout COMMAND snx-test-debug-overlays-layout)

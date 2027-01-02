@@ -37,6 +37,7 @@ typedef struct {
     int vram_used_mb, vram_total_mb, vram_clock_mhz, gpu_clock_mhz;
     int cpu_load, cpu_temp, cpu_power;
     int ram_used_mb, ram_total_mb, game_ram_mb;
+    int commit_used_mb, commit_total_mb; /* system page-file commit in MiB, -1 when unknown */
     const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
 
@@ -48,6 +49,10 @@ void debug_stats_lows(const float* ms, int n, float* low_1pct, float* low_01pct)
    a CPU reading (cpu_ms[k] >= 0) divided by the frame time summed over the same records. -1 when there are no such
    records or their frame time is not positive. Pure: the arrays are not changed */
 float debug_stats_cpu_percent(const float* cpu_ms, const float* ms, int n);
+
+/* the system commit memory in MiB from the page-file byte counters: used is total less available, total is the page
+   file; each output is -1 when unknown. Null outputs are not written. Pure */
+void debug_stats_commit_mb(uint64_t total_pagefile_bytes, uint64_t avail_pagefile_bytes, int* used_mb, int* total_mb);
 
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
    totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). Under vk_lock */

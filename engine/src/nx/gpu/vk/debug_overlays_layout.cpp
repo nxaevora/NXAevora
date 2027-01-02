@@ -12,6 +12,8 @@ extern "C" {
 #include "nx/runtime/platform/hud.h"
 }
 
+#include "nx/gpu/vk/md3/md3_layout.h"
+
 namespace debug_overlay {
 namespace {
 
@@ -290,6 +292,11 @@ void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabyte
     }
     std::snprintf(out, size, "%.1f GB / %.1f GB", static_cast<double>(used_megabytes) / kMiBPerGiB,
                   static_cast<double>(total_megabytes) / kMiBPerGiB);
+}
+
+float MemoryUsageFraction(int used_megabytes, int total_megabytes) {
+    if (used_megabytes < 0 || total_megabytes <= 0) return 0.0f;
+    return md3::ProgressFraction(static_cast<float>(used_megabytes) / static_cast<float>(total_megabytes));
 }
 
 void FormatUptime(char* out, size_t size, float seconds) {
