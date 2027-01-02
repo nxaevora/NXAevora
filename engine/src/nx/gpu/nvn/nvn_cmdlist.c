@@ -20,6 +20,7 @@ int g_nvn_oplist_marks, g_perf_nvn_unref, g_nvn_asagiri_native;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
 int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
+int g_nvn_w29_call_one_fast, g_nvn_w29_buf_tls_compact;
 /* the op stored at pos is marked. One that cannot be (no memory, or past 32 bits) loses the list's marks, never
    the op */
 static void mark(NvnOpList* list, size_t pos) {
@@ -1307,6 +1308,21 @@ const NvnOpList* nvn_list_try_pin(const NvnListStore* s, uint64_t handle) {
     if (!s->pins || !generation || (low & 1) || index >= NVN_PIN_CAP) return NULL;
     NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
     if (!slot || !packed_ref(slot, generation, 1)) return NULL;
+    return &slot->list;
+}
+
+const NvnOpList* nvn_list_try_pin_one(const NvnListStore* s, uint64_t handle, uint32_t delta,
+                                      NvnPinOneSummary* out) {
+    const uint32_t low = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
+    const uint32_t index = (low >> 1) - 1u;
+    if (!s || !s->pins || !generation || !delta || (low & 1) || index >= NVN_PIN_CAP) return NULL;
+    NvnListSlot* slot = __atomic_load_n(&s->pins[index], __ATOMIC_ACQUIRE);
+    if (!slot || !packed_ref_add(slot, generation, delta, 1)) return NULL;
+    if (out) {
+        out->call_depth = slot->summary_call_depth;
+        out->has_pool = slot->summary_has_texture_pool;
+        if (out->has_pool) out->last_pool = slot->summary_last_texture_pool;
+    }
     return &slot->list;
 }
 

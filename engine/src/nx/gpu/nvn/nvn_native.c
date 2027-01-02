@@ -67,8 +67,15 @@ static uint64_t g_tex_resolve_gen = 1;
 static uint64_t g_depth_mode_device;
 static uint32_t g_depth_mode_val;
 static void w27_defer_unref_drain(void);
+static void w29_pin_drain_all_quiescent(void);
+static void w29_pin_bank_poll_self(void);
 static void nvn_native_reset_caches(void) {
+    w29_pin_drain_all_quiescent();
     w27_defer_unref_drain();
+    pm_lock(&objs_lock);
+    nvn_objtab_pool_seq_begin(&objs);
+    nvn_objtab_pool_seq_end(&objs);
+    pm_unlock(&objs_lock);
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
@@ -1735,12 +1742,29 @@ static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferR
 
 #define W27_OBJS_TLS_SLOTS 32u
 #define W28_OBJS_TLS_SLOTS 256u
+#define W29_OBJS_TLS_SLOTS 2048u
 typedef struct {
     u64 addr, pool, map_base, gpu_addr, bl_addr, offset, size;
     uint64_t seq, buf_seq, pool_seq, reset_gen;
 } W27BufTls;
 static _Thread_local W27BufTls t_w27_buf_tls[W28_OBJS_TLS_SLOTS];
 static _Thread_local uint64_t t_w27_buf_hits, t_w27_buf_misses;
+
+/* W29-R3: compact 64-byte (1 cache line) 2048-slot addr-first buffer TLS with pre-added VAs. */
+typedef struct {
+    u64 addr;
+    u64 pool;
+    u64 map_va;
+    u64 gpu_va;
+    u64 bl_va;
+    u64 offset;
+    u64 size;
+    uint32_t buf_seq;
+    uint32_t pool_seq;
+} W29BufTls;
+_Static_assert(sizeof(W29BufTls) == 64u, "W29BufTls must fit in one 64-byte cache line");
+static _Thread_local W29BufTls t_w29_buf_tls[W29_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w29_buf_hits, t_w29_buf_misses;
 
 typedef struct {
     u64 texture;
@@ -1758,6 +1782,72 @@ static inline uint32_t w27_objs_slot(u64 addr) {
                               ? (W28_OBJS_TLS_SLOTS - 1u)
                               : (W27_OBJS_TLS_SLOTS - 1u);
     return w27_objs_slot_masked(addr, mask);
+}
+
+static inline void w29_buf_tls_pack(u64 addr, const BufferRec* b, const MemoryPoolRec* pool,
+                                    uint64_t bs, uint64_t ps, W29BufTls* out) {
+    const u64 map_base = nvn_memory_pool_map(pool->flags, pool->storage);
+    const u64 map_va = map_base ? map_base + b->offset : 0;
+    const u64 gpu_va = (pool->gpu_address && b->offset <= UINT64_MAX - pool->gpu_address)
+                           ? pool->gpu_address + b->offset : 0;
+    const u64 bl_va = (pool->block_linear_address && b->offset <= UINT64_MAX - pool->block_linear_address)
+                          ? pool->block_linear_address + b->offset : 0;
+    *out = (W29BufTls){
+        .addr = addr,
+        .pool = b->pool,
+        .map_va = map_va,
+        .gpu_va = gpu_va,
+        .bl_va = bl_va,
+        .offset = b->offset,
+        .size = b->size,
+        .buf_seq = (uint32_t)bs,
+        .pool_seq = (uint32_t)ps,
+    };
+}
+
+static inline int w29_buf_tls_try_hit(u64 addr, W29BufTls* out) {
+    if (!addr || g_settings.nvn_measure || p2_current()) return 0;
+    const W29BufTls* e = &t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)];
+    if (e->addr != addr) return 0;
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    if ((bs & 1u) || (ps & 1u) || bs > UINT32_MAX || ps > UINT32_MAX) return 0;
+    if (e->buf_seq != (uint32_t)bs || e->pool_seq != (uint32_t)ps) return 0;
+    *out = *e;
+    t_w29_buf_hits++;
+    return 1;
+}
+
+static void w29_buf_tls_seed_locked(u64 addr, const BufferRec* b) {
+    if (!b || g_settings.nvn_measure || p2_current()) return;
+    const NvnObj* po = nvn_objtab_find(&objs, b->pool);
+    if (!po || po->kind != (uint32_t)NVN_OBJ_MEMORY_POOL || po->generation != b->pool_generation || !po->data) return;
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    if ((bs & 1u) || (ps & 1u) || bs > UINT32_MAX || ps > UINT32_MAX) return;
+    W29BufTls entry;
+    w29_buf_tls_pack(addr, b, po->data, bs, ps, &entry);
+    t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)] = entry;
+}
+
+static int w29_buf_lookup(u64 addr, const char* operation, W29BufTls* out) {
+    if (w29_buf_tls_try_hit(addr, out)) return 1;
+    t_w29_buf_misses++;
+    objs_lock_take_shared();
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(addr, operation, &b);
+    int ok = 0;
+    if (pool) {
+        w29_buf_tls_pack(addr, b, pool, bs, ps, out);
+        if (!g_settings.nvn_measure && !p2_current() && !(bs & 1u) && !(ps & 1u) &&
+            bs <= UINT32_MAX && ps <= UINT32_MAX)
+            t_w29_buf_tls[w27_objs_slot_masked(addr, W29_OBJS_TLS_SLOTS - 1u)] = *out;
+        ok = 1;
+    }
+    pm_unlock_shared(&objs_lock);
+    return ok;
 }
 
 static int w28_buf_tls_try_hit(u64 addr, W27BufTls* out) {
@@ -1931,6 +2021,8 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     c->x[0] = ok;
     if (existed) nvn_objtab_buf_seq_end(&objs, addr);
     nvn_objtab_seq_end(&objs);
+    if (ok && __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED))
+        w29_buf_tls_seed_locked(addr, r);
     pm_unlock(&objs_lock);
 }
 /* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
@@ -1979,7 +2071,15 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
-    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        if (w29_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
+            nvn_pool_range_fits(info.size, offset, size)) {
+            if (info.map_va) cpu = info.map_va + offset;
+            if (info.gpu_va && offset <= UINT64_MAX - info.gpu_va) gpu_addr = info.gpu_va + offset;
+            if (info.bl_va && offset <= UINT64_MAX - info.bl_va) bl_addr = info.bl_va + offset;
+        }
+    } else if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         if (w27_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
             nvn_pool_range_fits(info.size, offset, size)) {
@@ -2009,6 +2109,11 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        c->x[0] = w29_buf_lookup(c->x[0], "BufferMap", &info) ? info.map_va : 0;
+        return;
+    }
     if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         const int ok = w27_buf_lookup(c->x[0], "BufferMap", &info);
@@ -2024,6 +2129,11 @@ static void h_buffer_map(CPU* c, u64 entry) {
 }
 static void h_buffer_get_address(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED)) {
+        W29BufTls info;
+        c->x[0] = w29_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_va : 0;
+        return;
+    }
     if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
         W27BufTls info;
         c->x[0] = w27_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_addr + info.offset : 0;
@@ -2059,8 +2169,15 @@ static void w28_buf_tls_seed_locked(u64 addr, const BufferRec* b) {
 }
 static void h_buffer_get_size(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.size;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.size;
@@ -2070,14 +2187,22 @@ static void h_buffer_get_size(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetSize", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->size : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.pool;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.pool;
@@ -2087,14 +2212,22 @@ static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryPool", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->pool : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     (void)entry;
+    const int compact = __atomic_load_n(&g_nvn_w29_buf_tls_compact, __ATOMIC_RELAXED);
     const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
-    if (striped) {
+    if (compact) {
+        W29BufTls info;
+        if (w29_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.offset;
+            return;
+        }
+    } else if (striped) {
         W27BufTls info;
         if (w28_buf_tls_try_hit(c->x[0], &info)) {
             c->x[0] = info.offset;
@@ -2104,6 +2237,7 @@ static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryOffset", c->x[0]);
+    else if (compact) w29_buf_tls_seed_locked(c->x[0], b);
     else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->offset : 0;
     pm_unlock_shared(&objs_lock);
@@ -4288,6 +4422,7 @@ static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
     }
     command_unhold(&hold);
+    w29_pin_bank_poll_self();
 }
 /* Set/GetCopyRowStride and Set/GetCopyImageStride are the library stores and loads at cb+0x88 and cb+0x8C. The value 0
    means the tight stride; patch 2 of U3 reads the fields for the texture copies. */
@@ -4438,6 +4573,7 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     }
     c->x[0] = handle; /* 0 outside a recording, as in the library */
     command_unhold(&hold);
+    w29_pin_bank_poll_self();
 }
 static int command_record_append(CommandBufferRec* cb, u64 addr, const char* operation, NvnOpCode code,
                                  const void* payload, uint32_t payload_bytes) {
@@ -6107,11 +6243,231 @@ static void command_rollback_calls(const uint64_t* handles, uint32_t count) {
 
 /* The stripe protects the destination. Hold a reference across the unlocked append,
    and commit the staged replay state only when the op owns that reference. */
+/* W29-R2: per-worker 16-entry hot-handle pin credit cache with 2-hit promotion and lock-free hits. */
+#define W29_PIN_CREDIT_SLOTS 16u
+#define W29_PIN_CREDIT_BATCH 16u
+#define W29_PIN_WORKERS_MAX  32u
+typedef struct {
+    uint64_t handle;
+    uint64_t last_miss;
+    uint32_t credits;
+    uint8_t has_pool;
+    NvnOpPool last_pool;
+} W29PinCreditEntry;
+typedef struct {
+    SNX_CACHELINE_ALIGN uint32_t claimed;
+    uint64_t drain_gen;
+    uint32_t active_credits;
+    W29PinCreditEntry slots[W29_PIN_CREDIT_SLOTS];
+} W29PinBank;
+static W29PinBank g_w29_pin_banks[W29_PIN_WORKERS_MAX];
+static uint64_t g_w29_pin_drain_gen = 1u;
+static _Thread_local W29PinBank* t_w29_pin_bank;
+static _Thread_local uint64_t t_w29_pin_bank_rgen;
+static _Thread_local uint64_t t_w29_call_one_credit_hits;
+static _Thread_local uint64_t t_w29_call_one_bulk_pins;
+static _Thread_local uint64_t t_w29_call_one_inline_ops;
+
+static inline uint32_t w29_pin_slot(uint64_t handle) {
+    return (uint32_t)(((handle >> 1) * 2654435761u) & (W29_PIN_CREDIT_SLOTS - 1u));
+}
+
+static void w29_pin_return_refs(uint64_t handle, uint32_t count, int allow_defer) {
+    if (!handle || !count) return;
+    uint64_t buf[W29_PIN_CREDIT_BATCH];
+    while (count) {
+        const uint32_t n = count < W29_PIN_CREDIT_BATCH ? count : W29_PIN_CREDIT_BATCH;
+        for (uint32_t i = 0; i < n; i++) buf[i] = handle;
+        if (allow_defer && __atomic_load_n(&g_nvn_w27_defer_unref, __ATOMIC_RELAXED)) {
+            const uint32_t pushed = w27_defer_unref_push(buf, n);
+            if (pushed < n) {
+                __atomic_fetch_add(&w27_defer_unref_fallbacks, n - pushed, __ATOMIC_RELAXED);
+                command_buffer_drop_immediate(buf + pushed, n - pushed);
+            }
+        } else {
+            command_buffer_drop_immediate(buf, n);
+        }
+        count -= n;
+    }
+}
+
+static void w29_pin_bank_drain_self(W29PinBank* bank, uint64_t dgen, int allow_defer) {
+    if (!bank) return;
+    if (bank->active_credits) {
+        for (uint32_t i = 0; i < W29_PIN_CREDIT_SLOTS; i++) {
+            const uint32_t cr = bank->slots[i].credits;
+            if (cr) {
+                const uint64_t h = bank->slots[i].handle;
+                bank->slots[i].credits = 0;
+                bank->slots[i].handle = 0;
+                w29_pin_return_refs(h, cr, allow_defer);
+            }
+        }
+        bank->active_credits = 0;
+    }
+    memset(bank->slots, 0, sizeof bank->slots);
+    bank->drain_gen = dgen;
+}
+
+static W29PinBank* w29_pin_bank_get(uint64_t dgen) {
+    const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank && t_w29_pin_bank_rgen == rgen) {
+        if (t_w29_pin_bank->drain_gen != dgen) w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+        return t_w29_pin_bank;
+    }
+    t_w29_pin_bank = NULL;
+    for (uint32_t i = 0; i < W29_PIN_WORKERS_MAX; i++) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_w29_pin_banks[i].claimed, &expected, 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            memset(g_w29_pin_banks[i].slots, 0, sizeof g_w29_pin_banks[i].slots);
+            g_w29_pin_banks[i].active_credits = 0;
+            g_w29_pin_banks[i].drain_gen = dgen;
+            t_w29_pin_bank = &g_w29_pin_banks[i];
+            t_w29_pin_bank_rgen = rgen;
+            return t_w29_pin_bank;
+        }
+    }
+    return NULL;
+}
+
+static void w29_pin_bank_poll_self(void) {
+    if (!t_w29_pin_bank) return;
+    const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank_rgen != rgen) {
+        t_w29_pin_bank = NULL;
+        return;
+    }
+    const uint64_t dgen = __atomic_load_n(&g_w29_pin_drain_gen, __ATOMIC_ACQUIRE);
+    if (t_w29_pin_bank->drain_gen != dgen) w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+}
+
+static void w29_pin_drain_trigger(void) {
+    if (!__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED) && !t_w29_pin_bank) return;
+    const uint64_t dgen = __atomic_fetch_add(&g_w29_pin_drain_gen, 1u, __ATOMIC_ACQ_REL) + 1u;
+    if (t_w29_pin_bank) {
+        const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+        if (t_w29_pin_bank_rgen != rgen) t_w29_pin_bank = NULL;
+        else w29_pin_bank_drain_self(t_w29_pin_bank, dgen, 1);
+    }
+}
+
+static void w29_pin_drain_all_quiescent(void) {
+    const int have_lists = lists.count != 0;
+    for (uint32_t i = 0; i < W29_PIN_WORKERS_MAX; i++) {
+        if (!__atomic_load_n(&g_w29_pin_banks[i].claimed, __ATOMIC_ACQUIRE)) continue;
+        if (have_lists && g_w29_pin_banks[i].active_credits) {
+            for (uint32_t s = 0; s < W29_PIN_CREDIT_SLOTS; s++) {
+                const uint32_t cr = g_w29_pin_banks[i].slots[s].credits;
+                if (cr) {
+                    const uint64_t h = g_w29_pin_banks[i].slots[s].handle;
+                    g_w29_pin_banks[i].slots[s].credits = 0;
+                    g_w29_pin_banks[i].slots[s].handle = 0;
+                    w29_pin_return_refs(h, cr, 0);
+                }
+            }
+        }
+        memset(g_w29_pin_banks[i].slots, 0, sizeof g_w29_pin_banks[i].slots);
+        g_w29_pin_banks[i].active_credits = 0;
+        g_w29_pin_banks[i].drain_gen = 0;
+        __atomic_store_n(&g_w29_pin_banks[i].claimed, 0u, __ATOMIC_RELEASE);
+    }
+    t_w29_pin_bank = NULL;
+}
+
+static inline int command_call_one_append_fast(CommandBufferRec* cb, uint64_t handle) {
+    _Static_assert(sizeof(NvnOpCall) == 8u, "NvnOpCall must be 8 bytes");
+    const size_t entry = sizeof(NvnOpHeader) + sizeof(NvnOpCall);
+    if (p2_current() || !cb->recording || cb->open.used > cb->open.cap || cb->open.cap - cb->open.used < entry)
+        return 0;
+    if (g_nvn_oplist_marks) {
+        if (cb->open.marks_lost || cb->open.nmarks >= cb->open.marks_cap || cb->open.used > UINT32_MAX) return 0;
+        cb->open.marks[cb->open.nmarks++] = (uint32_t)cb->open.used;
+    } else {
+        cb->open.marks_lost = 1;
+    }
+    const NvnOpHeader header = {(uint32_t)NVN_OP_CALL, (uint32_t)sizeof(NvnOpCall)};
+    const NvnOpCall op = {handle};
+    uint8_t* dst = cb->open.data + cb->open.used;
+    memcpy(dst, &header, sizeof header);
+    memcpy(dst + sizeof header, &op, sizeof op);
+    cb->open.used += entry;
+    cb->open.ops++;
+    cb->open.has_call = 1;
+    cb->open.asagiri_flat_state = NVN_FLAT_NONE;
+    t_w29_call_one_inline_ops++;
+    return 1;
+}
+
 static void command_call_one(CommandBufferRec* cb, u64 addr, const char* name, uint64_t handle) {
     NvnOpPool pool;
     int seen;
     /* Only command_call_one reaches here after the native, count and
        CALL_ONE checks. The caller has already read the handle once. */
+    if (__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED) && lists.pins && !g_settings.nvn_measure &&
+        !p2_current()) {
+        const uint64_t dgen = __atomic_load_n(&g_w29_pin_drain_gen, __ATOMIC_ACQUIRE);
+        W29PinBank* bank = w29_pin_bank_get(dgen);
+        W29PinCreditEntry* e = bank ? &bank->slots[w29_pin_slot(handle)] : NULL;
+        if (e && e->handle == handle && e->credits > 0) {
+            e->credits--;
+            bank->active_credits--;
+            t_w29_call_one_credit_hits++;
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op)) {
+                command_rollback_calls(&handle, 1);
+            } else if (e->has_pool) {
+                command_pool_apply(cb, &e->last_pool);
+            }
+            return;
+        }
+        const uint32_t delta = (e && e->last_miss == handle) ? W29_PIN_CREDIT_BATCH : 1u;
+        NvnPinOneSummary sum = {0};
+        const NvnOpList* target = nvn_list_try_pin_one(&lists, handle, delta, &sum);
+        if (target && sum.call_depth < NVN_CALL_DEPTH_MAX) {
+            if (delta > 1u && bank && e) {
+                if (e->credits > 0) {
+                    const uint64_t old_h = e->handle;
+                    const uint32_t old_cr = e->credits;
+                    e->credits = 0;
+                    e->handle = 0;
+                    bank->active_credits -= old_cr;
+                    w29_pin_return_refs(old_h, old_cr, 1);
+                }
+                e->handle = handle;
+                e->last_miss = handle;
+                e->credits = delta - 1u;
+                e->has_pool = sum.has_pool;
+                if (sum.has_pool) e->last_pool = sum.last_pool;
+                bank->active_credits += delta - 1u;
+                t_w29_call_one_bulk_pins++;
+            } else if (e) {
+                e->last_miss = handle;
+            }
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op)) {
+                command_rollback_calls(&handle, 1);
+            } else if (sum.has_pool) {
+                command_pool_apply(cb, &sum.last_pool);
+            }
+            return;
+        }
+        if (target) {
+            if (delta > 1u) w29_pin_return_refs(handle, delta - 1u, 1);
+            list_lock_shared(&lists_lock, W_CALL);
+            seen = command_pool_snapshot(target, 0, 1u, &pool);
+            pm_unlock_shared(&lists_lock);
+            const NvnOpCall op = {handle};
+            if (!command_call_one_append_fast(cb, handle) &&
+                !command_record(cb, addr, name, NVN_OP_CALL, &op, sizeof op))
+                command_rollback_calls(&handle, 1);
+            else if (seen)
+                command_pool_apply(cb, &pool);
+            return;
+        }
+    }
     const NvnOpList* target = lists.pins ? nvn_list_try_pin(&lists, handle) : NULL;
     const int locked = !target;
     if (locked) {
@@ -6159,7 +6515,18 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
                 command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op);
             }
         } else if (count == 1 && g_nvn_call_one && g_nvn_asagiri_native) {
-            command_call_one(cb, c->x[0], name, gr64(c->x[2]));
+            uint64_t handle;
+            if (__atomic_load_n(&g_nvn_w29_call_one_fast, __ATOMIC_RELAXED)) {
+                const u8* src = mem_cpu_access(c->x[2], sizeof handle);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                handle = snx_ld_le64(src);
+#else
+                memcpy(&handle, src, sizeof handle);
+#endif
+            } else {
+                handle = gr64(c->x[2]);
+            }
+            command_call_one(cb, c->x[0], name, handle);
         } else {
             uint64_t stack_handles[64];
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
@@ -9620,6 +9987,7 @@ static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const
 #define QUEUE_SUBMIT_STACK_HANDLES 64u
 static void queue_submit_commands(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueSubmitCommands";
     const uint64_t t0 = g_perf_probes ? plat_ns() : 0; /* PERF-33: the lock's wait, the add and the scan apart */
     FrameJob* job = NULL;
@@ -9791,6 +10159,7 @@ static void h_queue_wait_sync(CPU* c, u64 entry) {
 /* nvnQueueFlush: the pending frame goes to the GPU as a job without a window. An empty frame posts nothing. */
 static void h_queue_flush(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueFlush";
     FrameJob* job = NULL;
     SyncNotifyBatch notify;
@@ -9809,6 +10178,7 @@ static void h_queue_flush(CPU* c, u64 entry) {
    releases are done. The wait runs without objs_lock. */
 static void h_queue_finish(CPU* c, u64 entry) {
     (void)entry;
+    w29_pin_drain_trigger();
     static const char* const name = "nvnQueueFinish";
     FrameJob* job = NULL;
     uint32_t id = 0, value = 0;

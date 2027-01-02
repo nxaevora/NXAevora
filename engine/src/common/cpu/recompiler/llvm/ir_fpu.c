@@ -211,17 +211,18 @@ typedef struct {
     LLVMBasicBlockRef fast_end, join;
     V fast;
 } Split;
-static void split_begin(SnxIr* ir, V ok, V fast, V inexact, Split* s) {
+static void split_with_error(SnxIr* ir, V ok, V fast, V inexact,
+                             const BinaryResidual* residual, Split* s) {
     LLVMBasicBlockRef on = ir_block(ir, "fp_fast"), off = ir_block(ir, "fp_slow");
     s->join = ir_block(ir, "fp_join");
     s->fast = fast;
     ir_likely(ir, LLVMBuildCondBr(B, ok, on, off));
     LLVMPositionBuilderAtEnd(B, on);
-    /* only while IXC is clear: it is sticky, and LLVM sinks the inexactness test into that block */
-    if (inexact) {
+    if (inexact || residual) {
         LLVMBasicBlockRef clear = ir_block(ir, "fp_ixc"), done = ir_block(ir, "fp_ixc_done");
         ir_unlikely(ir, LLVMBuildCondBr(B, LLVMBuildNot(B, ixc_set(ir), ""), clear, done));
         LLVMPositionBuilderAtEnd(B, clear);
+        if (residual) inexact = binary_inexact(ir, residual);
         V flags = fpsr(ir), bit = LLVMBuildShl(B, LLVMBuildZExt(B, inexact, ir->t_i32, ""), ir_i32(ir, 4), "");
         ir_cpu_store(ir, LLVMBuildOr(B, flags, bit, ""), offsetof(CPU, fpsr));
         LLVMBuildBr(B, done);
@@ -230,6 +231,9 @@ static void split_begin(SnxIr* ir, V ok, V fast, V inexact, Split* s) {
     s->fast_end = LLVMGetInsertBlock(B);
     LLVMBuildBr(B, s->join);
     LLVMPositionBuilderAtEnd(B, off);
+}
+static void split_begin(SnxIr* ir, V ok, V fast, V inexact, Split* s) {
+    split_with_error(ir, ok, fast, inexact, NULL, s);
 }
 static V split_end(SnxIr* ir, Split* s, V slow) {
     LLVMBasicBlockRef slow_end = LLVMGetInsertBlock(B);
@@ -246,51 +250,44 @@ static V split_end(SnxIr* ir, Split* s, V slow) {
     return phi;
 }
 
-/* a op b, op SNX_FP_ADD, SUB, MUL or DIV, for singles and doubles: the host's result, with *ok and *inexact */
-static V fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, V* ok, V* inexact) {
+/* a op b, op SNX_FP_ADD, SUB, MUL or DIV, for singles and doubles: the host result, guard and deferred error test */
+static V fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, V* ok, BinaryResidual* residual) {
     V fa = as_float(ir, a, width), fb = as_float(ir, b, width), r, rb, exact_zero, cut = NULL;
-    *inexact = NULL;
     switch (op) {
         case SNX_FP_ADD:
-        case SNX_FP_SUB: { /* TwoSum: the rounding error of fa + fb, exactly */
+        case SNX_FP_SUB:
             if (op == SNX_FP_SUB) fb = LLVMBuildFNeg(B, fb, "");
             r = LLVMBuildFAdd(B, fa, fb, "");
-            V t = LLVMBuildFSub(B, r, fa, "");
-            V va = LLVMBuildFSub(B, fa, LLVMBuildFSub(B, r, t, ""), "");
-            V vb = LLVMBuildFSub(B, fb, t, "");
-            *inexact = float_ne(ir, LLVMBuildFAdd(B, va, vb, ""), kfloat(ir, width, 0.0));
             rb = as_bits(ir, r, width);
+            /* Sums are multiples of the least subnormal. With gradual underflow only exact zero rounds to zero. */
             exact_zero = is_zero(ir, width, rb);
             break;
-        }
         case SNX_FP_MUL:
             r = LLVMBuildFMul(B, fa, fb, "");
             rb = as_bits(ir, r, width);
             exact_zero = both(ir, is_zero(ir, width, rb), either(ir, is_zero(ir, width, a), is_zero(ir, width, b)));
-            if (width == 32)
-                *inexact = float_ne(ir, LLVMBuildFMul(B, widen(ir, fa), widen(ir, fb), ""), widen(ir, r));
-            else if (host_fma(ir)) {
-                *inexact = float_ne(ir, fma3(ir, fa, fb, LLVMBuildFNeg(B, r, "")), kfloat(ir, 64, 0.0));
+            if (width == 64 && host_fma(ir))
                 cut = either(ir, exact_zero, magnitude_in(ir, 64, rb, RESIDUAL_FLOOR, inf_bits(64)));
-            }
             break;
         default: /* SNX_FP_DIV */
             r = LLVMBuildFDiv(B, fa, fb, "");
             rb = as_bits(ir, r, width);
-            exact_zero = both(ir, is_zero(ir, width, rb), is_zero(ir, width, a));
-            if (width == 32) {
-                V product = LLVMBuildFMul(B, widen(ir, r), widen(ir, fb), "");
-                *inexact = float_ne(ir, LLVMBuildFSub(B, widen(ir, fa), product, ""), kfloat(ir, 64, 0.0));
-            } else if (host_fma(ir)) {
-                *inexact = float_ne(ir, fma3(ir, LLVMBuildFNeg(B, r, ""), fb, fa), kfloat(ir, 64, 0.0));
+            /* A zero quotient times an infinite divisor is NaN in the residual test. */
+            exact_zero = both(ir, is_zero(ir, width, rb),
+                              both(ir, is_zero(ir, width, a), magnitude_in(ir, width, b, 0, inf_bits(width))));
+            if (width == 64 && host_fma(ir))
                 cut = either(ir, is_zero(ir, 64, a), magnitude_in(ir, 64, a, RESIDUAL_FLOOR, inf_bits(64)));
-            }
             break;
     }
+    *residual = (BinaryResidual){op, width, fa, fb, r};
+    int can_check = op == SNX_FP_ADD || op == SNX_FP_SUB || width == 32 || host_fma(ir);
     *ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), both(ir, unflushed(ir, width, a), unflushed(ir, width, b))),
                either(ir, roomy(ir, width, rb), exact_zero));
     if (cut) *ok = both(ir, *ok, cut);
-    if (!*inexact) *ok = both(ir, *ok, ixc_set(ir));
+    if (!can_check) {
+        *ok = both(ir, *ok, ixc_set(ir));
+        residual->result = NULL;
+    }
     return rb;
 }
 
@@ -338,10 +335,11 @@ static void fp_binary(SnxIr* ir, const SnxA64Args* a, unsigned op, int negate) {
     unsigned width = width_of(a->esz);
     V n = fp_reg(ir, (unsigned)a->rn, width), m = fp_reg(ir, (unsigned)a->rm, width), r;
     if (width != 16) {
-        V ok, inexact, fast = fast_binary(ir, op, width, n, m, &ok, &inexact);
-        relax(ir, width, fast, &ok, &inexact);
+        BinaryResidual residual;
+        V ok, fast = fast_binary(ir, op, width, n, m, &ok, &residual);
+        relax(ir, width, fast, &ok, NULL);
         Split s;
-        split_begin(ir, ok, fast, inexact, &s);
+        split_with_error(ir, ok, fast, NULL, snx_ir_fpsr_exact() && residual.result ? &residual : NULL, &s);
         r = split_end(ir, &s, call_binary(ir, n, m, width, op));
     } else
         r = call_binary(ir, n, m, width, op);
@@ -417,11 +415,11 @@ static void fp_round(SnxIr* ir, const SnxA64Args* a, int rm, unsigned exact) {
     unsigned width = width_of(a->esz);
     V mode = rm < 0 ? fpcr_rmode(ir) : ir_i32(ir, (SnxU32)rm);
     V n = fp_reg(ir, (unsigned)a->rn, width), r;
-    if (width != 16 && !exact && rm >= 0 && rm < 4 && host_round(ir)) {
-        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc"};
+    if (width != 16 && !exact && host_round(ir)) {
         V f = as_float(ir, n, width);
-        V rounded = ir_intrinsic(ir, names[rm], LLVMTypeOf(f), &f, 1);
+        V rounded = round_host(ir, f, rm < 0 ? 0 : (unsigned)rm);
         V ok = both(ir, LLVMBuildNot(B, is_nan(ir, width, n), ""), unflushed(ir, width, n));
+        if (rm < 0) ok = both(ir, ok, fpcr_clear(ir, FPCR_RMODE));
         Split s;
         split_begin(ir, ok, as_bits(ir, rounded, width), NULL, &s);
         r = split_end(ir, &s, call_round(ir, n, width, mode, exact));
@@ -570,20 +568,19 @@ static void fp_from_int(SnxIr* ir, const SnxA64Args* a, unsigned uns) {
 /* FCVT[NPMZA][SU] to Wd or Xd, fixed point with shift fraction bits, rounding mode rm (do_fcvt_g). On the host when
    the scaled value (exact: a product by a power of two that overflows only out of range) rounds to an integer in
    range and no denormal is flushed; IXC when rounding changed it. Toward zero is the conversion's own rounding, the
-   other modes need the host's rounding instructions (ties away from zero only AArch64's FRINTA) */
+   other modes need the host's rounding instructions */
 static void fp_to_int(SnxIr* ir, const SnxA64Args* a, unsigned rm, unsigned uns) {
     unsigned width = width_of(a->esz), integer = a->sf ? 64 : 32, fbits = (unsigned)a->shift;
     unsigned precision = width == 32 ? 24 : 53;
     V n = fp_reg(ir, (unsigned)a->rn, width), r;
-    int fast_path = width != 16 && (rm == 3 || (host_round(ir) && (rm != 4 || ir->features->aarch64)));
+    int fast_path = width != 16 && (rm == 3 || host_round(ir));
     if (fast_path) {
-        static const char* const rounding[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", NULL, "llvm.round"};
         LLVMTypeRef type = ir_int_type(ir, integer);
         V f = as_float(ir, n, width), low;
         Split s;
         double top = (double)((SnxU64)1 << (integer - 1)) * (uns ? 2.0 : 1.0);
         if (fbits) f = LLVMBuildFMul(B, f, kfloat(ir, width, (double)((SnxU64)1 << (fbits - 1)) * 2.0), "");
-        V rounded = rm == 3 ? f : ir_intrinsic(ir, rounding[rm], LLVMTypeOf(f), &f, 1);
+        V rounded = rm == 3 ? f : round_host(ir, f, rm);
         /* the lowest integer in range less one, where the format holds it (trunc of anything above it is in
            range), else the lowest integer itself */
         if (uns)

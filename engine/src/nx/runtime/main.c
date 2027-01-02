@@ -1649,7 +1649,23 @@ int snx_main(int argc, char** argv) {
         own_watch_w28_single_tier_set(w28_watch_on);
         if (w28_bad) WARN("w28-watch-single-tier: '%s' is not 0 or 1, keeping off\n", w28_watch ? w28_watch : "");
         else if (w28_watch) LOG("w28-watch-single-tier: %s (override)\n", w28_watch_on ? "on" : "off");
+        int w29_bad = 0;
+        const char* w29_watch = getenv("SNX_ARCEUS_W29_WATCH_PRECISE");
+        const int w29_watch_on = nvn_w29_flag_parse(w29_watch, &w29_bad);
+        own_watch_w29_precise_set(w29_watch_on);
+        if (w29_bad) WARN("w29-watch-precise: '%s' is not 0 or 1, keeping off\n", w29_watch ? w29_watch : "");
+        else if (w29_watch) LOG("w29-watch-precise: %s (override)\n", w29_watch_on ? "on" : "off");
 #endif
+        int w29_call_bad = 0;
+        const char* w29_call = getenv("SNX_ARCEUS_W29_CALL_ONE_FAST");
+        g_nvn_w29_call_one_fast = nvn_w29_flag_parse(w29_call, &w29_call_bad);
+        if (w29_call_bad) WARN("w29-call-one-fast: '%s' is not 0 or 1, keeping off\n", w29_call ? w29_call : "");
+        else if (w29_call) LOG("w29-call-one-fast: %s (override)\n", g_nvn_w29_call_one_fast ? "on" : "off");
+        int w29_buf_bad = 0;
+        const char* w29_buf = getenv("SNX_ARCEUS_W29_BUF_TLS_COMPACT");
+        g_nvn_w29_buf_tls_compact = nvn_w29_flag_parse(w29_buf, &w29_buf_bad);
+        if (w29_buf_bad) WARN("w29-buf-tls-compact: '%s' is not 0 or 1, keeping off\n", w29_buf ? w29_buf : "");
+        else if (w29_buf) LOG("w29-buf-tls-compact: %s (override)\n", g_nvn_w29_buf_tls_compact ? "on" : "off");
     }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
