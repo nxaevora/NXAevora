@@ -908,11 +908,12 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         vk_mem_trim(0, 0);
         {
             u32 nrt, ntex, nbuf, parked, none;
-            u64 brt, btex, bbuf;
+            u64 brt, btex, bbuf, heap_used = 0, heap_budget = 0;
             DebugStatsVramPools vram;
             vk_surf_stats(VK_LRU_RT, &nrt, &brt, &parked);
             vk_surf_stats(VK_LRU_TEX, &ntex, &btex, &none);
             vk_buf_stats(&nbuf, &bbuf);
+            vk_mem_use(&heap_used, &heap_budget);
             vram = (DebugStatsVramPools){.rt_count = nrt,
                                          .rt_parked = parked,
                                          .tex_count = ntex,
@@ -920,7 +921,9 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                                          .rt_bytes = brt,
                                          .tex_bytes = btex,
                                          .buf_bytes = bbuf,
-                                         .trimmed_bytes = vk_mem_trimmed()};
+                                         .trimmed_bytes = vk_mem_trimmed(),
+                                         .heap_used_bytes = heap_used,
+                                         .has_heap_used = heap_budget > 0 || heap_used > 0};
             debug_stats_frame(now_ns, now_ns - show_start_ns, is[3], is[6], &vram);
         }
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {

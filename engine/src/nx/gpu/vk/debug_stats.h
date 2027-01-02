@@ -42,6 +42,9 @@ typedef struct {
     int vram_rt_count, vram_rt_mb, vram_rt_parked;
     int vram_tex_count, vram_tex_mb;
     int vram_buf_count, vram_buf_mb, vram_trimmed_mb;
+    /* driver and other VRAM in MiB, -1 when unknown: NVIDIA is NVML card-wide used memory less the engine pools;
+       other GPUs are the VMA device-local heap usage (vk_mem_use) less the engine pools */
+    int vram_driver_other_mb;
     const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
 
@@ -49,6 +52,8 @@ typedef struct {
 typedef struct {
     uint32_t rt_count, rt_parked, tex_count, buf_count;
     uint64_t rt_bytes, tex_bytes, buf_bytes, trimmed_bytes;
+    uint64_t heap_used_bytes; /* vk_mem_use usage of the largest device-local heap, 0 when absent */
+    int has_heap_used;        /* nonzero when heap_used_bytes holds a valid sample */
 } DebugStatsVramPools;
 
 /* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
@@ -69,6 +74,9 @@ int debug_stats_bytes_to_mb(uint64_t bytes);
 
 /* a u32 counter clamped to INT_MAX. Pure */
 int debug_stats_u32_to_int(uint32_t value);
+
+/* total_used_mb less the rt, tex and buf pools in MiB, clamped to 0; -1 when any input is < 0. Pure */
+int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_mb);
 
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
    totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). vram is the engine's pool counters after this

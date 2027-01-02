@@ -41,8 +41,12 @@ static DebugStats g_hw; /* only the machine's fields are kept here, under g_lock
 static int g_hw_init;   /* under g_lock: 1 once g_hw holds unknown_machine(), not zeros */
 static struct {
     int rt_count, rt_mb, rt_parked, tex_count, tex_mb, buf_count, buf_mb, trimmed_mb;
+    int heap_used_mb; /* vk_mem_use usage of the largest device-local heap, -1 when absent */
 } g_vram; /* the latest engine VRAM snapshot, under g_lock */
 static int g_vram_init; /* under g_lock: 1 once g_vram holds unknown_vram(), not zeros */
+/* the VRAM basis of this machine, latched once under g_lock: one basis per machine, never mixed */
+enum { NVML_PENDING = 0, NVML_AVAILABLE = 1, NVML_UNAVAILABLE = 2 };
+static int g_nvml_state;
 static DebugStats unknown_machine(void);
 static void unknown_vram(void);
 static int g_demand;       /* the window is open: atomic */
@@ -107,6 +111,14 @@ int debug_stats_u32_to_int(uint32_t value) {
     return value > (uint32_t)INT_MAX ? INT_MAX : (int)value;
 }
 
+int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_mb) {
+    int64_t pools, other;
+    if (total_used_mb < 0 || rt_mb < 0 || tex_mb < 0 || buf_mb < 0) return -1;
+    pools = (int64_t)rt_mb + tex_mb + buf_mb;
+    other = (int64_t)total_used_mb - pools;
+    return other > 0 ? (int)other : 0;
+}
+
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
                        const DebugStatsVramPools* vram) {
     uint64_t cpu = snx_process_cpu_ns();
@@ -120,6 +132,7 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
         g_vram.buf_count = debug_stats_u32_to_int(vram->buf_count);
         g_vram.buf_mb = debug_stats_bytes_to_mb(vram->buf_bytes);
         g_vram.trimmed_mb = debug_stats_bytes_to_mb(vram->trimmed_bytes);
+        g_vram.heap_used_mb = vram->has_heap_used ? debug_stats_bytes_to_mb(vram->heap_used_bytes) : -1;
         g_vram_init = 1;
     }
     if (!g_first_set) {
@@ -237,6 +250,12 @@ void debug_stats_get(DebugStats* out) {
     out->vram_buf_count = g_vram.buf_count;
     out->vram_buf_mb = g_vram.buf_mb;
     out->vram_trimmed_mb = g_vram.trimmed_mb;
+    {
+        int total_used_mb = -1;
+        if (g_nvml_state == NVML_AVAILABLE) total_used_mb = g_hw.vram_used_mb;
+        else if (g_nvml_state == NVML_UNAVAILABLE) total_used_mb = g_vram.heap_used_mb;
+        out->vram_driver_other_mb = debug_stats_vram_other_mb(total_used_mb, g_vram.rt_mb, g_vram.tex_mb, g_vram.buf_mb);
+    }
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -412,6 +431,7 @@ static void unknown_vram(void) {
     g_vram.rt_count = g_vram.rt_mb = g_vram.rt_parked = -1;
     g_vram.tex_count = g_vram.tex_mb = -1;
     g_vram.buf_count = g_vram.buf_mb = g_vram.trimmed_mb = -1;
+    g_vram.heap_used_mb = -1;
 }
 
 static void machine_thread(void* arg) {
@@ -425,6 +445,9 @@ static void machine_thread(void* arg) {
     memcpy(uuid, g_gpu_uuid, sizeof uuid);
     pm_unlock(&g_lock);
     have_nvml = nvml_load(&nvml, uuid);
+    pm_lock(&g_lock);
+    g_nvml_state = have_nvml ? NVML_AVAILABLE : NVML_UNAVAILABLE;
+    pm_unlock(&g_lock);
     for (;;) {
         if (__atomic_load_n(&g_demand, __ATOMIC_ACQUIRE)) {
             DebugStats s = unknown_machine();
@@ -453,8 +476,10 @@ void debug_stats_hardware_demand(const uint8_t* gpu_uuid) {
         g_thread_tried = 1;
         g_hw = unknown_machine();
         memcpy(g_gpu_uuid, gpu_uuid, sizeof g_gpu_uuid);
-        if (plat_thread(machine_thread, NULL, THREAD_STACK)) /* 0 is a thread started */
+        if (plat_thread(machine_thread, NULL, THREAD_STACK)) { /* 0 is a thread started */
             LOG("debug: the thread that reads the machine did not start: the hardware lines show as unknown\n");
+            g_nvml_state = NVML_UNAVAILABLE;
+        }
     }
     pm_unlock(&g_lock);
 }

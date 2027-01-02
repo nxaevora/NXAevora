@@ -138,9 +138,22 @@ static void test_vram_converters(void) {
     check(debug_stats_u32_to_int(UINT32_MAX) == INT_MAX, "VRAM u32 UINT32_MAX clamps to INT_MAX");
 }
 
+static void test_vram_other_mb(void) {
+    check(debug_stats_vram_other_mb(1000, 200, 300, 100) == 400, "VRAM other is total less the pools");
+    check(debug_stats_vram_other_mb(600, 200, 300, 100) == 0, "VRAM other is 0 when total equals the pools");
+    check(debug_stats_vram_other_mb(500, 200, 300, 100) == 0, "VRAM other clamps a negative result to 0");
+    check(debug_stats_vram_other_mb(-1, 0, 0, 0) == -1, "VRAM other is -1 with a negative total");
+    check(debug_stats_vram_other_mb(0, -1, 0, 0) == -1, "VRAM other is -1 with a negative rt");
+    check(debug_stats_vram_other_mb(0, 0, -1, 0) == -1, "VRAM other is -1 with a negative tex");
+    check(debug_stats_vram_other_mb(0, 0, 0, -1) == -1, "VRAM other is -1 with a negative buf");
+    check(debug_stats_vram_other_mb(INT_MAX, INT_MAX, INT_MAX, INT_MAX) == 0,
+          "VRAM other sums INT_MAX pools without overflow");
+}
+
 static int vram_unknown(const DebugStats* s) {
     return s->vram_rt_count == -1 && s->vram_rt_mb == -1 && s->vram_rt_parked == -1 && s->vram_tex_count == -1 &&
-           s->vram_tex_mb == -1 && s->vram_buf_count == -1 && s->vram_buf_mb == -1 && s->vram_trimmed_mb == -1;
+           s->vram_tex_mb == -1 && s->vram_buf_count == -1 && s->vram_buf_mb == -1 && s->vram_trimmed_mb == -1 &&
+           s->vram_driver_other_mb == -1;
 }
 
 static void test_stats(void) {
@@ -252,6 +265,39 @@ static void test_stats(void) {
     check(s.vram_rt_count == 12 && s.vram_rt_mb == 256 && s.vram_rt_parked == 3 && s.vram_tex_count == 40 &&
               s.vram_tex_mb == 1536 && s.vram_buf_count == 8 && s.vram_buf_mb == 7 && s.vram_trimmed_mb == 2048,
           "NULL VRAM snapshot keeps the last values");
+    check(s.vram_driver_other_mb == -1, "Driver & other is -1 while NVML is pending");
+    /* a heap sample does not move the row before the basis latch */
+    pools.has_heap_used = 1;
+    pools.heap_used_bytes = 2000ull * mb;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, &pools);
+    debug_stats_get(&s);
+    check(s.vram_driver_other_mb == -1, "Driver & other stays -1 while NVML is pending with a heap sample");
+    /* the plat_thread stub returns -1: the basis latches to the VMA heap usage */
+    static const uint8_t fake_uuid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    debug_stats_hardware_demand(fake_uuid);
+    debug_stats_get(&s);
+    check(s.vram_driver_other_mb == 201, "Driver & other is the heap usage less the pools");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    pools.has_heap_used = 0;
+    pools.heap_used_bytes = 2000ull * mb;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, &pools);
+    debug_stats_get(&s);
+    check(s.vram_driver_other_mb == -1, "Driver & other is -1 without a heap sample");
+    pools.has_heap_used = 1;
+    pools.heap_used_bytes = 100ull * mb;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, &pools);
+    debug_stats_get(&s);
+    check(s.vram_driver_other_mb == 0, "Driver & other clamps a negative heap less pools to 0");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL);
+    debug_stats_get(&s);
+    check(s.vram_driver_other_mb == 0 && s.vram_rt_mb == 256 && s.vram_tex_mb == 1536 && s.vram_buf_mb == 7,
+          "NULL snapshot keeps the last Driver & other and pools");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
 }
 
 int main(void) {
@@ -259,6 +305,7 @@ int main(void) {
     test_cpu_percent();
     test_commit_mb();
     test_vram_converters();
+    test_vram_other_mb();
     test_stats();
     puts("debug_stats: ok");
     return 0;

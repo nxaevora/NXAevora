@@ -351,7 +351,7 @@ DetailedMetrics ComputeDetailedMetrics(const md3::Theme& theme, float width, con
                    m.chips_height;
     m.memory_height = m.header_section_height + m.line_large + m.block_gap + m.bar_height + m.list_gap +
                       m.line_medium + m.block_gap + m.line_large + m.block_gap + m.bar_height;
-    m.vram_height = m.header_section_height + m.bar_height + m.block_gap + 5.0f * m.line_medium + 4.0f * m.kv_gap;
+    m.vram_height = m.header_section_height + m.bar_height + m.block_gap + 6.0f * m.line_medium + 5.0f * m.kv_gap;
     m.transfers_height = m.header_section_height + 3.0f * m.line_medium + 2.0f * m.kv_gap;
     m.runtime_height = m.header_section_height + 4.0f * m.line_medium + 3.0f * m.kv_gap;
     m.footer_height = m.line_medium;
@@ -892,11 +892,13 @@ float DrawDetailedVram(ImDrawList* draw, float x, float width, float y, const De
     DrawSegmentedBarAt(ImVec2(x, y), fractions, colors, 1, width, -1.0f, alpha, theme);
     y += m.bar_height + m.block_gap;
     char rt[kValueTextMax], tex[kValueTextMax], buf[kValueTextMax], parked[kValueTextMax], trimmed[kValueTextMax];
+    char other[kValueTextMax];
     FormatPoolValue(rt, sizeof rt, stats.vram_rt_count, stats.vram_rt_mb);
     FormatPoolValue(tex, sizeof tex, stats.vram_tex_count, stats.vram_tex_mb);
     FormatPoolValue(buf, sizeof buf, stats.vram_buf_count, stats.vram_buf_mb);
     FormatDashedInt(parked, sizeof parked, stats.vram_rt_parked, "%d");
     FormatMbSize(trimmed, sizeof trimmed, stats.vram_trimmed_mb);
+    FormatMbSize(other, sizeof other, stats.vram_driver_other_mb);
     DrawKvRow(draw, x, width, y, "Render targets", rt, theme, alpha);
     y += m.line_medium + m.kv_gap;
     DrawKvRow(draw, x, width, y, "Textures", tex, theme, alpha);
@@ -906,6 +908,8 @@ float DrawDetailedVram(ImDrawList* draw, float x, float width, float y, const De
     DrawKvRow(draw, x, width, y, "Parked RTs", parked, theme, alpha);
     y += m.line_medium + m.kv_gap;
     DrawKvRow(draw, x, width, y, "Trimmed total", trimmed, theme, alpha);
+    y += m.line_medium + m.kv_gap;
+    DrawKvRow(draw, x, width, y, "Driver & other", other, theme, alpha);
     return y + m.line_medium;
 }
 
