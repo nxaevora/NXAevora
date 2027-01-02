@@ -784,16 +784,29 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
         asagiri_sync_desc sync;
     } snapshot = {0};
     const char* reason = NULL;
-    /* Option 1C boundary contract: the submission's pinned immutable texture records serve a texture that was
-       finalized or reinitialized after EndRecording. The set holds one ref per record until asagiri_unpin_all runs
-       after asagiri_submission_submit returns. This path takes no objs_lock, so the lock order keeps objs_lock
-       shared released before g_asagiri_in_flight_lock on the live-object path below. */
+    /* Tagged generations name an immutable pinned texture record by native epoch. The tagged path takes no
+       objs_lock and never falls through to the live object table. Untagged generations use the live table only. */
     const NvnPinnedTexture* pinned = NULL;
-    for (uint32_t i = 0; i < pinned_count; i++) {
-        const NvnPinnedTexture* p = pinned_set[i];
-        if (p && p->addr == address && (uint64_t)p->generation == generation) {
-            pinned = p;
-            break;
+    if (generation & NVN_PIN_GEN_BIT) {
+        const uint32_t pin_epoch = (uint32_t)(generation & ~NVN_PIN_GEN_BIT);
+        if (!pin_epoch) {
+            WARN("asagiri: object_find refused object=%llx: tagged generation has epoch 0\n",
+                 (unsigned long long)address);
+            return false;
+        }
+        if (pinned_set) {
+            for (uint32_t i = 0; i < pinned_count; i++) {
+                const NvnPinnedTexture* p = pinned_set[i];
+                if (p && p->addr == address && p->native_epoch == pin_epoch) {
+                    pinned = p;
+                    break;
+                }
+            }
+        }
+        if (!pinned) {
+            WARN("asagiri: object_find refused object=%llx generation=%llu: no pinned record for this epoch\n",
+                 (unsigned long long)address, (unsigned long long)generation);
+            return false;
         }
     }
     if (pinned) {
@@ -3897,11 +3910,13 @@ static const NvnPinnedTexture* asagiri_find_tex_pin(const NvnAsagiriBuffer* meta
 
 static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cache[64], const NvnAsagiriBuffer* meta,
                                          const NvnAsagiriSegSink* sink, uint64_t texture, uint32_t epoch,
-                                         uint32_t* out_gen) {
-    if (!epoch) return 0;
+                                         uint32_t* out_gen, int* used_pin) {
+    if (!objs || !cache || !out_gen || !epoch) return 0;
+    if (used_pin) *used_pin = 0;
     AsagiriTexGenSlot* slot = &cache[((uint32_t)(texture >> 4) * 2654435761u) & 63u];
     if (slot->gen && slot->texture == texture && slot->epoch == epoch) {
         *out_gen = slot->gen;
+        if (used_pin) *used_pin = (slot->gen & NVN_PIN_GEN_BIT) != 0;
         return 1;
     }
     const NvnObj* o = nvn_objtab_find(objs, texture);
@@ -3912,7 +3927,8 @@ static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cach
         /* A texture finalized or reinitialized after EndRecording resolves from the pinned record instead. */
         const NvnPinnedTexture* pin = asagiri_find_tex_pin(meta, sink, texture, epoch);
         if (!pin) return 0;
-        gen = pin->generation;
+        gen = NVN_PIN_GEN_BIT | pin->native_epoch;
+        if (used_pin) *used_pin = 1;
     }
     slot->texture = texture;
     slot->epoch = epoch;
@@ -3970,7 +3986,7 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
             memcpy(&bind, side, sizeof bind);
             if (bind.resolved) {
                 uint32_t gen = 0;
-                if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen)) {
+                if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen, NULL)) {
                     ok = 0;
                     break;
                 }
@@ -3994,7 +4010,8 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
                 memcpy(&bind, side, sizeof bind);
                 if (bind.resolved) {
                     uint32_t gen = 0;
-                    if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen)) break;
+                    if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen, NULL))
+                        break;
                     memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
                 }
             }
@@ -4240,23 +4257,78 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                 const uint64_t check_epoch = nvn_objtab_tex_epoch(objs);
                 for (uint32_t v = 0; v < sink.validate_count; v++) {
                     const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
-                    int ok = 1;
+                    int ok = 1, flat_used_pin = 0;
                     for (uint32_t k = 0; k < flat->tex_check_count; k++) {
                         if (b) ++b->c.checks;
                         uint32_t gen = 0;
+                        int used_pin = 0;
                         if (!asagiri_lookup_tex_gen(objs, cache, flat, &sink, flat->tex_checks[k].texture,
-                                                    flat->tex_checks[k].epoch, &gen)) {
+                                                    flat->tex_checks[k].epoch, &gen, &used_pin)) {
                             ok = 0;
                             break;
                         }
+                        if (used_pin) flat_used_pin = 1;
                     }
                     if (!ok) {
                         fail_root = 0;
                         break;
                     }
-                    __atomic_store_n(&((NvnAsagiriBuffer*)flat)->tex_valid_obj_epoch, check_epoch, __ATOMIC_RELEASE);
+                    /* A flat that resolved through a pin keeps its old stamp and is rewritten below. */
+                    if (!flat_used_pin)
+                        __atomic_store_n(&((NvnAsagiriBuffer*)flat)->tex_valid_obj_epoch, check_epoch,
+                                         __ATOMIC_RELEASE);
                 }
                 pm_unlock_shared(objs_lock);
+                if (fail_root == count) {
+                    uint32_t rewrite_count = 0;
+                    for (uint32_t v = 0; v < sink.validate_count; v++) {
+                        const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
+                        if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) != check_epoch)
+                            rewrite_count++;
+                    }
+                    if (rewrite_count) {
+                        const uint32_t base = scratch.cap;
+                        NvnAsagiriBuffer* grown = NULL;
+                        if (base <= UINT32_MAX - rewrite_count &&
+                            (size_t)(base + rewrite_count) <= SIZE_MAX / sizeof *grown)
+                            grown = realloc(scratch.buffers, (size_t)(base + rewrite_count) * sizeof *grown);
+                        if (!grown) {
+                            WARN("asagiri: out of memory for %u pinned texture rewrites\n", rewrite_count);
+                            fail_root = 0;
+                        } else {
+                            memset(grown + base, 0, (size_t)rewrite_count * sizeof *grown);
+                            buffers = scratch.buffers = grown;
+                            scratch.cap = base + rewrite_count;
+                            uint32_t next = base;
+                            for (uint32_t v = 0; v < sink.validate_count; v++) {
+                                const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
+                                if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) == check_epoch)
+                                    continue;
+                                NvnAsagiriBuffer* copy = &buffers[next];
+                                asagiri_command_list tmp = {.data = flat->data, .length = flat->used};
+                                if (!asagiri_texture_generations_ex(flat, copy, &tmp, &sink)) {
+                                    WARN("asagiri: pinned texture rewrite failed for a validated flat\n");
+                                    fail_root = 0;
+                                    break;
+                                }
+                                int referenced = 0;
+                                for (uint32_t s = 0; s < sink.count; s++) {
+                                    NvnAsagiriWireSeg* seg = &sink.items[s];
+                                    if (seg->pinned != flat) continue;
+                                    seg->pinned = NULL;
+                                    seg->scratch_idx = next;
+                                    referenced = 1;
+                                }
+                                if (!referenced) {
+                                    WARN("asagiri: pinned texture flat has no pinned segment\n");
+                                    fail_root = 0;
+                                    break;
+                                }
+                                next++;
+                            }
+                        }
+                    }
+                }
             }
             for (uint32_t r = 0; fail_root == count && r < count; r++) {
                 if (root_pinned[r] || !buffers[r].has_texture_binds) continue;

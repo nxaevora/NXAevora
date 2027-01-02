@@ -510,6 +510,27 @@ static void test_pinned_texture_records(void) {
     nvn_objtab_free(&t);
 }
 
+static void test_pin_gen_bit_wrap(void) {
+    NvnObjTab t = {0};
+    t.next_generation = 0x7FFFFFFFu;
+    t.next_native_epoch = 0x7FFFFFFFu;
+    NvnObj* o = nvn_objtab_put(&t, 0xE000, NVN_OBJ_TEXTURE, 8);
+    CHECK(o);
+    if (!o) {
+        nvn_objtab_free(&t);
+        return;
+    }
+    CHECK(o->generation == 1u && o->native_epoch == 1u);
+    CHECK((o->generation & NVN_PIN_GEN_BIT) == 0 && (o->native_epoch & NVN_PIN_GEN_BIT) == 0);
+    t.next_generation = 0x7FFFFFFFu;
+    t.next_native_epoch = 0x7FFFFFFFu;
+    CHECK(nvn_objtab_native_reinit(&t, 0xE000, NVN_OBJ_TEXTURE));
+    CHECK(o->generation == 1u && o->native_epoch == 1u);
+    CHECK((o->generation & NVN_PIN_GEN_BIT) == 0 && (o->native_epoch & NVN_PIN_GEN_BIT) == 0);
+    CHECK(t.next_generation == 0x7FFFFFFFu && t.next_native_epoch == 1u);
+    nvn_objtab_free(&t);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
@@ -526,6 +547,7 @@ int main(void) {
     test_native_descriptor_pool_valid();
     test_tex_epoch();
     test_pinned_texture_records();
+    test_pin_gen_bit_wrap();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

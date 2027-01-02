@@ -56,6 +56,10 @@ typedef struct {
     void* data;                /* the host state, zero filled at creation */
 } NvnObj;
 
+/* Tag bit of a wire texture generation that names a pinned record by native epoch. Real object generations and
+   native epochs stay below this bit. */
+#define NVN_PIN_GEN_BIT 0x80000000u
+
 /* An immutable texture descriptor record keyed by (addr, generation, native_epoch). EndRecording pins the record
    for every unique texture bind of a baked list; QueueSubmit keeps one more ref through asagiri_submission_submit.
    The refcount is atomic and release needs no lock, so nvn_oplist_free and W29 drains may decrement it without

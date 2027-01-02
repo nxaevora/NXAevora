@@ -339,10 +339,12 @@ asagiri_result asagiri_destroy(asagiri* instance) {
 
 static int mock_rec_sync_at_submit;
 static void (*mock_submit_hook)(void);
+static const asagiri_submission* mock_hook_submission;
 
 asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
                                          const char** out_reason) {
     mock_submit_calls++;
+    mock_hook_submission = submission;
     if (mock_submit_hook) mock_submit_hook();
     mock_submitted_instance = instance;
     mock_rec_sync_at_submit = mock_vk_rec_sync_calls;
@@ -414,10 +416,13 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
     return mock_submit_result;
 }
 
-static int mock_objs_shared_locks;
+static int mock_objs_shared_locks, mock_objs_exclusive_held, mock_objs_shared_while_exclusive;
 int pm_trylock_shared(PMutex* m) { (void)m; return 0; }
 void pm_lock_shared(PMutex* m) {
-    if (m == nvn_asagiri_objs_lock()) mock_objs_shared_locks++;
+    if (m == nvn_asagiri_objs_lock()) {
+        mock_objs_shared_locks++;
+        if (mock_objs_exclusive_held) mock_objs_shared_while_exclusive++;
+    }
     if (m == &mock_lists_lock) mock_lists_shared_depth++, shared_lock_calls++;
 }
 void pm_unlock_shared(PMutex* m) {
@@ -425,6 +430,7 @@ void pm_unlock_shared(PMutex* m) {
 }
 static int scratch_thread_test;
 void pm_lock(PMutex* m) {
+    if (m == nvn_asagiri_objs_lock()) mock_objs_exclusive_held = 1;
     if (m == &g_texel_drain_lock || (scratch_thread_test && m == &g_asagiri_in_flight_lock)) {
 #ifdef _WIN32
         AcquireSRWLockExclusive(&m->l);
@@ -437,6 +443,7 @@ void pm_lock(PMutex* m) {
 
 static uint64_t ready_on_unlock;
 void pm_unlock(PMutex* m) {
+    if (m == nvn_asagiri_objs_lock()) mock_objs_exclusive_held = 0;
     if (m == &g_texel_drain_lock || (scratch_thread_test && m == &g_asagiri_in_flight_lock)) {
 #ifdef _WIN32
         ReleaseSRWLockExclusive(&m->l);
@@ -461,7 +468,7 @@ static uint8_t mock_split_leaf_data[NVN_ASAGIRI_ZERO_COPY_MIN_BYTES];
 
 int nvn_list_ref(NvnListStore* store, uint64_t handle) {
     CHECK(store == &mock_store && mock_lists_shared_depth == 1 && mock_lists_lock_depth == 0 &&
-          (handle == 1 || handle == 3 || handle == 77));
+          (handle == 1 || handle == 2 || handle == 3 || handle == 77));
     if (saturated && handle == 1) return 0;
     refs++;
     return 1;
@@ -469,7 +476,7 @@ int nvn_list_ref(NvnListStore* store, uint64_t handle) {
 void nvn_list_unref(NvnListStore* store, uint64_t handle) {
     /* GB1: nvn_list_unref MUST only ever run under exclusive lists_lock, never shared! */
     CHECK(store == &mock_store && mock_lists_lock_depth == 1 && mock_lists_shared_depth == 0 &&
-          (handle == 1 || handle == 3 || handle == 77));
+          (handle == 1 || handle == 2 || handle == 3 || handle == 77));
     unrefs++;
 }
 
@@ -2751,6 +2758,20 @@ static void test_wave14_bridge(void) {
 }
 
 /* Option 1C: pinned texture records keep object_find valid across finalize and reinit through one submission. */
+static size_t e2_make_bind_wire(uint8_t* wire, size_t cap, uint64_t texture, uint32_t stored_gen) {
+    memset(wire, 0, cap);
+    const NvnAsagiriEntryHeader hdr = {NVN_OP_BIND_TEXTURE,
+                                       sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture),
+                                       sizeof(NvnOpBindTexture), sizeof(NvnNativeBindTexture)};
+    const NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb},
+                                     .texture = texture,
+                                     .generation = stored_gen,
+                                     .resolved = 1};
+    memcpy(wire, &hdr, sizeof hdr);
+    memcpy(wire + sizeof hdr + sizeof(NvnOpBindTexture), &nb, sizeof nb);
+    return sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture);
+}
+
 static NvnPinnedTexture* e2_pin;
 static uint32_t e2_pin_refs_in_flight;
 static asagiri_object_desc e2_pin_desc;
@@ -2772,7 +2793,8 @@ static void e2_pin_hook(void) {
 }
 
 static void test_e2_pinned_texture_lifetime(void) {
-    static uint8_t wire[8] = {0};
+    static uint8_t wire[sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture)];
+    static uint32_t offset, epoch_stored;
     static NvnAsagiriTexCheck check;
     start_asagiri();
     NvnObjTab* objs = nvn_asagiri_objtab();
@@ -2791,12 +2813,18 @@ static void test_e2_pinned_texture_lifetime(void) {
     NvnPinnedTexture* pin1 = nvn_pinned_texture_new(&snapshot, 0x51000u, gen, epoch);
     e2_pin = pin1;
     CHECK(pin1 && pin1->refs == 1u);
+    offset = (uint32_t)e2_make_bind_wire(wire, sizeof wire, 0x51000u, gen);
+    epoch_stored = epoch;
     check = (NvnAsagiriTexCheck){.texture = 0x51000u, .epoch = epoch};
     flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
                           .asagiri_flat = (NvnAsagiriBuffer){.data = wire,
                                                              .used = sizeof wire,
                                                              .cap = sizeof wire,
                                                              .ops = 1,
+                                                             .tex_bind_offsets = &offset,
+                                                             .tex_bind_count = 1,
+                                                             .tex_bind_cap = 1,
+                                                             .tex_bind_epochs = &epoch_stored,
                                                              .tex_checks = &check,
                                                              .tex_check_count = 1,
                                                              .tex_check_cap = 1,
@@ -2810,7 +2838,7 @@ static void test_e2_pinned_texture_lifetime(void) {
     mock_baked_pin_test = 1;
     mock_submit_result = ASAGIRI_RESULT_OK;
     e2_find_addr = 0x51000u;
-    e2_find_gen = gen;
+    e2_find_gen = NVN_PIN_GEN_BIT | epoch;
     e2_find_second_wanted = 0;
     e2_pin_refs_in_flight = 0;
     mock_submit_hook = e2_pin_hook;
@@ -2820,6 +2848,7 @@ static void test_e2_pinned_texture_lifetime(void) {
     mock_submit_hook = NULL;
     CHECK(refs == 1 && unrefs == 1);
     CHECK(e2_pin_found == 1 && e2_pin_refs_in_flight == 2u);
+    CHECK(flat[0].asagiri_flat.tex_valid_obj_epoch == e0);
     const asagiri_texture_desc* found = e2_pin_desc.data;
     CHECK(found && found->address == snapshot.address && found->flags == snapshot.builder.flags &&
           found->width == snapshot.layout.width);
@@ -2839,6 +2868,8 @@ static void test_e2_pinned_texture_lifetime(void) {
     const uint32_t gen2 = live2->generation, epoch2 = live2->native_epoch;
     NvnPinnedTexture* pin2 = nvn_pinned_texture_new(&snapshot2, 0x52000u, gen2, epoch2);
     CHECK(pin2 && pin2->refs == 1u);
+    offset = (uint32_t)e2_make_bind_wire(wire, sizeof wire, 0x52000u, gen2);
+    epoch_stored = epoch2;
     check = (NvnAsagiriTexCheck){.texture = 0x52000u, .epoch = epoch2};
     flat[0].asagiri_flat.tex_checks = &check;
     flat[0].asagiri_flat.tex_pins = &pin2;
@@ -2852,7 +2883,7 @@ static void test_e2_pinned_texture_lifetime(void) {
     const uint32_t gen3 = replaced->generation;
     e2_pin = pin2;
     e2_find_addr = 0x52000u;
-    e2_find_gen = gen2;
+    e2_find_gen = NVN_PIN_GEN_BIT | epoch2;
     e2_find_second_wanted = 1;
     e2_find_second_addr = 0x52000u;
     e2_find_second_gen = gen3;
@@ -2899,6 +2930,302 @@ static void test_e2_pinned_texture_lifetime(void) {
     CHECK(pin1->refs == 1u && pin2->refs == 1u);
     nvn_pinned_texture_release(pin1);
     nvn_pinned_texture_release(pin2);
+    nvn_asagiri_shutdown();
+}
+
+static NvnPinnedTexture* e2_r_pin1, *e2_r_pin2;
+static uint32_t e2_r_refs1, e2_r_refs2, e2_r_wire_gen1, e2_r_wire_gen2, e2_r_bind_off;
+static uint64_t e2_r_addr;
+static int e2_r_found1, e2_r_found2;
+static asagiri_object_desc e2_r_desc1, e2_r_desc2;
+
+static void e2_reinit_hook(void) {
+    e2_r_refs1 = e2_r_pin1 ? e2_r_pin1->refs : 0u;
+    e2_r_refs2 = e2_r_pin2 ? e2_r_pin2->refs : 0u;
+    e2_r_wire_gen1 = e2_r_wire_gen2 = 0;
+    const asagiri_submission* sub = mock_hook_submission;
+    if (sub && sub->command_lists && sub->command_list_count >= 2) {
+        NvnNativeBindTexture b1, b2;
+        memcpy(&b1, (const uint8_t*)sub->command_lists[0].data + e2_r_bind_off, sizeof b1);
+        memcpy(&b2, (const uint8_t*)sub->command_lists[1].data + e2_r_bind_off, sizeof b2);
+        e2_r_wire_gen1 = b1.generation;
+        e2_r_wire_gen2 = b2.generation;
+    }
+    memset(&e2_r_desc1, 0, sizeof e2_r_desc1);
+    memset(&e2_r_desc2, 0, sizeof e2_r_desc2);
+    e2_r_found1 = mock_info.callbacks.object_find(NULL, e2_r_addr, e2_r_wire_gen1, &e2_r_desc1) ? 1 : 0;
+    e2_r_found2 = mock_info.callbacks.object_find(NULL, e2_r_addr, e2_r_wire_gen2, &e2_r_desc2) ? 1 : 0;
+}
+
+static void test_e2_inplace_reinit_pinned_wire(void) {
+    static uint8_t wire1[sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture)];
+    static uint8_t wire2[sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture)];
+    static uint32_t off1, off2, ep1, ep2;
+    static NvnAsagiriTexCheck chk1, chk2;
+    static NvnPinnedTexture* pins1[1];
+    static NvnPinnedTexture* pins2[1];
+    start_asagiri();
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    CHECK(objs != NULL);
+    const uint64_t addr = 0x53000u;
+    NvnObj* live = nvn_objtab_put(objs, addr, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(live && live->data);
+    if (!live || !live->data) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    NvnTexture* tex = (NvnTexture*)live->data;
+    tex->address = 0x21000000ull;
+    tex->builder.flags = 0x4444u;
+    tex->layout.width = 200u;
+    const uint64_t e0 = nvn_objtab_tex_epoch(objs);
+    const NvnTexture snap1 = *tex;
+    const uint32_t gen = live->generation, epoch1 = live->native_epoch;
+    NvnPinnedTexture* pin1 = nvn_pinned_texture_new(&snap1, addr, gen, epoch1);
+    CHECK(pin1 && pin1->refs == 1u);
+    pins1[0] = pin1;
+    off1 = (uint32_t)e2_make_bind_wire(wire1, sizeof wire1, addr, gen);
+    ep1 = epoch1;
+    chk1 = (NvnAsagiriTexCheck){.texture = addr, .epoch = epoch1};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire1,
+                                                             .used = sizeof wire1,
+                                                             .cap = sizeof wire1,
+                                                             .ops = 1,
+                                                             .tex_bind_offsets = &off1,
+                                                             .tex_bind_count = 1,
+                                                             .tex_bind_cap = 1,
+                                                             .tex_bind_epochs = &ep1,
+                                                             .tex_checks = &chk1,
+                                                             .tex_check_count = 1,
+                                                             .tex_check_cap = 1,
+                                                             .tex_pins = pins1,
+                                                             .tex_pin_count = 1,
+                                                             .tex_pin_cap = 1,
+                                                             .tex_valid_obj_epoch = e0,
+                                                             .has_texture_binds = 1,
+                                                             .tex_gens_baked = 1}};
+    CHECK(nvn_objtab_native_reinit(objs, addr, NVN_OBJ_TEXTURE) == 1);
+    NvnObj* live2 = nvn_objtab_find(objs, addr);
+    CHECK(live2 && live2->generation == gen);
+    if (!live2) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    const uint32_t epoch2 = live2->native_epoch;
+    CHECK(epoch2 != epoch1);
+    NvnTexture* tex2 = (NvnTexture*)live2->data;
+    tex2->layout.width = 300u;
+    const NvnTexture snap2 = *tex2;
+    NvnPinnedTexture* pin2 = nvn_pinned_texture_new(&snap2, addr, gen, epoch2);
+    CHECK(pin2 && pin2->refs == 1u);
+    pins2[0] = pin2;
+    off2 = (uint32_t)e2_make_bind_wire(wire2, sizeof wire2, addr, gen);
+    ep2 = epoch2;
+    chk2 = (NvnAsagiriTexCheck){.texture = addr, .epoch = epoch2};
+    const uint64_t e2 = nvn_objtab_tex_epoch(objs);
+    flat[1] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire2,
+                                                             .used = sizeof wire2,
+                                                             .cap = sizeof wire2,
+                                                             .ops = 1,
+                                                             .tex_bind_offsets = &off2,
+                                                             .tex_bind_count = 1,
+                                                             .tex_bind_cap = 1,
+                                                             .tex_bind_epochs = &ep2,
+                                                             .tex_checks = &chk2,
+                                                             .tex_check_count = 1,
+                                                             .tex_check_cap = 1,
+                                                             .tex_pins = pins2,
+                                                             .tex_pin_count = 1,
+                                                             .tex_pin_cap = 1,
+                                                             .tex_valid_obj_epoch = e2,
+                                                             .has_texture_binds = 1,
+                                                             .tex_gens_baked = 1}};
+    mock_baked_pin_test = 1;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    e2_r_pin1 = pin1;
+    e2_r_pin2 = pin2;
+    e2_r_addr = addr;
+    e2_r_bind_off = off1;
+    e2_r_refs1 = e2_r_refs2 = e2_r_wire_gen1 = e2_r_wire_gen2 = 0;
+    e2_r_found1 = e2_r_found2 = 0;
+    mock_submit_hook = e2_reinit_hook;
+    refs = unrefs = 0;
+    const uint64_t handles[2] = {1, 2};
+    CHECK(nvn_asagiri_submit_frame(handles, 2, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 2 && unrefs == 2);
+    CHECK(e2_r_wire_gen1 == (NVN_PIN_GEN_BIT | epoch1));
+    CHECK(e2_r_wire_gen2 == gen);
+    CHECK(e2_r_refs1 == 2u && e2_r_refs2 == 2u);
+    CHECK(e2_r_found1 == 1 && e2_r_found2 == 1);
+    const asagiri_texture_desc* d1 = e2_r_desc1.data;
+    const asagiri_texture_desc* d2 = e2_r_desc2.data;
+    CHECK(d1 && d1->width == 200u && d1->flags == snap1.builder.flags && d1->address == snap1.address);
+    CHECK(d2 && d2->width == 300u && d2->flags == snap2.builder.flags && d2->address == snap2.address);
+    CHECK(flat[0].asagiri_flat.tex_valid_obj_epoch == e0);
+    CHECK(flat[1].asagiri_flat.tex_valid_obj_epoch == e2);
+    CHECK(pin1->refs == 1u && pin2->refs == 1u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    mock_baked_pin_test = 0;
+    flat[0] = (NvnOpList){0};
+    flat[1] = (NvnOpList){0};
+    nvn_pinned_texture_release(pin1);
+    nvn_pinned_texture_release(pin2);
+    nvn_asagiri_shutdown();
+}
+
+static uint64_t e2_nf_addr, e2_nf_gen;
+static uint32_t e2_nf_epoch, e2_nf_live_width;
+static int e2_nf_tagged_live, e2_nf_tagged_missing, e2_nf_live_found;
+
+static void e2_nf_hook(void) {
+    asagiri_object_desc tagged = {0}, missing = {0}, live = {0};
+    e2_nf_tagged_live =
+        mock_info.callbacks.object_find(NULL, e2_nf_addr, (uint64_t)(NVN_PIN_GEN_BIT | e2_nf_epoch), &tagged) ? 1 : 0;
+    e2_nf_tagged_missing =
+        mock_info.callbacks.object_find(NULL, e2_nf_addr, (uint64_t)(NVN_PIN_GEN_BIT | (e2_nf_epoch + 1u)), &missing)
+            ? 1
+            : 0;
+    e2_nf_live_found = mock_info.callbacks.object_find(NULL, e2_nf_addr, e2_nf_gen, &live) ? 1 : 0;
+    const asagiri_texture_desc* d = live.data;
+    e2_nf_live_width = (e2_nf_live_found && d) ? d->width : 0u;
+}
+
+static void test_e2_tagged_no_live_fallthrough(void) {
+    static uint8_t wire[8] = {0};
+    start_asagiri();
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    CHECK(objs != NULL);
+    NvnObj* live = nvn_objtab_put(objs, 0x54000u, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(live && live->data);
+    if (!live || !live->data) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    NvnTexture* tex = (NvnTexture*)live->data;
+    tex->layout.width = 111u;
+    e2_nf_addr = 0x54000u;
+    e2_nf_gen = live->generation;
+    e2_nf_epoch = live->native_epoch;
+    memset(flat, 0, sizeof flat);
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire,
+                                                             .used = sizeof wire,
+                                                             .cap = sizeof wire,
+                                                             .ops = 1}};
+    mock_baked_pin_test = 1;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    e2_nf_tagged_live = e2_nf_tagged_missing = e2_nf_live_found = 0;
+    e2_nf_live_width = 0;
+    mock_submit_hook = e2_nf_hook;
+    refs = unrefs = 0;
+    const uint64_t h = 1;
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(e2_nf_tagged_live == 0 && e2_nf_tagged_missing == 0);
+    CHECK(e2_nf_live_found == 1 && e2_nf_live_width == 111u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    mock_baked_pin_test = 0;
+    flat[0] = (NvnOpList){0};
+    nvn_asagiri_shutdown();
+}
+
+static NvnPinnedTexture* e2_lk_pin;
+static uint64_t e2_lk_addr;
+static uint32_t e2_lk_epoch, e2_lk_refs_in_flight, e2_lk_width;
+static int e2_lk_found, e2_lk_shared_attempts;
+
+static void e2_lk_hook(void) {
+    PMutex* lock = nvn_asagiri_objs_lock();
+    asagiri_object_desc desc = {0};
+    e2_lk_refs_in_flight = e2_lk_pin ? e2_lk_pin->refs : 0u;
+    pm_lock(lock);
+    const int before = mock_objs_shared_while_exclusive;
+    e2_lk_found =
+        mock_info.callbacks.object_find(NULL, e2_lk_addr, (uint64_t)(NVN_PIN_GEN_BIT | e2_lk_epoch), &desc) ? 1 : 0;
+    e2_lk_shared_attempts = mock_objs_shared_while_exclusive - before;
+    pm_unlock(lock);
+    const asagiri_texture_desc* d = desc.data;
+    e2_lk_width = (e2_lk_found && d) ? d->width : 0u;
+}
+
+static void test_e2_pinned_lock_order_and_unpin(void) {
+    static uint8_t wire[sizeof(NvnAsagiriEntryHeader) + sizeof(NvnOpBindTexture) + sizeof(NvnNativeBindTexture)];
+    static uint32_t offset, epoch_stored;
+    static NvnAsagiriTexCheck check;
+    static NvnPinnedTexture* pins[1];
+    start_asagiri();
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    CHECK(objs != NULL);
+    const uint64_t addr = 0x55000u;
+    NvnObj* live = nvn_objtab_put(objs, addr, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(live && live->data);
+    if (!live || !live->data) {
+        nvn_asagiri_shutdown();
+        return;
+    }
+    NvnTexture* tex = (NvnTexture*)live->data;
+    tex->address = 0x22000000ull;
+    tex->builder.flags = 0x5555u;
+    tex->layout.width = 220u;
+    const uint64_t e0 = nvn_objtab_tex_epoch(objs);
+    const NvnTexture snap = *tex;
+    const uint32_t gen = live->generation, epoch = live->native_epoch;
+    NvnPinnedTexture* pin = nvn_pinned_texture_new(&snap, addr, gen, epoch);
+    CHECK(pin && pin->refs == 1u);
+    pins[0] = pin;
+    offset = (uint32_t)e2_make_bind_wire(wire, sizeof wire, addr, gen);
+    epoch_stored = epoch;
+    check = (NvnAsagiriTexCheck){.texture = addr, .epoch = epoch};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire,
+                                                             .used = sizeof wire,
+                                                             .cap = sizeof wire,
+                                                             .ops = 1,
+                                                             .tex_bind_offsets = &offset,
+                                                             .tex_bind_count = 1,
+                                                             .tex_bind_cap = 1,
+                                                             .tex_bind_epochs = &epoch_stored,
+                                                             .tex_checks = &check,
+                                                             .tex_check_count = 1,
+                                                             .tex_check_cap = 1,
+                                                             .tex_pins = pins,
+                                                             .tex_pin_count = 1,
+                                                             .tex_pin_cap = 1,
+                                                             .tex_valid_obj_epoch = e0,
+                                                             .has_texture_binds = 1,
+                                                             .tex_gens_baked = 1}};
+    CHECK(nvn_objtab_native_finalize(objs, addr, NVN_OBJ_TEXTURE) == 1);
+    mock_baked_pin_test = 1;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_objs_shared_while_exclusive = 0;
+    e2_lk_pin = pin;
+    e2_lk_addr = addr;
+    e2_lk_epoch = epoch;
+    e2_lk_found = 0;
+    e2_lk_refs_in_flight = 0;
+    e2_lk_shared_attempts = -1;
+    e2_lk_width = 0;
+    mock_submit_hook = e2_lk_hook;
+    refs = unrefs = 0;
+    const uint64_t h = 1;
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(e2_lk_found == 1 && e2_lk_width == 220u);
+    CHECK(e2_lk_refs_in_flight == 2u);
+    CHECK(e2_lk_shared_attempts == 0 && mock_objs_shared_while_exclusive == 0);
+    CHECK(pin->refs == 1u);
+    asagiri_object_desc after = {0};
+    CHECK(mock_info.callbacks.object_find(NULL, addr, (uint64_t)(NVN_PIN_GEN_BIT | epoch), &after) == 0);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+    mock_baked_pin_test = 0;
+    flat[0] = (NvnOpList){0};
+    e2_lk_pin = NULL;
+    nvn_pinned_texture_release(pin);
     nvn_asagiri_shutdown();
 }
 
@@ -3419,6 +3746,9 @@ int main(void) {
     test_wave12_bridge();
     test_wave14_bridge();
     test_e2_pinned_texture_lifetime();
+    test_e2_inplace_reinit_pinned_wire();
+    test_e2_tagged_no_live_fallthrough();
+    test_e2_pinned_lock_order_and_unpin();
     start_asagiri();
     test_present();
     test_5090_tex_watch(0);

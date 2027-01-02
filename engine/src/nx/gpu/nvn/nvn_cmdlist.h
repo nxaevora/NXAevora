@@ -831,8 +831,9 @@ typedef struct {
     NvnAsagiriValidateItem* validate_items;
     NvnAsagiriValidateItem* stack_validate_items; /* caller-owned inline backing array; never freed by sink */
     uint32_t validate_count, validate_cap;
-    /* Retained pinned texture records of every baked flat this submission references. asagiri_cb_object_find
-       resolves by (addr, generation) from this set; asagiri_unpin_all releases it after submit returns. */
+    /* Retained pinned texture records of every baked flat this submission references. Pinned records match in
+       asagiri_cb_object_find by tagged generation (NVN_PIN_GEN_BIT | native epoch); untagged generations resolve
+       via the live table only, never this set. asagiri_unpin_all releases it after submit returns. */
     NvnPinnedTexture** tex_pins;
     uint32_t tex_pin_count, tex_pin_cap;
 } NvnAsagiriSegSink;
