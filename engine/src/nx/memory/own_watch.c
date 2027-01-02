@@ -51,9 +51,14 @@ enum {
     LIVE_SUBLINE_SHIFT = 6,
     LIVE_SUBLINE_SLOTS = 65536,
     LIVE_SUBLINE_MASK = LIVE_SUBLINE_SLOTS - 1,
+    LIVE_SUBLINE_PRECISE_SHIFT = 5,
+    LIVE_SUBLINE_PRECISE_SLOTS = 262144,
+    LIVE_SUBLINE_PRECISE_MASK = LIVE_SUBLINE_PRECISE_SLOTS - 1,
     LIVE_SUBLINE_MAX_SPAN = 4096,
     LIVE_HUGE_SLOTS = 65536,
     LIVE_HUGE_MASK = LIVE_HUGE_SLOTS - 1,
+    LIVE_HUGE_PRECISE_SLOTS = 262144,
+    LIVE_HUGE_PRECISE_MASK = LIVE_HUGE_PRECISE_SLOTS - 1,
     LIVE_PAGE_BUCKETS = 4096,
     LIVE_PAGE_MASK = LIVE_PAGE_BUCKETS - 1,
     LIVE_MULTI_SLOTS = 16384,
@@ -82,6 +87,7 @@ typedef struct {
 int g_own_watch_any;
 int g_w27_watch_fast;
 int g_w28_watch_single_tier;
+int g_w29_watch_precise;
 static int g_own_watch_landing_full;
 /* Writers hold ranges. Replacements publish the new coverage before removing the old.
    Mark removals and rebuilds odd so readers cannot combine misses from different tiers. */
@@ -93,8 +99,8 @@ static void filter_seq_step(void) {
 static u32 live_region[LIVE_REGION_SLOTS];
 static u32 live_large_region[LIVE_REGION_SLOTS];
 static u32 live_line[LIVE_LINE_SLOTS];
-static u32 live_subline[LIVE_SUBLINE_SLOTS];
-static u32 live_huge_region[LIVE_HUGE_SLOTS];
+static u32 live_subline[LIVE_SUBLINE_PRECISE_SLOTS];
+static u32 live_huge_region[LIVE_HUGE_PRECISE_SLOTS];
 typedef struct {
     Watch *head, *tail;
     size_t count;
@@ -279,48 +285,56 @@ static void live_line_add(u64 lo, u64 hi, u32 delta) {
     }
 }
 
-static void live_subline_add(u64 lo, u64 hi, u32 delta) {
+static inline size_t live_subline_precise_slot(u64 line) {
+    return (size_t)(((line * UINT64_C(0x9e3779b97f4a7c15)) >> 46) & LIVE_SUBLINE_PRECISE_MASK);
+}
+
+static void live_subline_add(u64 lo, u64 hi, u32 delta, int precise) {
     if (lo >= hi) return;
-    const u64 l0 = lo >> LIVE_SUBLINE_SHIFT;
-    const u64 l1 = (hi - 1u) >> LIVE_SUBLINE_SHIFT;
-    if (l1 - l0 >= LIVE_SUBLINE_SLOTS) {
-        for (size_t i = 0; i < LIVE_SUBLINE_SLOTS; i++) {
+    const unsigned shift = precise ? LIVE_SUBLINE_PRECISE_SHIFT : LIVE_SUBLINE_SHIFT;
+    const size_t slots = precise ? LIVE_SUBLINE_PRECISE_SLOTS : LIVE_SUBLINE_SLOTS;
+    const u64 l0 = lo >> shift;
+    const u64 l1 = (hi - 1u) >> shift;
+    if (l1 - l0 >= slots) {
+        for (size_t i = 0; i < slots; i++) {
             const u32 cur = __atomic_load_n(&live_subline[i], __ATOMIC_RELAXED);
             __atomic_store_n(&live_subline[i], cur + delta, __ATOMIC_RELEASE);
         }
         return;
     }
     for (u64 l = l0; l <= l1; l++) {
-        const size_t idx = (size_t)(l & LIVE_SUBLINE_MASK);
+        const size_t idx = precise ? live_subline_precise_slot(l) : (size_t)(l & LIVE_SUBLINE_MASK);
         const u32 cur = __atomic_load_n(&live_subline[idx], __ATOMIC_RELAXED);
         __atomic_store_n(&live_subline[idx], cur + delta, __ATOMIC_RELEASE);
     }
 }
 
-static void live_huge_region_add(u64 lo, u64 hi, u32 delta) {
+static void live_huge_region_add(u64 lo, u64 hi, u32 delta, int precise) {
     if (lo >= hi) return;
+    const size_t slots = precise ? LIVE_HUGE_PRECISE_SLOTS : LIVE_HUGE_SLOTS;
+    const size_t mask = precise ? LIVE_HUGE_PRECISE_MASK : LIVE_HUGE_MASK;
     const u64 r0 = lo >> LIVE_REGION_SHIFT;
     const u64 r1 = (hi - 1u) >> LIVE_REGION_SHIFT;
-    if (r1 - r0 >= LIVE_HUGE_SLOTS) {
-        for (size_t r = 0; r < LIVE_HUGE_SLOTS; r++) {
+    if (r1 - r0 >= slots) {
+        for (size_t r = 0; r < slots; r++) {
             const u32 cur = __atomic_load_n(&live_huge_region[r], __ATOMIC_RELAXED);
             __atomic_store_n(&live_huge_region[r], cur + delta, __ATOMIC_RELEASE);
         }
         return;
     }
     for (u64 r = r0; r <= r1; r++) {
-        const size_t idx = (size_t)(r & LIVE_HUGE_MASK);
+        const size_t idx = (size_t)(r & mask);
         const u32 cur = __atomic_load_n(&live_huge_region[idx], __ATOMIC_RELAXED);
         __atomic_store_n(&live_huge_region[idx], cur + delta, __ATOMIC_RELEASE);
     }
 }
 
-static void live_w27_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
+static void live_w27_filter_add(u64 lo, u64 hi, u32 delta, int is_landing, int precise) {
     if (lo >= hi) return;
     if (is_landing || (hi - lo) > LIVE_SUBLINE_MAX_SPAN)
-        live_huge_region_add(lo, hi, delta);
+        live_huge_region_add(lo, hi, delta, precise);
     else
-        live_subline_add(lo, hi, delta);
+        live_subline_add(lo, hi, delta, precise);
 }
 
 /* Unified filter update across all link, unlink, trim, extend and landing transitions.
@@ -330,8 +344,9 @@ static void live_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
     if (lo >= hi) return;
     const int w27 = __atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED);
     const int single = w27 && __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_RELAXED);
+    const int precise = w27 && __atomic_load_n(&g_w29_watch_precise, __ATOMIC_RELAXED);
     if (delta == 1u) {
-        if (w27) live_w27_filter_add(lo, hi, delta, is_landing);
+        if (w27) live_w27_filter_add(lo, hi, delta, is_landing, precise);
         if (!single) {
             if (is_landing || (hi - lo) > LIVE_LINE_MAX_SPAN)
                 live_region_table_add(live_large_region, lo, hi, delta);
@@ -347,7 +362,7 @@ static void live_filter_add(u64 lo, u64 hi, u32 delta, int is_landing) {
             else
                 live_line_add(lo, hi, delta);
         }
-        if (w27) live_w27_filter_add(lo, hi, delta, is_landing);
+        if (w27) live_w27_filter_add(lo, hi, delta, is_landing, precise);
         live_region_table_add(live_region, lo, hi, delta);
         filter_seq_step();
     }
@@ -367,13 +382,15 @@ static int live_region_any(u64 lo, u64 hi) { return live_region_table_any(live_r
 
 static int live_large_region_any(u64 lo, u64 hi) { return live_region_table_any(live_large_region, lo, hi); }
 
-static int live_huge_region_any(u64 lo, u64 hi) {
+static int live_huge_region_any(u64 lo, u64 hi, int precise) {
     if (lo >= hi) return 0;
+    const size_t slots = precise ? LIVE_HUGE_PRECISE_SLOTS : LIVE_HUGE_SLOTS;
+    const size_t mask = precise ? LIVE_HUGE_PRECISE_MASK : LIVE_HUGE_MASK;
     const u64 r0 = lo >> LIVE_REGION_SHIFT;
     const u64 r1 = (hi - 1u) >> LIVE_REGION_SHIFT;
-    if (r1 - r0 >= LIVE_HUGE_SLOTS) return 1;
+    if (r1 - r0 >= slots) return 1;
     for (u64 r = r0; r <= r1; r++)
-        if (__atomic_load_n(&live_huge_region[r & LIVE_HUGE_MASK], __ATOMIC_ACQUIRE)) return 1;
+        if (__atomic_load_n(&live_huge_region[r & mask], __ATOMIC_ACQUIRE)) return 1;
     return 0;
 }
 
@@ -386,32 +403,47 @@ static int live_line_any(u64 lo, u64 hi) {
     return 0;
 }
 
-static int live_subline_any(u64 lo, u64 hi) {
+static int live_subline_any(u64 lo, u64 hi, int precise) {
     if (lo >= hi) return 0;
-    const u64 l0 = lo >> LIVE_SUBLINE_SHIFT;
-    const u64 l1 = (hi - 1u) >> LIVE_SUBLINE_SHIFT;
-    if (l1 - l0 >= LIVE_SUBLINE_SLOTS) return 1;
-    for (u64 l = l0; l <= l1; l++)
-        if (__atomic_load_n(&live_subline[l & LIVE_SUBLINE_MASK], __ATOMIC_ACQUIRE)) return 1;
+    const unsigned shift = precise ? LIVE_SUBLINE_PRECISE_SHIFT : LIVE_SUBLINE_SHIFT;
+    const size_t slots = precise ? LIVE_SUBLINE_PRECISE_SLOTS : LIVE_SUBLINE_SLOTS;
+    const u64 l0 = lo >> shift;
+    const u64 l1 = (hi - 1u) >> shift;
+    if (l1 - l0 >= slots) return 1;
+    for (u64 l = l0; l <= l1; l++) {
+        const size_t idx = precise ? live_subline_precise_slot(l) : (size_t)(l & LIVE_SUBLINE_MASK);
+        if (__atomic_load_n(&live_subline[idx], __ATOMIC_ACQUIRE)) return 1;
+    }
     return 0;
 }
 
 /* A reader that observes a removal via an acquire load also sees its sequence change.
    Fall back to ranges rather than retrying when a writer crosses the snapshot. */
-static int watch_fast_miss(u64 lo, u64 hi, u64 size, int w27_fast, int single_tier) {
+static int watch_fast_miss(u64 lo, u64 hi, u64 size, int w27_fast, int single_tier, int precise) {
     if (size >= (UINT64_C(1) << 30)) return 0;
     const u64 seq = __atomic_load_n(&filter_seq, __ATOMIC_ACQUIRE);
     if (seq & 1u) return 0;
     if (live_region_any(lo, hi)) {
         if (w27_fast != __atomic_load_n(&g_w27_watch_fast, __ATOMIC_ACQUIRE)) return 0;
         if (w27_fast && single_tier != __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE)) return 0;
+        if (w27_fast && precise != __atomic_load_n(&g_w29_watch_precise, __ATOMIC_ACQUIRE)) return 0;
         const int middle_miss = !single_tier && size <= LIVE_LINE_MAX_SPAN &&
                                 !live_line_any(lo, hi) && !live_large_region_any(lo, hi);
         if (!middle_miss && (!w27_fast || size > LIVE_SUBLINE_MAX_SPAN ||
-                             live_subline_any(lo, hi) || live_huge_region_any(lo, hi))) return 0;
+                             live_subline_any(lo, hi, precise) || live_huge_region_any(lo, hi, precise)))
+            return 0;
     }
     return !__atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE) &&
            seq == __atomic_load_n(&filter_seq, __ATOMIC_ACQUIRE);
+}
+
+static void live_w27_filter_rebuild_locked(int precise) {
+    for (size_t i = 0; i < LIVE_SUBLINE_PRECISE_SLOTS; i++) __atomic_store_n(&live_subline[i], 0u, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < LIVE_HUGE_PRECISE_SLOTS; i++) __atomic_store_n(&live_huge_region[i], 0u, __ATOMIC_RELEASE);
+    for (const Watch* w = live.head; w; w = w->next) live_w27_filter_add(w->cpu, w->end, 1u, 0, precise);
+    for (int i = 0; i < LANDING_SLOTS_MAX; i++)
+        if (landing_slots[i].active && !landing_slots[i].is_wide)
+            live_w27_filter_add(landing_slots[i].lo, landing_slots[i].hi, 1u, 1, precise);
 }
 
 static void live_middle_filter_rebuild_locked(void) {
@@ -433,12 +465,8 @@ void own_watch_w27_fast_set(int on) {
     const int cur = __atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED);
     filter_seq_step();
     if (want && !cur) {
-        for (size_t i = 0; i < LIVE_SUBLINE_SLOTS; i++) __atomic_store_n(&live_subline[i], 0u, __ATOMIC_RELEASE);
-        for (size_t i = 0; i < LIVE_HUGE_SLOTS; i++) __atomic_store_n(&live_huge_region[i], 0u, __ATOMIC_RELEASE);
-        for (const Watch* w = live.head; w; w = w->next) live_w27_filter_add(w->cpu, w->end, 1u, 0);
-        for (int i = 0; i < LANDING_SLOTS_MAX; i++)
-            if (landing_slots[i].active && !landing_slots[i].is_wide)
-                live_w27_filter_add(landing_slots[i].lo, landing_slots[i].hi, 1u, 1);
+        const int precise = __atomic_load_n(&g_w29_watch_precise, __ATOMIC_RELAXED);
+        live_w27_filter_rebuild_locked(precise);
         __atomic_store_n(&g_w27_watch_fast, 1, __ATOMIC_RELEASE);
     } else if (!want && cur) {
         if (__atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_RELAXED)) live_middle_filter_rebuild_locked();
@@ -458,6 +486,19 @@ void own_watch_w28_single_tier_set(int on) {
     } else if (!want && cur) {
         if (__atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED)) live_middle_filter_rebuild_locked();
         __atomic_store_n(&g_w28_watch_single_tier, 0, __ATOMIC_RELEASE);
+    }
+    filter_seq_step();
+    pm_unlock(&ranges);
+}
+
+void own_watch_w29_precise_set(int on) {
+    const int want = on ? 1 : 0;
+    pm_lock(&ranges);
+    const int cur = __atomic_load_n(&g_w29_watch_precise, __ATOMIC_RELAXED);
+    filter_seq_step();
+    if (want != cur) {
+        if (__atomic_load_n(&g_w27_watch_fast, __ATOMIC_RELAXED)) live_w27_filter_rebuild_locked(want);
+        __atomic_store_n(&g_w29_watch_precise, want, __ATOMIC_RELEASE);
     }
     filter_seq_step();
     pm_unlock(&ranges);
@@ -1051,7 +1092,8 @@ int own_watch_overlaps(u64 cpu, u64 size) {
     if (!__atomic_load_n(&g_own_watch_any, __ATOMIC_ACQUIRE)) return 0;
     const int w27_fast = __atomic_load_n(&g_w27_watch_fast, __ATOMIC_ACQUIRE);
     const int single = w27_fast && __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE);
-    if (w27_fast && watch_fast_miss(cpu, cpu + size, size, 1, single))
+    const int precise = w27_fast && __atomic_load_n(&g_w29_watch_precise, __ATOMIC_ACQUIRE);
+    if (w27_fast && watch_fast_miss(cpu, cpu + size, size, 1, single, precise))
         return 0;
     pm_lock(&ranges);
     const int hit = landing_overlaps_locked(cpu, cpu + size) || live_overlaps_locked(cpu, cpu + size);
@@ -1306,7 +1348,8 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
     const u64 end = cpu + size;
     const int w27_fast = __atomic_load_n(&g_w27_watch_fast, __ATOMIC_ACQUIRE);
     const int single = w27_fast && __atomic_load_n(&g_w28_watch_single_tier, __ATOMIC_ACQUIRE);
-    if (watch_fast_miss(cpu, end, size, w27_fast, single)) return 0;
+    const int precise = w27_fast && __atomic_load_n(&g_w29_watch_precise, __ATOMIC_ACQUIRE);
+    if (watch_fast_miss(cpu, end, size, w27_fast, single, precise)) return 0;
     const u64 t0 = prof ? watch_mono_ns() : 0;
     pm_lock(&ranges);
     const u64 tl_end = prof ? watch_mono_ns() : 0;
@@ -1323,7 +1366,7 @@ int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, voi
             __atomic_fetch_add(&g_watch_prof_fp, 1, __ATOMIC_RELAXED);
             if (size > max_span)
                 __atomic_fetch_add(&g_watch_prof_fp_wide_read, 1, __ATOMIC_RELAXED);
-            else if ((w27_fast ? live_huge_region_any(cpu, end) : live_large_region_any(cpu, end)) ||
+            else if ((w27_fast ? live_huge_region_any(cpu, end, precise) : live_large_region_any(cpu, end)) ||
                      __atomic_load_n(&g_own_watch_landing_full, __ATOMIC_ACQUIRE))
                 __atomic_fetch_add(&g_watch_prof_fp_large_reg, 1, __ATOMIC_RELAXED);
             else

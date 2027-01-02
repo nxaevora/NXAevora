@@ -25,6 +25,7 @@ w27_keys = (
     "W27_SVC_FAST", "W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE",
     "W27_WATCH_FAST", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
     "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W28_WATCH_SINGLE_TIER",
+    "W29_WATCH_PRECISE", "W29_CALL_ONE_FAST", "W29_BUF_TLS_COMPACT",
 )
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
@@ -91,6 +92,9 @@ modes = {
     "W28_OBJS_STRIPED": (1, 1),
     "W28_CALL_BATCH": (1, 1),
     "W28_WATCH_SINGLE_TIER": (1, 1),
+    "W29_WATCH_PRECISE": (1, 1),
+    "W29_CALL_ONE_FAST": (1, 1),
+    "W29_BUF_TLS_COMPACT": (1, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -157,10 +161,13 @@ int g_w27_svc_fast;
 int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
 int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
 int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
+int g_nvn_w29_call_one_fast, g_nvn_w29_buf_tls_compact;
 static int g_w27_watch_fast = -1;
 static void own_watch_w27_fast_set(int on) { g_w27_watch_fast = on; }
 static int g_w28_watch_single_tier = -1;
 static void own_watch_w28_single_tier_set(int on) { g_w28_watch_single_tier = on; }
+static int g_w29_watch_precise = -1;
+static void own_watch_w29_precise_set(int on) { g_w29_watch_precise = on; }
 static int g_w27_logs = 0;
 int g_nvn_oplist_marks, g_nvn_asagiri_ww_buffers;
 int g_nvn_defer_free, g_nvn_call_one, g_nvn_op_inline;
@@ -205,9 +212,9 @@ for key in modes:
     if key.startswith("ASAGIRI_") or key in ("CALL_ONE", "OP_INLINE"):
         field = "g_nvn_" + key.lower()
     if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
-               "W28_OBJS_STRIPED", "W28_CALL_BATCH"):
+               "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W29_CALL_ONE_FAST", "W29_BUF_TLS_COMPACT"):
         field = "g_nvn_" + key.lower()
-    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER"):
+    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER", "W29_WATCH_PRECISE"):
         field = "g_" + key.lower()
     if key == "LISTS_DEFER_FREE":
         field = "g_nvn_defer_free"

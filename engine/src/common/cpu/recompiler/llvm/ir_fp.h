@@ -108,4 +108,54 @@ static inline LLVMValueRef float_ne(SnxIr* ir, LLVMValueRef a, LLVMValueRef b) {
     return LLVMBuildFCmp(ir->b, LLVMRealUNE, a, b, "");
 }
 
+/* Only used with the host's rounding instructions. On x86 implement ties away without adding a half to x:
+   below one truncation gives zero, otherwise the subtraction is exact by Sterbenz. Where a fraction exists
+   the next integer is representable. Copying the sign also restores negative zero. */
+static inline LLVMValueRef round_host(SnxIr* ir, LLVMValueRef x, unsigned rm) {
+    static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc", "llvm.round"};
+    LLVMTypeRef type = LLVMTypeOf(x);
+    if (rm != 4 || ir->features->aarch64) return ir_intrinsic(ir, names[rm], type, &x, 1);
+    LLVMValueRef mag = ir_intrinsic(ir, "llvm.fabs", type, &x, 1);
+    LLVMValueRef t = ir_intrinsic(ir, "llvm.trunc", type, &mag, 1);
+    LLVMValueRef fraction = LLVMBuildFSub(ir->b, mag, t, "");
+    int vector = LLVMGetTypeKind(type) == LLVMVectorTypeKind;
+    LLVMTypeRef element = vector ? LLVMGetElementType(type) : type;
+    LLVMValueRef half = LLVMConstReal(element, 0.5);
+    if (vector) half = ir_vec_splat(ir, half, LLVMGetVectorSize(type));
+    LLVMValueRef up = LLVMBuildFCmp(ir->b, LLVMRealOGE, fraction, half, "");
+    LLVMValueRef r = LLVMBuildFAdd(ir->b, t, LLVMBuildUIToFP(ir->b, up, type, ""), "");
+    LLVMValueRef args[] = {r, x};
+    return ir_intrinsic(ir, "llvm.copysign", type, args, 2);
+}
+
+/* Emit the error test in the IXC-clear block only. For subtraction b is already negated. */
+typedef struct {
+    unsigned op, width;
+    LLVMValueRef a, b, result;
+} BinaryResidual;
+
+static inline LLVMValueRef binary_inexact(SnxIr* ir, const BinaryResidual* x) {
+    LLVMBuilderRef builder = ir->b;
+    LLVMValueRef a = x->a, b = x->b, r = x->result, error;
+    if (x->op == SNX_FP_ADD || x->op == SNX_FP_SUB) {
+        /* TwoSum recovers the exact rounding error of a + b. */
+        LLVMValueRef t = LLVMBuildFSub(builder, r, a, "");
+        LLVMValueRef va = LLVMBuildFSub(builder, a, LLVMBuildFSub(builder, r, t, ""), "");
+        LLVMValueRef vb = LLVMBuildFSub(builder, b, t, "");
+        error = LLVMBuildFAdd(builder, va, vb, "");
+    } else if (x->width == 32) {
+        LLVMTypeRef wide = LLVMDoubleTypeInContext(ir->ctx);
+        if (LLVMGetTypeKind(LLVMTypeOf(a)) == LLVMVectorTypeKind)
+            wide = LLVMVectorType(wide, LLVMGetVectorSize(LLVMTypeOf(a)));
+        /* A double holds every product of two singles exactly. */
+        LLVMValueRef factor = LLVMBuildFPExt(builder, x->op == SNX_FP_DIV ? r : a, wide, "");
+        LLVMValueRef product = LLVMBuildFMul(builder, factor, LLVMBuildFPExt(builder, b, wide, ""), "");
+        return float_ne(ir, product, LLVMBuildFPExt(builder, x->op == SNX_FP_DIV ? a : r, wide, ""));
+    } else {
+        LLVMValueRef neg = LLVMBuildFNeg(builder, r, "");
+        error = x->op == SNX_FP_DIV ? fma3(ir, neg, b, a) : fma3(ir, a, b, neg);
+    }
+    return float_ne(ir, error, LLVMConstNull(LLVMTypeOf(error)));
+}
+
 #endif

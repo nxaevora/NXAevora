@@ -1695,6 +1695,86 @@ static void wave28_watch_single_tier(void) {
     assert(!g_own_watch_any && !g_w27_watch_fast && !g_w28_watch_single_tier);
 }
 
+static void wave29_watch_precise(void) {
+    own_watch_w27_fast_set(1);
+    own_watch_w28_single_tier_set(1);
+    own_watch_w29_precise_set(0);
+    own_watch_profile_set(1);
+    OwnWatchProfile p;
+    own_watch_profile_take(&p);
+
+    /* 1. Default OFF (64B / 65K unhashed): 4 MiB stride and 32B neighbor alias into locked FP. */
+    own_watch_begin();
+    own_watch_write(0xD00000u, 16u, 0x10D00000u, w27_stress_land, NULL);
+    /* Same page as another watch so live_region_any is 1 at 0xD00000 + 4 MiB. */
+    own_watch_write(0x1100800u, 16u, 0x11100800u, w27_stress_land, NULL);
+    own_watch_flush();
+    own_watch_begin();
+    own_watch_write(0xD00000u, 16u, 0x10D00000u, w27_stress_land, NULL);
+    own_watch_write(0x1100800u, 16u, 0x11100800u, w27_stress_land, NULL);
+    assert(own_watch_publish(1, NULL, NULL) == 2);
+    own_watch_profile_take(&p);
+    own_watch_acquire(0xD00020u, 16u); /* +32B neighbor in same 64B line */
+    own_watch_acquire(0x1100000u, 16u); /* +4 MiB raw 65K subline alias */
+    own_watch_profile_take(&p);
+    assert(p.acq_fp == 2 && p.acq_hits == 0);
+
+    /* 2. Precise ON (32B / 262K Fibonacci + 262K huge): both alias FPs disappear lock-free. */
+    own_watch_w29_precise_set(1);
+    own_watch_profile_take(&p);
+    own_watch_acquire(0xD00020u, 16u);
+    own_watch_acquire(0x1100000u, 16u);
+    assert(own_watch_overlaps(0xD00020u, 16u) == 0);
+    assert(own_watch_overlaps(0x1100000u, 16u) == 0);
+    assert(own_watch_overlaps(0xD00008u, 8u) == 1);
+    own_watch_profile_take(&p);
+    assert(p.acq_fp == 0 && p.acq_hits == 0);
+
+    /* 3. 256 MiB huge-region stride (65536 * 4 KiB): no false positive with 262K huge slots. */
+    own_watch_begin();
+    own_watch_write(0xE00000u, 8192u, 0x10E00000u, w27_stress_land, NULL);
+    own_watch_write(0x10E00800u, 16u, 0x20E00800u, w27_stress_land, NULL);
+    assert(own_watch_publish(2, NULL, NULL) == 2);
+    own_watch_profile_take(&p);
+    own_watch_acquire(0x10E00000u, 64u); /* +256 MiB from 0xE00000 */
+    assert(own_watch_overlaps(0x10E00000u, 64u) == 0);
+    assert(own_watch_overlaps(0xE01000u, 64u) == 1);
+    own_watch_profile_take(&p);
+    assert(p.acq_fp == 0 && p.acq_hits == 0);
+
+    /* 4. Concurrent add/publish/flush/acquire stress under ASan + TSan. */
+    W27WatchStressCtx sctx = {0, 0};
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
+#ifdef _WIN32
+    HANDLE mt = CreateThread(NULL, 0, w27_watch_mutator_thread, &sctx, 0, NULL);
+    assert(mt != NULL);
+#else
+    pthread_t mt;
+    assert(!pthread_create(&mt, NULL, w27_watch_mutator_thread, &sctx));
+#endif
+    for (int i = 0; i < 600; i++) {
+        assert(own_watch_overlaps(0xD00000u, 16u) == 1);
+        assert(own_watch_overlaps(0xD00020u, 16u) == 0);
+        own_watch_acquire(0xD00020u, 16u);
+        assert(own_watch_overlaps(0xB11C00u, 512u));
+        (void)own_watch_overlaps(0xB20000u + (u64)((i & 3) * 0x1000u), 512u);
+        own_watch_acquire(0xB20800u + (u64)((i & 3) * 0x1000u), 512u);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(mt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mt);
+#else
+    assert(!pthread_join(mt, NULL));
+#endif
+    own_watch_flush();
+    own_watch_w29_precise_set(0);
+    own_watch_w28_single_tier_set(0);
+    own_watch_w27_fast_set(0);
+    own_watch_profile_set(0);
+    assert(!g_own_watch_any && !g_w27_watch_fast && !g_w28_watch_single_tier && !g_w29_watch_precise);
+}
+
 int main(void) {
     pending_radix();
     w_watch = &diag;
@@ -1727,6 +1807,7 @@ int main(void) {
     wave17_16b_line_filter_and_fp_split();
     wave27_watch_fast_and_overlaps();
     wave28_watch_single_tier();
+    wave29_watch_precise();
     bridge_report();
     return 0;
 }

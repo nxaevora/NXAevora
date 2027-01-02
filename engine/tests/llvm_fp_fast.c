@@ -18,7 +18,7 @@
 #define FPCR_RP   (1u << 22) /* RMode: towards plus infinity */
 #define FPSR_IXC  (1u << 4)
 
-enum { ORDINARY, FUSED, CANCEL, ESTIMATE, ROUND, WIDEN, NARROW };
+enum { ORDINARY, FUSED, CANCEL, ESTIMATE, ROUND, CURRENT, WIDEN, NARROW };
 typedef struct {
     const char* name;
     u32 word;
@@ -37,6 +37,11 @@ static const Insn g_insns[] = {
     {"FRECPE S", 0x5EA1D820u, 0, ESTIMATE}, {"FRSQRTE 4S", 0x6EA1D820u, 0, ESTIMATE},
     {"FRINTN S", 0x1E244020u, 0, ROUND}, {"FRINTP D", 0x1E64C020u, 1, ROUND},
     {"FRINTM S", 0x1E254020u, 0, ROUND}, {"FRINTZ D", 0x1E65C020u, 1, ROUND},
+    {"FABD S", 0x7EA2D420u, 0, ORDINARY}, {"FABD 2D", 0x6EE2D420u, 1, ORDINARY},
+    {"FRINTA S", 0x1E264020u, 0, ROUND}, {"FRINTA 2D", 0x6E618820u, 1, ROUND},
+    {"FRINTI D", 0x1E67C020u, 1, CURRENT}, {"FRINTI 4S", 0x6EA19820u, 0, CURRENT},
+    {"FCVTAS W,S", 0x1E240020u, 0, ROUND}, {"FCVTAU X,D", 0x9E650020u, 1, ROUND},
+    {"FCVTAS 4S", 0x4E21C820u, 0, ROUND}, {"FCVTAU 2D", 0x6E61C820u, 1, ROUND},
     {"FCVT S,H", 0x1EE24020u, 0, WIDEN}, {"FCVTL 4S", 0x0E217820u, 0, WIDEN},
     {"FCVT H,S", 0x1E23C020u, 0, NARROW}, {"FCVTN 4H", 0x0E216820u, 0, NARROW},
 };
@@ -132,7 +137,7 @@ int main(void) {
             probes[k][i] = NULL;
             if ((g_insns[i].kind == FUSED || g_insns[i].kind == CANCEL) && !fma) continue;
             if ((g_insns[i].kind == WIDEN || g_insns[i].kind == NARROW) && !s.ir->features->f16c) continue;
-            if (g_insns[i].kind == ROUND && !s.ir->features->aarch64 &&
+            if ((g_insns[i].kind == ROUND || g_insns[i].kind == CURRENT) && !s.ir->features->aarch64 &&
                 !(s.ir->features->x86 && s.ir->features->sse42)) continue;
             at = llvm_steps_add(&s, g_insns[i].word, 0x1000, 0);
             LLVMAddAttributeAtIndex(s.fns[at], LLVMAttributeFunctionIndex,

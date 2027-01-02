@@ -9,6 +9,8 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| a64-fp-round | The recompiler inlines guarded absolute differences, ties-away rounding and integer conversions, and nearest-even FRINTI for single and double precision. |
+| a64-fp-zero | Scalar and vector arithmetic check rounding errors only while IXC is clear. Vector arithmetic accepts exact zero lanes alongside normal results. |
 | a64-f16c | On x86 with AVX and F16C, scalar and vector conversions between half and single precision use native instructions where the guest result and flags are known. |
 | a64-inline | [A64 code generation](../dev/engine/aot-recompiler.md#inline-a64-operations) uses native pair atomics on supported hosts, computes common floating-point results inline and reads both guest counters through the runtime clock. |
 | wave27/28-clock-svc | Skip unnecessary clock hooks and fast-path SVC dispatch. Set `SNX_ARCEUS_W27_SVC_FAST=0` for normal dispatch, `SNX_ARCEUS_W27_CLOCK_HOOKS=0` to retain clock hooks, or `SNX_ARCEUS_W28_CLOCK_UNHOOK=0` to retain them during timing research. `SNX_ARCEUS_UI_CLOCK_PROBE=1` always requests the read hook. |
