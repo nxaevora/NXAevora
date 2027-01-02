@@ -142,6 +142,8 @@ typedef struct {
     uint64_t frame_number;
     const char* name;
     VkSemaphore ready;
+    uint32_t present_width;
+    uint32_t present_height;
     i32 crop[4];
 } AsagiriDeferredPresent;
 static AsagiriDeferredPresent g_asagiri_deferred_present;
@@ -2450,6 +2452,7 @@ int nvn_asagiri_start(void) {
 #endif
 #if ASAGIRI_INTERFACE_VERSION >= 6u
         .max_anisotropy = max_anisotropy,
+        .render_scale = g_vk_scale,
 #endif
     };
     asagiri* instance = NULL;
@@ -3019,7 +3022,7 @@ void nvn_asagiri_target_release(NvnAsagiriTarget* target) {
 /* The GPU thread owns the semaphore and the window. frame_done or command_buffers_ready publishes the
    display target. Never present from a renderer callback or keep a borrowed image for screenshots. */
 static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* name, VkSemaphore ready,
-                           const i32 crop[4], int sync_rec) {
+                           uint32_t guest_w, uint32_t guest_h, const i32 crop[4], int sync_rec) {
     texel_drain(instance);
     const uint64_t pw_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     pm_lock(&g_asagiri_in_flight_lock);
@@ -3042,7 +3045,7 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
             const uint64_t pc_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             if (pr_t0) __atomic_fetch_add(&g_asagiri_rb_pr_ns, pc_t0 - pr_t0, __ATOMIC_RELAXED);
             shown = vk_present_asagiri_async(slot_idx, (VkImage)(uintptr_t)target.image, ready, target.width,
-                                             target.height, &layout, crop);
+                                             target.height, guest_w, guest_h, &layout, crop);
             if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
             if (shown) {
@@ -3060,8 +3063,8 @@ static int asagiri_present(asagiri* instance, uint64_t wait_frame, const char* n
             }
         } else {
             const uint64_t pc_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
-            shown =
-                vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, &layout, crop);
+            shown = vk_present_asagiri((VkImage)(uintptr_t)target.image, ready, target.width, target.height, guest_w,
+                                       guest_h, &layout, crop);
             if (pc_t0) __atomic_fetch_add(&g_asagiri_rb_pc_ns, asagiri_mono_ns() - pc_t0, __ATOMIC_RELAXED);
             target.layout = (uint32_t)layout;
         }
@@ -3085,7 +3088,8 @@ static void asagiri_deferred_present_flush(asagiri* instance, int show_on_screen
     AsagiriDeferredPresent dp = g_asagiri_deferred_present;
     g_asagiri_deferred_present = (AsagiriDeferredPresent){0};
     if (show_on_screen) {
-        (void)asagiri_present(instance, dp.frame_number, dp.name, dp.ready, dp.crop, sync_rec);
+        (void)asagiri_present(instance, dp.frame_number, dp.name, dp.ready, dp.present_width, dp.present_height,
+                              dp.crop, sync_rec);
         return;
     }
     pm_lock(&g_asagiri_in_flight_lock);
@@ -4002,7 +4006,8 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
     if (!instance || !nvn_asagiri_active() || nvn_asagiri_fallen_back()) return 0;
     texel_drain(instance);
     const int present = req->present_texture != 0;
-    if (present && (!req->is_frame_last || !req->present_generation || req->signal_semaphore)) {
+    if (present && (!req->is_frame_last || !req->present_generation || !req->present_width || !req->present_height ||
+                    req->signal_semaphore)) {
         asagiri_deferred_present_flush(instance, 1, 1);
         return 0;
     }
@@ -4487,12 +4492,14 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                 g_asagiri_deferred_present.frame_number = frame_number;
                 g_asagiri_deferred_present.name = ASAGIRI_TARGET_PRESENT;
                 g_asagiri_deferred_present.ready = ready_sem;
+                g_asagiri_deferred_present.present_width = req->present_width;
+                g_asagiri_deferred_present.present_height = req->present_height;
                 memcpy(g_asagiri_deferred_present.crop, req->present_crop, sizeof g_asagiri_deferred_present.crop);
                 if (req->presented) *req->presented = 1;
             } else {
                 if (g_asagiri_deferred_present.active) asagiri_deferred_present_flush(instance, 1, 1);
-                const int shown =
-                    asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem, req->present_crop, 1);
+                const int shown = asagiri_present(instance, frame_number, ASAGIRI_TARGET_PRESENT, ready_sem,
+                                                  req->present_width, req->present_height, req->present_crop, 1);
                 if (req->presented) *req->presented = shown;
             }
         }

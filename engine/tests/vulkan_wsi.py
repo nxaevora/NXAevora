@@ -20,6 +20,7 @@ def fixture():
     record = (SRC / "gpu/vk/record.c").read_text()
     renderer = (SRC / "gpu/vk/renderer.c").read_text()
     main = (SRC / "runtime/main.c").read_text()
+    crop = (SRC / "gpu/vk/present_crop.h").read_text()
     return "\n".join([
         HEAD,
         section(record, "int g_vk_wsi_lock;", "/* ----"),
@@ -29,6 +30,10 @@ def fixture():
         "*out = idx; *result = r; }",
         REFRESH,
         section(renderer, "static void vkr_refresh(void) {", "/* a part of a surface"),
+        section(crop, "/* The presented source rectangle", "/* The last presented external image crop"),
+        PRESENT_SURFACE,
+        section(renderer, "static void present_surface(Surf* src, u32 w, u32 h, const i32 crop[4], u32 transform) {",
+                "/* Snapshot under the lock."),
         "static void configure(void) {",
         section(main, 'const char* wsi_lock = getenv', "\n    }"),
         "}",
@@ -151,13 +156,15 @@ static u64 g_shown_ns;
 static u32 g_last_w, g_last_h, g_last_transform;
 static void* g_last;
 static int backend_window_shown(void) { return 1; }
+static int game_shows;
 static int vk_trylock(void) { assert(!renderer_locked); return renderer_locked = 1; }
 static void vk_unlock(void) { assert(renderer_locked); renderer_locked = 0; }
 static void vk_render_end(void) { render_ends++; }
 static void asagiri_present_note_read(const void* s) { (void)s; }
 static void show(void* src, u32 w, u32 h, u32 transform, int game) {
     (void)src; (void)w; (void)h; (void)transform;
-    assert(renderer_locked && !game);
+    assert(renderer_locked);
+    if (game) { game_shows++; return; }
     u32 idx = 77;
     VkResult result = -1;
     acquire(game, 4, &idx, &result);
@@ -167,7 +174,27 @@ static void show(void* src, u32 w, u32 h, u32 transform, int game) {
 }
 '''
 
+PRESENT_SURFACE = r'''
+typedef int32_t i32;
+typedef struct Surf { u32 w, h, sw, sh; } Surf;
+static u32 g_last_x, g_last_y, g_pass_shown_w, g_pass_shown_h;
+static int g_pass_guest;
+static u32 g_vk_present;
+static void vk_pass_census_present(const Surf* shown) { (void)shown; }
+static void xfb_order_present(u32 present) { (void)present; }
+'''
+
 CASES = r'''
+static void check_present_surface_crop(void) {
+    const i32 crop[4] = {0, 0, 1920, 1080};
+    Surf src = {.w = 1920, .h = 1080, .sw = 2560, .sh = 1440};
+    assert(vk_trylock());
+    present_surface(&src, 1920, 1080, crop, 0);
+    vk_unlock();
+    assert(game_shows == 1);
+    assert(g_last == &src && g_last_x == 0 && g_last_y == 0);
+    assert(g_last_w == 2560 && g_last_h == 1440);
+}
 static void* recorder(void* unused) {
     (void)unused;
     queued(packet);
@@ -216,6 +243,7 @@ static void check_dispatch(void) {
     ui_now += 40000000;
     vkr_refresh();
     assert(!renderer_locked && redraws == 2 * !defer + 1);
+    assert(game_shows == 1);
 }
 int main(int argc, char** argv) {
     assert(argc == 4);
@@ -224,6 +252,9 @@ int main(int argc, char** argv) {
     else setenv("SNX_ARCEUS_WSI_LOCK", argv[3], 1);
     configure();
     assert(g_vk_wsi_lock == enabled && lines == enabled);
+    assert(game_shows == 0);
+    check_present_surface_crop();
+    assert(game_shows == 1);
     producer = 1;
     g_rec = threaded;
     for (int i = 0; i < frames; i++) {
@@ -258,6 +289,7 @@ int main(int argc, char** argv) {
     }
     assert(acquire_calls == frames && present_calls == frames);
     assert(tries == 0);
+    assert(game_shows == 1);
     /* The uncontended queued packets above run on the producer to reuse the same mock. */
     int same_thread_presents = frames - waited;
     assert(locks == enabled * (same_thread_presents + frames));

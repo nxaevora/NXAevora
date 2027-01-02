@@ -8795,6 +8795,8 @@ static int frame_asagiri(FrameJob* job, FrameParts* parts, int* shown) {
             /* A present can close a frame whose lists all went out in earlier flushes. */
             req.present_texture = job->texture;
             req.present_generation = job->texture_generation;
+            req.present_width = parts->texture.builder.width;
+            req.present_height = parts->texture.builder.height;
             req.presented = shown;
             const NvnWindowCrop* crop = &parts->crop;
             const u64 right = (u64)crop->x + crop->width, bottom = (u64)crop->y + crop->height;
@@ -8813,7 +8815,7 @@ static int frame_asagiri(FrameJob* job, FrameParts* parts, int* shown) {
         if (target && !*shown) frame_read_parts(job, parts, 1);
     } else {
         nvn_asagiri_drain_queue();
-        syncpt_incr(id);
+        return 0;
     }
     if (job->init_word_count) {
         free(asagiri_deferred_init[id].words);

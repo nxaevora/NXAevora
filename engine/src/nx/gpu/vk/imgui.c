@@ -742,6 +742,19 @@ void vk_imgui_swapchain_gone(void) {
     g_failed = 0;
 }
 
+static void fail_frame(void) {
+    int cancelled;
+    g_failed = 1;
+    imgui_input_state_set(IMGUI_INPUT_FAILED);
+    LOG("imgui: the Vulkan backend reported an error, the windows are off\n");
+    /* no window can answer an open keyboard box: it ends as cancelled, or am waits for it forever */
+    ui_lock();
+    cancelled = overlay_keyboard_key(OVERLAY_KEY_CANCEL) == OVERLAY_KEYBOARD;
+    ui_unlock();
+    if (cancelled) LOG("imgui: the software keyboard's box is cancelled, the windows are off\n");
+    imgui_glue_unwanted();
+}
+
 static int prepare_frame(VkImage sc, VkImageView* view, u32 game_w, u32 game_h, u32 frame_no) {
     u64 now = plat_ns();
     float dt = g_last_ns ? (float)((double)(now - g_last_ns) * 1e-9) : 0;
@@ -786,38 +799,35 @@ static int prepare_frame(VkImage sc, VkImageView* view, u32 game_w, u32 game_h, 
     frame.upscaler_out_h = g_frame_upscaler_out_h;
     drawn = imgui_glue_frame(&frame);
     if (imgui_glue_vk_failed()) { /* the backend stays until the swapchain goes: frames may still use it */
-        int cancelled;
-        g_failed = 1;
-        imgui_input_state_set(IMGUI_INPUT_FAILED);
-        LOG("imgui: the Vulkan backend reported an error, the windows are off\n");
-        /* no window can answer an open keyboard box: it ends as cancelled, or am waits for it forever */
-        ui_lock();
-        cancelled = overlay_keyboard_key(OVERLAY_KEY_CANCEL) == OVERLAY_KEYBOARD;
-        ui_unlock();
-        if (cancelled) LOG("imgui: the software keyboard's box is cancelled, the windows are off\n");
-        imgui_glue_unwanted();
+        fail_frame();
         return 0;
     }
     keyboard_answer(&frame.kb);
     return drawn;
 }
 
-static void upload_frame(VkCommandBuffer cb) {
-    /* These copies go through the recording ring ahead of ImGui's direct commands. */
+static int upload_frame(VkCommandBuffer cb) {
+    /* These copies go through the recording ring ahead of ImGui's direct commands. The frame's own cb is recorded
+       under vk_lock before vk_rec_sync and rendering; the frame submit owns the queue. */
     thumb_upload(cb);
     logo_upload(cb);
+    return imgui_glue_upload_textures(cb);
 }
 
 int vk_imgui_prepare(VkCommandBuffer cb, u32 game_w, u32 game_h, u32 frame_no, int* menu_active) {
     /* The merged path already has a swapchain view. */
     int drawn = prepare_frame(VK_NULL_HANDLE, NULL, game_w, game_h, frame_no);
+    if (drawn && !upload_frame(cb)) {
+        *menu_active = 0;
+        fail_frame();
+        return 0;
+    }
     *menu_active = drawn && engine_menu_active() && menu_image_ready();
-    if (drawn && !*menu_active) upload_frame(cb);
     return drawn;
 }
 
 void vk_imgui_record_inpass(VkCommandBuffer cb) {
-    imgui_glue_record_overlays(cb); /* updates textures before the remaining windows */
+    imgui_glue_record_overlays(cb);
     imgui_glue_record_rest(cb);
 }
 
@@ -880,7 +890,6 @@ static void record_legacy(VkCommandBuffer cb, VkImage sc, VkImageView view, int 
 
 void vk_imgui_finish_legacy(VkCommandBuffer cb, VkImage sc, int menu_active) {
     vk_barrier_mark_dirty();
-    if (menu_active) upload_frame(cb); /* otherwise prepare already queued the copies */
     vk_rec_sync();
     record_legacy(cb, sc, vk_ui_swapchain_view(sc), menu_active);
 }
@@ -889,7 +898,10 @@ void vk_imgui_draw(VkCommandBuffer cb, VkImage sc, u32 game_w, u32 game_h, u32 f
     vk_barrier_mark_dirty(); /* ImGui also records directly into the frame buffer. */
     VkImageView view;
     if (!prepare_frame(sc, &view, game_w, game_h, frame_no)) return;
-    upload_frame(cb);
+    if (!upload_frame(cb)) {
+        fail_frame();
+        return;
+    }
     vk_rec_sync();
     record_legacy(cb, sc, view, engine_menu_active() && menu_image_ready());
 }

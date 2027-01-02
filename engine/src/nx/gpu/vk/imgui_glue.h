@@ -97,11 +97,14 @@ int imgui_glue_frame(ImguiFrame* f); /* the keyboard's answer goes in f->kb */
 void imgui_frame_upscaler(int upscaler, int quality, int in_w, int in_h, int out_w, int out_h);
 void imgui_glue_unwanted(void); /* the windows are off: they want no input */
 /* The frame's draw data into cb, inside a rendering scope on the picture, in two parts: the direct swapchain part
-   first (the background draw list, then the overlay windows), then every other window. Only the first recorded part
-   updates the textures. A new texture is uploaded first, on the queue, which the caller keeps idle for it (vk_rec_sync) */
+   first (the background draw list, then the overlay windows), then every other window. The draw data passes no
+   textures: imgui_glue_upload_textures records the atlas copies before the draw data. */
 int imgui_glue_overlay_count(void); /* the direct part's lists of this frame (the background and the overlays) */
 void imgui_glue_record_overlays(VkCommandBuffer cb);
 void imgui_glue_record_rest(VkCommandBuffer cb);
+/* The dynamic textures into cb, under vk_lock and outside every rendering scope. No queue call is made: the frame's
+   staging ring and submit own cb. Returns 1, or 0 on a fatal texture failure. */
+int imgui_glue_upload_textures(VkCommandBuffer cb);
 
 /* The save states' thumbnails (imgui.c owns the atlas image). The image's descriptor set is made here, where the
    backend's C++ header is: VK_NULL_HANDLE when it cannot be made, and removed before the backend goes. */

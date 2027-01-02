@@ -60,11 +60,11 @@ static int check_asagiri_present(void) {
         vk_unlock();
 
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        CHECK(!vk_present_asagiri(image, ready, w, h, &layout, NULL));
+        CHECK(!vk_present_asagiri(image, ready, w, h, w, h, &layout, NULL));
         CHECK(layout == VK_IMAGE_LAYOUT_UNDEFINED);
         layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        CHECK(!vk_present_asagiri(image, ready, 0, h, &layout, NULL));
-        CHECK(vk_present_asagiri(image, ready, w, h, &layout, i == 1 ? crop : NULL));
+        CHECK(!vk_present_asagiri(image, ready, 0, h, w, h, &layout, NULL));
+        CHECK(vk_present_asagiri(image, ready, w, h, w, h, &layout, i == 1 ? crop : NULL));
         CHECK(layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vmaDestroyImage(g_vk.vma, image, mem);
         CHECK(g_renderer->thumbnail(actual, dw, dh) == 0);
@@ -126,7 +126,8 @@ static int check_asagiri_present(void) {
         vk_unlock();
 
         VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        CHECK(vk_present_asagiri_async(slot, async_imgs[slot], async_sems[slot], w, h, &layout, i == 1 ? crop : NULL));
+        CHECK(vk_present_asagiri_async(slot, async_imgs[slot], async_sems[slot], w, h, w, h, &layout,
+                                       i == 1 ? crop : NULL));
         CHECK(layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         /* On the last iteration, skip thumbnail() so no extra timeline submit masks a vk_submit_number() wait bug. */
         if (i < 4) {

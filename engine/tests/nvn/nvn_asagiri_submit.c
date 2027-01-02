@@ -213,14 +213,15 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
         async_acquired_sem = expect_sem;
     }
     target->semaphore = (uintptr_t)expect_sem + (target_invalid == 1);
-    target->width = target_invalid == 2 ? 0 : 1280;
-    target->height = 720;
+    target->width = target_invalid == 2 ? 0 : 2560;
+    target->height = 1440;
     target->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     return ASAGIRI_RESULT_OK;
 }
-int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
-                       const i32 crop[4]) {
-    CHECK((uintptr_t)image == 0xf00d && ready == target_ready && width == 1280 && height == 720);
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w, u32 guest_h,
+                       VkImageLayout* layout, const i32 crop[4]) {
+    CHECK((uintptr_t)image == 0xf00d && ready == target_ready && width == 2560 && height == 1440);
+    CHECK(guest_w == 1920 && guest_h == 1080);
     CHECK(*layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !target_invalid);
     CHECK(crop[0] == 2 && crop[1] == 4 && crop[2] == 1000 && crop[3] == 700);
     target_copies++;
@@ -233,10 +234,11 @@ void vk_present_asagiri_wait_slot(u32 slot_idx) {
     async_wait_calls++;
     async_last_wait_slot = slot_idx;
 }
-int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
-                             VkImageLayout* layout, const i32 crop[4]) {
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w,
+                             u32 guest_h, VkImageLayout* layout, const i32 crop[4]) {
     const VkSemaphore expect_sem = async_acquired_sem ? async_acquired_sem : target_ready;
-    CHECK(slot_idx < 2 && (uintptr_t)image == 0xf00d && ready == expect_sem && width == 1280 && height == 720);
+    CHECK(slot_idx < 2 && (uintptr_t)image == 0xf00d && ready == expect_sem && width == 2560 && height == 1440);
+    CHECK(guest_w == 1920 && guest_h == 1080);
     CHECK(*layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !target_invalid);
     CHECK(crop[0] == 2 && crop[1] == 4 && crop[2] == 1000 && crop[3] == 700);
     async_copy_calls++;
@@ -955,6 +957,7 @@ static void test_present(void) {
     const uint64_t handle = 1;
     NvnAsagiriSubmitReq req = {.is_frame_last = 1, .has_syncpoint = 1, .syncpoint_id = 12,
                                .present_texture = 0x1abcdef90, .present_generation = 7,
+                               .present_width = 1920, .present_height = 1080,
                                .present_crop = {2, 4, 1000, 700}, .presented = &shown};
     mock_submit_result = ASAGIRI_RESULT_OK;
     mock_serialize_calls = 0;
@@ -1001,6 +1004,13 @@ static void test_present(void) {
     target_defer_done = target_close_admission = 0;
     target_expected_waits = mock_fences_waited;
     CHECK(target_copies == 3 && target_waits == 3 && target_signals == 6 + (first > 0));
+    shown = -1;
+    NvnAsagiriSubmitReq bad_req = req;
+    bad_req.present_width = 0;
+    CHECK(!nvn_asagiri_submit_frame_ex(&bad_req) && !shown);
+    bad_req = req;
+    bad_req.present_height = 0;
+    CHECK(!nvn_asagiri_submit_frame_ex(&bad_req) && !shown);
     target_no_memory = 1;
     CHECK(!nvn_asagiri_submit_frame_ex(&req) && !shown);
     target_no_memory = 0;
@@ -1512,6 +1522,7 @@ static void test_flat_submit(void) {
         int shown = -1;
         NvnAsagiriSubmitReq preq = {.handles = handles, .count = 3, .is_frame_last = 1,
                                     .present_texture = 0x1abcdef90ull, .present_generation = 7u,
+                                    .present_width = 1920u, .present_height = 1080u,
                                     .present_crop = {2, 4, 1000, 700}, .presented = &shown};
         refs = unrefs = lock_calls = shared_lock_calls = mock_serialize_calls = 0;
         mock_submit_result = ASAGIRI_RESULT_OK;
@@ -1624,6 +1635,7 @@ static void test_bulk_write_flush(void) {
 static void test_async_present(void) {
     int shown = -1;
     NvnAsagiriSubmitReq req = {.is_frame_last = 1, .present_texture = 0x1abcdef90, .present_generation = 7,
+                               .present_width = 1920, .present_height = 1080,
                                .present_crop = {2, 4, 1000, 700}, .presented = &shown};
     g_nvn_asagiri_async_present = 1;
     async_present_mode = 1;
@@ -1697,6 +1709,7 @@ static void test_deferred_async_present(void) {
     int shown = -1;
     const uint64_t handle = 1;
     NvnAsagiriSubmitReq req = {.is_frame_last = 1, .present_texture = 0x1abcdef90, .present_generation = 7,
+                               .present_width = 1920, .present_height = 1080,
                                .present_crop = {2, 4, 1000, 700}, .presented = &shown};
     g_nvn_asagiri_async_present = 2;
     async_present_mode = 1;
@@ -2475,6 +2488,7 @@ static void test_wave12_bridge(void) {
     target_ready = VK_NULL_HANDLE;
     int shown = -1;
     NvnAsagiriSubmitReq preq = {.is_frame_last = 1, .present_texture = 0x1abcdef90, .present_generation = 7,
+                                .present_width = 1920, .present_height = 1080,
                                 .present_crop = {2, 4, 1000, 700}, .presented = &shown};
     for (int f = 0; f < 12; f++) {
         shown = -1;
@@ -2893,6 +2907,7 @@ static void test_5090_tex_watch(int defer) {
     target_close_admission = 0;
     NvnAsagiriSubmitReq preq = {.handles = &h1, .count = 1, .is_frame_last = 1,
                                 .present_texture = 0x99900u, .present_generation = 1u,
+                                .present_width = 1920u, .present_height = 1080u,
                                 .present_crop = {2, 4, 1000, 700}};
     int presented = 0;
     preq.presented = &presented;

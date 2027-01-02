@@ -107,14 +107,16 @@ static void check_free(u64 gva, u64 size) {
 
 static unsigned submits, drains, increments, legacy, replays, presents, buffer_shows;
 static int accept_cmd, final, target_shown, expected_target, replace_pool_on_submit;
+static int expect_empty_replay;
 static u64 expected_handle;
 static int submit_job(const NvnAsagiriSubmitReq* req);
 static void present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt,
                            const i32 crop[4], u32 transform);
 static void stream_run(int on) {
-    assert(!accept_cmd);
     if (on) {
-        if (active) assert(drains == 2 + legacy);
+        /* Accepted non-empty Asagiri jobs stay native; only the approved empty-frame path replays. */
+        assert(!accept_cmd || expect_empty_replay);
+        if (active) assert(drains == 1 + legacy);
         legacy++;
     }
 }
@@ -768,12 +770,14 @@ static int submit_job(const NvnAsagiriSubmitReq* req) {
     if (final && expected_target) {
         assert(req->present_texture == TEXTURE);
         assert(req->present_generation == nvn_objtab_find(&objs, TEXTURE)->generation);
+        assert(req->present_width == 16u && req->present_height == 8u);
         assert(!memcmp(req->present_crop, expected_crop, sizeof expected_crop));
         assert(req->presented && !*req->presented);
         if (replace_pool_on_submit) nvn_objtab_find(&objs, MEMORY)->generation++;
         if (accept_cmd) *req->presented = target_shown;
     } else {
         assert(!req->present_texture && !req->present_generation && !req->presented);
+        assert(!req->present_width && !req->present_height);
     }
     submits++;
     return accept_cmd;
@@ -840,7 +844,8 @@ static void run_present(u64 handle, int stale) {
     nvn_objtab_find(&objs, MEMORY)->generation = pool_generation;
     assert(window->states[0] == (stale == STALE_WINDOW ? NVN_IMAGE_PRESENTED : NVN_IMAGE_FREE));
     assert(!frames_in_flight);
-    assert(presents == ticks + 1 && g_frames == frames + 1);
+    const int step = !(expect_empty_replay && stale == STALE_TEXTURE);
+    assert(presents == ticks + (unsigned)step && g_frames == frames + step);
 }
 
 static void test_asagiri_jobs(u64 handle) {
@@ -853,8 +858,13 @@ static void test_asagiri_jobs(u64 handle) {
     job->init_word_count = 1;
     frame_run(job);
     assert(submits == 1 && !legacy && !increments && !channel.r3d[0x512]);
+    /* An empty Asagiri frame drains and returns to legacy replay without its own syncpoint increment
+       or deferred-init save; frame_run replays the saved init and frame_end increments once. */
+    expect_empty_replay = 1;
     frame_run(new_job(0));
-    assert(submits == 1 && drains == 1 && increments == 1 && !legacy);
+    expect_empty_replay = 0;
+    assert(submits == 1 && drains == 1 && increments == 1 && legacy == 1 && !replays &&
+           channel.r3d[0x512] == 42 && !asagiri_deferred_init[7].words);
 
     assert(!presents && !buffer_shows);
     TextureRec* texture = known_record(TEXTURE, NVN_OBJ_TEXTURE);
@@ -865,22 +875,22 @@ static void test_asagiri_jobs(u64 handle) {
     target_shown = 1;
     run_present(handle, CURRENT);
     run_present(0, CURRENT); /* The window image is still required after a flush consumed all lists. */
-    assert(submits == 3 && !legacy && !replays && increments == 1 && !buffer_shows);
+    assert(submits == 3 && legacy == 1 && !replays && increments == 1 && !buffer_shows);
 
     target_shown = 0;
     run_present(handle, CURRENT); /* Target unavailable after acceptance. Only the display path falls back. */
-    assert(submits == 4 && !legacy && !replays && increments == 1 && buffer_shows == 1);
+    assert(submits == 4 && legacy == 1 && !replays && increments == 1 && buffer_shows == 1);
     texture->builder.format = 0x01; /* The legacy display path cannot show this format. */
     run_present(0, CURRENT);
     texture->builder.format = 0x25;
-    assert(submits == 5 && !legacy && !replays && increments == 1 && buffer_shows == 1);
+    assert(submits == 5 && legacy == 1 && !replays && increments == 1 && buffer_shows == 1);
 
     accept_cmd = 0;
     frame_run(new_job(handle));
-    assert(submits == 6 && drains == 2 && legacy == 1 && replays == 1 && increments == 2);
+    assert(submits == 6 && drains == 2 && legacy == 2 && replays == 1 && increments == 2);
     assert(!asagiri_deferred_init[7].words && !frames_in_flight);
     run_present(handle, CURRENT); /* Rejected commands must also replay and signal once. */
-    assert(submits == 7 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
+    assert(submits == 7 && drains == 3 && legacy == 3 && replays == 2 && increments == 3 && buffer_shows == 2);
 
     accept_cmd = 1;
     run_present(handle, STALE_WINDOW);
@@ -890,12 +900,15 @@ static void test_asagiri_jobs(u64 handle) {
     replace_pool_on_submit = 1;
     run_present(0, CURRENT); /* A pool replaced during frame_done cannot supply the fallback image. */
     replace_pool_on_submit = 0;
-    assert(submits == 12 && drains == 3 && legacy == 2 && replays == 2 && increments == 3 && buffer_shows == 2);
-    run_present(0, STALE_TEXTURE); /* Nothing to submit. Drain and signal the pending fence exactly once. */
-    assert(submits == 12 && drains == 4 && increments == 4 && buffer_shows == 2);
+    assert(submits == 12 && drains == 3 && legacy == 3 && replays == 2 && increments == 3 && buffer_shows == 2);
+    /* Nothing to submit: drain, then legacy replay ends with the frame_end increment. */
+    expect_empty_replay = 1;
+    run_present(0, STALE_TEXTURE);
+    expect_empty_replay = 0;
+    assert(submits == 12 && drains == 4 && legacy == 4 && replays == 2 && increments == 4 && buffer_shows == 2);
     active = accept_cmd = 0;
     run_present(handle, STALE_EPOCH); /* Legacy display does not depend on a native epoch. */
-    assert(submits == 12 && drains == 4 && legacy == 3 && replays == 3 && increments == 5 && buffer_shows == 3);
+    assert(submits == 12 && drains == 4 && legacy == 5 && replays == 3 && increments == 5 && buffer_shows == 3);
     active = 1;
     channel.id = GPU_CHANNELS;
     job = new_job(handle);

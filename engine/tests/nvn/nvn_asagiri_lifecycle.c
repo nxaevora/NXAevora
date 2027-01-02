@@ -303,15 +303,18 @@ static void test_create_and_shutdown(void) {
 }
 
 static void test_create_failure(void) {
-    g_nvn_asagiri_native = 1;
-    mock_create_calls = 0;
-    mock_destroy_calls = 0;
-    mock_create_result = ASAGIRI_RESULT_UNSUPPORTED;
-    CHECK(nvn_asagiri_start() == 1);
-    CHECK(mock_create_calls == 1);
-    CHECK(nvn_asagiri_active() == 0);
-    nvn_asagiri_shutdown();
-    CHECK(mock_destroy_calls == 0);
+    const asagiri_result results[] = {ASAGIRI_RESULT_UNSUPPORTED, ASAGIRI_RESULT_INVALID_ARGUMENT};
+    for (unsigned i = 0; i < sizeof results / sizeof *results; ++i) {
+        g_nvn_asagiri_native = 1;
+        mock_create_calls = 0;
+        mock_destroy_calls = 0;
+        mock_create_result = results[i];
+        CHECK(nvn_asagiri_start() == 1);
+        CHECK(mock_create_calls == 1);
+        CHECK(nvn_asagiri_active() == 0);
+        nvn_asagiri_shutdown();
+        CHECK(mock_destroy_calls == 0);
+    }
 }
 
 static void test_object_event_gate(void) {
@@ -608,6 +611,18 @@ static void test_p2_start(void) {
 }
 
 #if ASAGIRI_INTERFACE_VERSION >= 6u
+static void test_render_scale(void) {
+    set_vulkan_handles();
+    g_vk_scale = 1.5f;
+    setup_start_mocks();
+    CHECK(nvn_asagiri_start() == 1);
+    CHECK(mock_create_calls == 1);
+    CHECK(mock_info.version == ASAGIRI_INTERFACE_VERSION);
+    CHECK(mock_info.render_scale == g_vk_scale);
+    nvn_asagiri_shutdown();
+    g_vk_scale = 1.0f;
+}
+
 static void test_max_anisotropy(void) {
     set_vulkan_handles();
     g_vk.feat.samplerAnisotropy = 1;
@@ -825,6 +840,7 @@ int main(void) {
     test_native_defaults();
     test_p2_start();
 #if ASAGIRI_INTERFACE_VERSION >= 6u
+    test_render_scale();
     test_max_anisotropy();
 #endif
     test_bridge_start();

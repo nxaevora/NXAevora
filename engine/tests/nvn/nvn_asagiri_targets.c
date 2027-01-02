@@ -143,11 +143,15 @@ static void reset_test_state(void) {
     mock_pc_last_cond = NULL;
     mock_pc_wait_hook = NULL;
     mock_present_asagiri_calls = 0;
+    mock_present_asagiri_async_calls = 0;
     mock_present_asagiri_result = 1;
     mock_present_asagiri_image = VK_NULL_HANDLE;
     mock_present_asagiri_semaphore = VK_NULL_HANDLE;
     mock_present_asagiri_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     mock_present_asagiri_width = mock_present_asagiri_height = 0;
+    mock_present_asagiri_guest_w = mock_present_asagiri_guest_h = 0;
+    mock_present_asagiri_async_width = mock_present_asagiri_async_height = 0;
+    mock_present_asagiri_async_guest_w = mock_present_asagiri_async_guest_h = 0;
     mock_submit_calls = 0;
     mock_submit_result = ASAGIRI_RESULT_OK;
     mock_submit_deliver_frame_done = 1;
@@ -183,6 +187,10 @@ static void start_asagiri(void) {
 
 #define TEST_PRESENT_TEXTURE 0x1000ull
 #define TEST_PRESENT_GENERATION 7u
+#define TEST_GUEST_WIDTH 1920u
+#define TEST_GUEST_HEIGHT 1080u
+#define TEST_SCALED_WIDTH 2560u
+#define TEST_SCALED_HEIGHT 1440u
 
 static uint32_t read_le32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -206,7 +214,7 @@ static void test_target_round_trip(void) {
     CHECK(target.image == 0x7101ull);
     CHECK(target.semaphore == 0x7102ull);
     CHECK(target.layout == 7u);
-    CHECK(target.width == 1920u && target.height == 1080u);
+    CHECK(target.width == TEST_SCALED_WIDTH && target.height == TEST_SCALED_HEIGHT);
     CHECK(target_seen_pm_depth[0] == 0 && target_seen_vk_depth[0] == 0);
     CHECK(nvn_asagiri_fallen_back() == 0);
 
@@ -219,7 +227,8 @@ static void test_target_round_trip(void) {
     CHECK(mock_target_release_request.image == 0x7101ull);
     CHECK(mock_target_release_request.semaphore == 0x7102ull);
     CHECK(mock_target_release_request.layout == 9u);
-    CHECK(mock_target_release_request.width == 1920u && mock_target_release_request.height == 1080u);
+    CHECK(mock_target_release_request.width == TEST_SCALED_WIDTH &&
+          mock_target_release_request.height == TEST_SCALED_HEIGHT);
     CHECK(target_seen_pm_depth[1] == 0 && target_seen_vk_depth[1] == 0);
     CHECK(mock_pm_lock_depth == 0 && mock_vk_lock_depth == 0);
 
@@ -309,6 +318,8 @@ static void test_submit_present_bind_and_handoff(void) {
         .is_frame_last = 1,
         .present_texture = TEST_PRESENT_TEXTURE,
         .present_generation = TEST_PRESENT_GENERATION,
+        .present_width = TEST_GUEST_WIDTH,
+        .present_height = TEST_GUEST_HEIGHT,
         .presented = &shown,
     };
     CHECK(nvn_asagiri_submit_frame_ex(&req) == 1);
@@ -344,7 +355,8 @@ static void test_submit_present_bind_and_handoff(void) {
     CHECK(mock_target_acquire_request.name && strcmp(mock_target_acquire_request.name, "present") == 0);
     CHECK(mock_present_asagiri_calls == 1);
     CHECK(mock_present_asagiri_image == (VkImage)(uintptr_t)0x7101ull);
-    CHECK(mock_present_asagiri_width == 1920u && mock_present_asagiri_height == 1080u);
+    CHECK(mock_present_asagiri_width == TEST_SCALED_WIDTH && mock_present_asagiri_height == TEST_SCALED_HEIGHT);
+    CHECK(mock_present_asagiri_guest_w == TEST_GUEST_WIDTH && mock_present_asagiri_guest_h == TEST_GUEST_HEIGHT);
     CHECK(mock_target_release_calls == 1);
     CHECK(mock_target_release_request.layout == (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     CHECK(mock_pm_lock_depth == 0 && mock_vk_lock_depth == 0);
@@ -359,6 +371,8 @@ static void test_submit_present_bind_and_handoff(void) {
         .is_frame_last = 1,
         .present_texture = TEST_PRESENT_TEXTURE,
         .present_generation = TEST_PRESENT_GENERATION,
+        .present_width = TEST_GUEST_WIDTH,
+        .present_height = TEST_GUEST_HEIGHT,
         .presented = &shown,
     };
     CHECK(nvn_asagiri_submit_frame_ex(&empty_req) == 1);
@@ -367,6 +381,21 @@ static void test_submit_present_bind_and_handoff(void) {
     CHECK(mock_stream0_length == 40u);
     CHECK(read_le32(mock_stream0 + 0) == NVN_ASAGIRI_OP_BIND_TARGET_NAME);
     CHECK(mock_target_acquire_calls == 1 && mock_target_release_calls == 1);
+
+    /* Direct async present passes the same guest and scaled dimensions. */
+    reset_test_state();
+    g_nvn_asagiri_async_present = 1;
+    shown = -1;
+    CHECK(nvn_asagiri_submit_frame_ex(&empty_req) == 1);
+    CHECK(shown == 1);
+    CHECK(mock_present_asagiri_async_calls == 1);
+    CHECK(mock_present_asagiri_async_width == TEST_SCALED_WIDTH &&
+          mock_present_asagiri_async_height == TEST_SCALED_HEIGHT);
+    CHECK(mock_present_asagiri_async_guest_w == TEST_GUEST_WIDTH &&
+          mock_present_asagiri_async_guest_h == TEST_GUEST_HEIGHT);
+    nvn_asagiri_drain_async_present();
+    CHECK(mock_target_release_calls == 1);
+    g_nvn_asagiri_async_present = 0;
 }
 
 int main(void) {

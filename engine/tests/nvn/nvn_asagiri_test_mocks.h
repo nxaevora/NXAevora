@@ -85,8 +85,8 @@ asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target)
     target->image = 0x7101ull;
     target->semaphore = 0x7102ull;
     target->layout = 7u;
-    target->width = 1920u;
-    target->height = 1080u;
+    target->width = 2560u;
+    target->height = 1440u;
     return ASAGIRI_RESULT_OK;
 }
 asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
@@ -96,13 +96,16 @@ asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* t
     if (mock_target_hook) mock_target_hook(1);
     return mock_target_release_result;
 }
-static int mock_present_asagiri_calls, mock_present_asagiri_result = 1;
+static int mock_present_asagiri_calls, mock_present_asagiri_async_calls, mock_present_asagiri_result = 1;
 static VkImage mock_present_asagiri_image;
 static VkSemaphore mock_present_asagiri_semaphore;
 static VkImageLayout mock_present_asagiri_layout;
 static u32 mock_present_asagiri_width, mock_present_asagiri_height;
-int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
-                       const i32 crop[4]) {
+static u32 mock_present_asagiri_guest_w, mock_present_asagiri_guest_h;
+static u32 mock_present_asagiri_async_width, mock_present_asagiri_async_height;
+static u32 mock_present_asagiri_async_guest_w, mock_present_asagiri_async_guest_h;
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w, u32 guest_h,
+                       VkImageLayout* layout, const i32 crop[4]) {
     (void)crop;
     mock_present_asagiri_calls++;
     mock_present_asagiri_image = image;
@@ -110,14 +113,21 @@ int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, 
     mock_present_asagiri_layout = layout ? *layout : VK_IMAGE_LAYOUT_UNDEFINED;
     mock_present_asagiri_width = width;
     mock_present_asagiri_height = height;
+    mock_present_asagiri_guest_w = guest_w;
+    mock_present_asagiri_guest_h = guest_h;
     if (layout) *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     return mock_present_asagiri_result;
 }
 void vk_present_asagiri_wait_slot(u32 slot_idx) { (void)slot_idx; }
-int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
-                             VkImageLayout* layout, const i32 crop[4]) {
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w,
+                             u32 guest_h, VkImageLayout* layout, const i32 crop[4]) {
     (void)slot_idx;
-    return vk_present_asagiri(image, ready, width, height, layout, crop);
+    mock_present_asagiri_async_calls++;
+    mock_present_asagiri_async_width = width;
+    mock_present_asagiri_async_height = height;
+    mock_present_asagiri_async_guest_w = guest_w;
+    mock_present_asagiri_async_guest_h = guest_h;
+    return vk_present_asagiri(image, ready, width, height, guest_w, guest_h, layout, crop);
 }
 static int mock_vk_lock_depth, mock_vk_lock_calls, mock_vk_unlock_calls;
 void vk_lock(void) {
@@ -222,9 +232,10 @@ void nvn_list_unref_batch(NvnListStore* store, uint64_t handle, NvnFreeBatch* ba
 void nvn_free_drain(NvnFreeBatch* batch) { (void)batch; }
 #endif
 
-/* nvn_asagiri.c references g_vk_anisotropy under interface >= 6u.
-   Every asagiri test binary mocks it here. */
+/* nvn_asagiri.c references g_vk_anisotropy and g_vk_scale under interface >= 6u.
+   Every asagiri test binary mocks them here. */
 int g_vk_anisotropy;
+float g_vk_scale = 1.0f;
 
 #ifndef ASAGIRI_OBJECTS_TEST
 

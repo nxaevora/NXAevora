@@ -40,6 +40,8 @@ typedef struct {
        frame_done and copies the acquired image before returning. A flush leaves these fields zero. */
     uint64_t present_texture;
     uint32_t present_generation;
+    uint32_t present_width;
+    uint32_t present_height;
     int32_t present_crop[4];
     int* presented;               /* optional output, 1 after the display copy, 0 for display fallback */
 } NvnAsagiriSubmitReq;

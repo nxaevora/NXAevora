@@ -186,11 +186,11 @@ u32 vk_present_before(u64 ago_ns, u32 presents);
 
 /* GPU thread, after frame_done. Borrow a single-sample RGBA8_UNORM image in TRANSFER_SRC_OPTIMAL.
    Success waits ready once and completes the copy. Failure before submission leaves ready untouched. */
-int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
-                       const i32 crop[4]);
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w, u32 guest_h,
+                       VkImageLayout* layout, const i32 crop[4]);
 void vk_present_asagiri_wait_slot(u32 slot_idx);
-int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
-                             VkImageLayout* layout, const i32 crop[4]);
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w,
+                             u32 guest_h, VkImageLayout* layout, const i32 crop[4]);
 
 /* cmd.c */
 void vk_cmd_init(void);
@@ -301,11 +301,15 @@ VkDescriptorPool vk_desc_pool_new(void); /* a pool for 1024 sets of the stage la
 static inline void vk_set_write_ubo(VkDescriptorSet set, u32 binding, VkBuffer buf, u64 offset, u64 size) {
     VkDescriptorBufferInfo bi = {buf, offset, size};
     VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                               .pNext = NULL,
                                .dstSet = set,
                                .dstBinding = binding,
+                               .dstArrayElement = 0,
                                .descriptorCount = 1,
                                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                               .pBufferInfo = &bi};
+                               .pImageInfo = NULL,
+                               .pBufferInfo = &bi,
+                               .pTexelBufferView = NULL};
     vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
 }
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */

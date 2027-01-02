@@ -1066,7 +1066,8 @@ static void asagiri_present_free(void) {
     memset(g_asagiri_present, 0, sizeof g_asagiri_present);
 }
 
-static int asagiri_present_prepare_slot(AsagiriPresentSlot* slot, u32 w, u32 h) {
+static int asagiri_present_prepare_slot(AsagiriPresentSlot* slot, u32 guest_w, u32 guest_h, u32 scaled_w,
+                                        u32 scaled_h) {
     if (!slot->pool) {
         VkCommandPool pool;
         VkCommandBuffer cb;
@@ -1090,13 +1091,13 @@ static int asagiri_present_prepare_slot(AsagiriPresentSlot* slot, u32 w, u32 h) 
         slot->fence = fence;
     }
     Surf* dst = &slot->frame;
-    if (dst->img && dst->w == w && dst->h == h) return 1;
-    Surf frame = {.w = w, .h = h, .sw = w, .sh = h, .layers = 1, .levels = 1,
+    if (dst->img && dst->w == guest_w && dst->h == guest_h && dst->sw == scaled_w && dst->sh == scaled_h) return 1;
+    Surf frame = {.w = guest_w, .h = guest_h, .sw = scaled_w, .sh = scaled_h, .layers = 1, .levels = 1,
                   .type = VK_IMAGE_VIEW_TYPE_2D, .f = vk_rt_format(0xD5)};
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = frame.f.vk,
-                            .extent = {w, h, 1},
+                            .extent = {scaled_w, scaled_h, 1},
                             .mipLevels = 1,
                             .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -1135,7 +1136,7 @@ static int asagiri_present_copy_slot(AsagiriPresentSlot* slot, VkImage image, Vk
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                          .extent = {dst->w, dst->h, 1}};
+                          .extent = {dst->sw, dst->sh, 1}};
     vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -1192,21 +1193,23 @@ static void present_unlock(void) {
     if (prewait) vk_wait_submit_recycle(prewait);
 }
 
-int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, VkImageLayout* layout,
-                       const i32 crop[4]) {
+int vk_present_asagiri(VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w, u32 guest_h,
+                       VkImageLayout* layout, const i32 crop[4]) {
     if (!image || !ready || !layout || *layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
         !width || !height || width > g_vk.props.limits.maxImageDimension2D ||
-        height > g_vk.props.limits.maxImageDimension2D) return 0;
+        height > g_vk.props.limits.maxImageDimension2D || !guest_w || !guest_h ||
+        guest_w > g_vk.props.limits.maxImageDimension2D || guest_h > g_vk.props.limits.maxImageDimension2D) return 0;
     AsagiriPresentSlot* slot = &g_asagiri_present[0];
     vk_lock();
     vk_buf_writable_abort();
     vk_render_end();
-    if (!asagiri_present_prepare_slot(slot, width, height) || !asagiri_present_copy_slot(slot, image, ready, 1)) {
+    if (!asagiri_present_prepare_slot(slot, guest_w, guest_h, width, height) ||
+        !asagiri_present_copy_slot(slot, image, ready, 1)) {
         vk_unlock();
         return 0;
     }
     *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    present_surface(&slot->frame, width, height, crop, 0);
+    present_surface(&slot->frame, guest_w, guest_h, crop, 0);
     present_unlock();
     return 1;
 }
@@ -1228,22 +1231,24 @@ void vk_present_asagiri_wait_slot(u32 slot_idx) {
     vk_unlock();
 }
 
-int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height,
-                             VkImageLayout* layout, const i32 crop[4]) {
+int vk_present_asagiri_async(u32 slot_idx, VkImage image, VkSemaphore ready, u32 width, u32 height, u32 guest_w,
+                             u32 guest_h, VkImageLayout* layout, const i32 crop[4]) {
     if (slot_idx >= ASAGIRI_PRESENT_SLOTS || !image || !ready || !layout ||
         *layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || !width || !height ||
-        width > g_vk.props.limits.maxImageDimension2D || height > g_vk.props.limits.maxImageDimension2D)
+        width > g_vk.props.limits.maxImageDimension2D || height > g_vk.props.limits.maxImageDimension2D || !guest_w ||
+        !guest_h || guest_w > g_vk.props.limits.maxImageDimension2D || guest_h > g_vk.props.limits.maxImageDimension2D)
         return 0;
     AsagiriPresentSlot* slot = &g_asagiri_present[slot_idx];
     vk_lock();
     vk_buf_writable_abort();
     vk_render_end();
-    if (!asagiri_present_prepare_slot(slot, width, height) || !asagiri_present_copy_slot(slot, image, ready, 0)) {
+    if (!asagiri_present_prepare_slot(slot, guest_w, guest_h, width, height) ||
+        !asagiri_present_copy_slot(slot, image, ready, 0)) {
         vk_unlock();
         return 0;
     }
     *layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    present_surface(&slot->frame, width, height, crop, 0);
+    present_surface(&slot->frame, guest_w, guest_h, crop, 0);
     slot->last_read_submit = vk_last_submit();
     present_unlock();
     return 1;

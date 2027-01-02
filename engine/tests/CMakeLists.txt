@@ -673,6 +673,29 @@ snx_test_target(snx-test-engine-menu 11)
 add_test(NAME engine_menu COMMAND snx-test-engine-menu)
 endif()
 
+# The engine-owned ImGui atlas upload (src/nx/gpu/vk/imgui_glue.cpp) with stub Vulkan and backend calls: the layout
+# transitions, copy rectangles, destroy threshold, staging failures, shutdown ownership and null draw Textures.
+if(NOT SNX_TOOLS_ONLY)
+add_executable(snx-test-imgui-texture-upload imgui_texture_upload.cpp
+    "${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp")
+set_target_properties(snx-test-imgui-texture-upload PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+set_source_files_properties("${imgui_SOURCE_DIR}/imgui.cpp" "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp" "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+    PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
+target_compile_definitions(snx-test-imgui-texture-upload PRIVATE IMGUI_USE_WCHAR32 VK_NO_PROTOTYPES)
+target_include_directories(snx-test-imgui-texture-upload PRIVATE
+    "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/generated"
+    "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends"
+    "${volk_SOURCE_DIR}" "${VulkanMemoryAllocator_SOURCE_DIR}/include")
+target_link_libraries(snx-test-imgui-texture-upload PRIVATE Vulkan::Headers)
+if(NOT WIN32)
+    target_link_libraries(snx-test-imgui-texture-upload PRIVATE m)
+endif()
+snx_test_target(snx-test-imgui-texture-upload 17)
+add_test(NAME imgui_texture_upload COMMAND snx-test-imgui-texture-upload)
+endif()
+
 # The software keyboard's pure rules: the key grid of each layer, the line edit, the UTF-16 unit limit, the least of
 # OK and the password mask (src/nx/gpu/vk/engine_keyboard.cpp).
 add_executable(snx-test-engine-keyboard engine_keyboard_pure.cpp
