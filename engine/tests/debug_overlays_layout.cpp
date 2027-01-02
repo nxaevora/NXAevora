@@ -7,6 +7,7 @@
 #include "nx/gpu/vk/debug_overlays_layout.h"
 
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -398,6 +399,43 @@ void FormatVramPools() {
     assert(out[0] == 'x');
 }
 
+void FormatTransfers() {
+    const char* const dash = "\xE2\x80\x94";
+    char out[64];
+    // Submits pending: both pending counts with a middle dot, any negative gives the em dash.
+    debug_overlay::FormatSubmitsPending(out, sizeof out, -1, 0);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatSubmitsPending(out, sizeof out, 0, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatSubmitsPending(out, sizeof out, -1, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatSubmitsPending(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0 gfx \xC2\xB7 0 compute") == 0);
+    debug_overlay::FormatSubmitsPending(out, sizeof out, 3, 2);
+    assert(std::strcmp(out, "3 gfx \xC2\xB7 2 compute") == 0);
+    debug_overlay::FormatSubmitsPending(out, sizeof out, INT_MAX, INT_MAX);
+    assert(std::strcmp(out, "2147483647 gfx \xC2\xB7 2147483647 compute") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatSubmitsPending(nullptr, sizeof out, 3, 2);
+    debug_overlay::FormatSubmitsPending(out, 0, 3, 2);
+    assert(out[0] == 'x');
+    // CPU landings / readbacks: the two cumulative totals with a middle dot, any negative gives the em dash.
+    debug_overlay::FormatLandingsReadbacks(out, sizeof out, -1, 0);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatLandingsReadbacks(out, sizeof out, 0, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatLandingsReadbacks(out, sizeof out, -1, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatLandingsReadbacks(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0 \xC2\xB7 0") == 0);
+    debug_overlay::FormatLandingsReadbacks(out, sizeof out, 14, 2);
+    assert(std::strcmp(out, "14 \xC2\xB7 2") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatLandingsReadbacks(nullptr, sizeof out, 14, 2);
+    debug_overlay::FormatLandingsReadbacks(out, 0, 14, 2);
+    assert(out[0] == 'x');
+}
+
 void BoundBadgeRules() {
     assert(std::strcmp(debug_overlay::BoundBadge(45, 41), "CPU-bound") == 0);
     assert(std::strcmp(debug_overlay::BoundBadge(10, 90), "GPU-bound") == 0);
@@ -629,6 +667,7 @@ int main() {
     PerfCardMetrics();
     FormatFallback();
     FormatVramPools();
+    FormatTransfers();
     MemoryUsageFractionRules();
     BoundBadgeRules();
     GpuEstimateMsRules();

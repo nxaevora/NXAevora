@@ -44,11 +44,16 @@ static struct {
     int heap_used_mb; /* vk_mem_use usage of the largest device-local heap, -1 when absent */
 } g_vram; /* the latest engine VRAM snapshot, under g_lock */
 static int g_vram_init; /* under g_lock: 1 once g_vram holds unknown_vram(), not zeros */
+static struct {
+    int submits_pending_gfx, submits_pending_compute, cpu_landings, rt_readbacks;
+} g_transfers; /* the latest engine transfer snapshot, under g_lock */
+static int g_transfers_init; /* under g_lock: 1 once g_transfers holds unknown_transfers(), not zeros */
 /* the VRAM basis of this machine, latched once under g_lock: one basis per machine, never mixed */
 enum { NVML_PENDING = 0, NVML_AVAILABLE = 1, NVML_UNAVAILABLE = 2 };
 static int g_nvml_state;
 static DebugStats unknown_machine(void);
 static void unknown_vram(void);
+static void unknown_transfers(void);
 static int g_demand;       /* the window is open: atomic */
 static int g_thread_tried; /* under g_lock: the thread is started once, and a failure is not tried again */
 static uint8_t g_gpu_uuid[UUID_BYTES];
@@ -111,6 +116,14 @@ int debug_stats_u32_to_int(uint32_t value) {
     return value > (uint32_t)INT_MAX ? INT_MAX : (int)value;
 }
 
+int debug_stats_u64_to_int(uint64_t value) {
+    return value > (uint64_t)INT_MAX ? INT_MAX : (int)value;
+}
+
+int debug_stats_pending_count(uint64_t submitted, uint64_t done) {
+    return submitted > done ? debug_stats_u64_to_int(submitted - done) : 0;
+}
+
 int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_mb) {
     int64_t pools, other;
     if (total_used_mb < 0 || rt_mb < 0 || tex_mb < 0 || buf_mb < 0) return -1;
@@ -120,7 +133,7 @@ int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_
 }
 
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
-                       const DebugStatsVramPools* vram) {
+                       const DebugStatsVramPools* vram, const DebugStatsTransfers* transfers) {
     uint64_t cpu = snx_process_cpu_ns();
     pm_lock(&g_lock);
     if (vram) {
@@ -134,6 +147,14 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
         g_vram.trimmed_mb = debug_stats_bytes_to_mb(vram->trimmed_bytes);
         g_vram.heap_used_mb = vram->has_heap_used ? debug_stats_bytes_to_mb(vram->heap_used_bytes) : -1;
         g_vram_init = 1;
+    }
+    if (transfers) {
+        g_transfers.submits_pending_gfx = debug_stats_pending_count(transfers->gfx_submitted, transfers->gfx_done);
+        g_transfers.submits_pending_compute =
+            debug_stats_pending_count(transfers->compute_submitted, transfers->compute_done);
+        g_transfers.cpu_landings = debug_stats_u64_to_int(transfers->cpu_landings);
+        g_transfers.rt_readbacks = debug_stats_u64_to_int(transfers->rt_readbacks);
+        g_transfers_init = 1;
     }
     if (!g_first_set) {
         g_first_ns = plat_ns();
@@ -198,6 +219,10 @@ void debug_stats_get(DebugStats* out) {
         unknown_vram();
         g_vram_init = 1;
     }
+    if (!g_transfers_init) {
+        unknown_transfers();
+        g_transfers_init = 1;
+    }
     n = g_count;
     graph = n < DEBUG_STATS_FRAMES ? n : DEBUG_STATS_FRAMES;
     out->frame_count = graph;
@@ -256,6 +281,10 @@ void debug_stats_get(DebugStats* out) {
         else if (g_nvml_state == NVML_UNAVAILABLE) total_used_mb = g_vram.heap_used_mb;
         out->vram_driver_other_mb = debug_stats_vram_other_mb(total_used_mb, g_vram.rt_mb, g_vram.tex_mb, g_vram.buf_mb);
     }
+    out->submits_pending_gfx = g_transfers.submits_pending_gfx;
+    out->submits_pending_compute = g_transfers.submits_pending_compute;
+    out->cpu_landings = g_transfers.cpu_landings;
+    out->rt_readbacks = g_transfers.rt_readbacks;
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -432,6 +461,11 @@ static void unknown_vram(void) {
     g_vram.tex_count = g_vram.tex_mb = -1;
     g_vram.buf_count = g_vram.buf_mb = g_vram.trimmed_mb = -1;
     g_vram.heap_used_mb = -1;
+}
+
+static void unknown_transfers(void) {
+    g_transfers.submits_pending_gfx = g_transfers.submits_pending_compute = -1;
+    g_transfers.cpu_landings = g_transfers.rt_readbacks = -1;
 }
 
 static void machine_thread(void* arg) {

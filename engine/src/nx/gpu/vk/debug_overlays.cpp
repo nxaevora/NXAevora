@@ -918,15 +918,18 @@ float DrawDetailedTransfers(ImDrawList* draw, float x, float width, float y, con
     const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     y = DrawSectionHeaderAt(x, y, "Transfers", nullptr, theme.scheme.secondary, alpha, theme);
     char uploads[kValueTextMax];
+    char submits[kLineTextMax], landings[kLineTextMax];
     const int upload_count = stats.texture_uploads >= 0.0f && std::isfinite(stats.texture_uploads)
                                  ? static_cast<int>(stats.texture_uploads + 0.5f)
                                  : -1;
     FormatDashedInt(uploads, sizeof uploads, upload_count, "%d/f");
+    FormatSubmitsPending(submits, sizeof submits, stats.submits_pending_gfx, stats.submits_pending_compute);
+    FormatLandingsReadbacks(landings, sizeof landings, stats.cpu_landings, stats.rt_readbacks);
     DrawKvRow(draw, x, width, y, "Texture uploads", uploads, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Submits pending", kUnknownValue, theme, alpha);
+    DrawKvRow(draw, x, width, y, "Submits pending", submits, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "CPU landings / readbacks", kUnknownValue, theme, alpha);
+    DrawKvRow(draw, x, width, y, "CPU landings / readbacks", landings, theme, alpha);
     return y + m.line_medium;
 }
 

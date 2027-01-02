@@ -318,6 +318,24 @@ void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabyte
                   static_cast<double>(total_megabytes) / kMiBPerGiB);
 }
 
+void FormatSubmitsPending(char* out, size_t size, int gfx_pending, int compute_pending) {
+    if (out == nullptr || size == 0) return;
+    if (gfx_pending < 0 || compute_pending < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%d gfx %s %d compute", gfx_pending, kMiddleDot, compute_pending);
+}
+
+void FormatLandingsReadbacks(char* out, size_t size, int landings, int readbacks) {
+    if (out == nullptr || size == 0) return;
+    if (landings < 0 || readbacks < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%d %s %d", landings, kMiddleDot, readbacks);
+}
+
 float MemoryUsageFraction(int used_megabytes, int total_megabytes) {
     if (used_megabytes < 0 || total_megabytes <= 0) return 0.0f;
     return md3::ProgressFraction(static_cast<float>(used_megabytes) / static_cast<float>(total_megabytes));

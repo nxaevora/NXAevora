@@ -108,6 +108,10 @@ void FormatMbSize(char* out, size_t size, int megabytes);
 void FormatPoolValue(char* out, size_t size, int count, int megabytes);
 // Formats a used/total megabyte pair as "%.1f GB / %.1f GB", or an em dash.
 void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes);
+// Formats the Submits pending row as "<gfx> gfx . <compute> compute", or an em dash when either count is negative.
+void FormatSubmitsPending(char* out, size_t size, int gfx_pending, int compute_pending);
+// Formats the CPU landings / readbacks row as "<landings> . <readbacks>", or an em dash when either total is negative.
+void FormatLandingsReadbacks(char* out, size_t size, int landings, int readbacks);
 // The used fraction in 0..1 of a used/total megabyte pair, or 0 when either
 // value is unknown or the total is not positive.
 float MemoryUsageFraction(int used_megabytes, int total_megabytes);
