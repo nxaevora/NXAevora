@@ -112,6 +112,8 @@ void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabyte
 void FormatSubmitsPending(char* out, size_t size, int gfx_pending, int compute_pending);
 // Formats the CPU landings / readbacks row as "<landings> . <readbacks>", or an em dash when either total is negative.
 void FormatLandingsReadbacks(char* out, size_t size, int landings, int readbacks);
+// Formats the Texture uploads row as "<count>/f . <rate> MB/s", with an em dash for an unknown count or rate.
+void FormatTextureUploads(char* out, size_t size, int upload_count, float mb_per_sec);
 // The used fraction in 0..1 of a used/total megabyte pair, or 0 when either
 // value is unknown or the total is not positive.
 float MemoryUsageFraction(int used_megabytes, int total_megabytes);

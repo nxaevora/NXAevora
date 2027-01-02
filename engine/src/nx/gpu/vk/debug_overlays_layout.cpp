@@ -336,6 +336,19 @@ void FormatLandingsReadbacks(char* out, size_t size, int landings, int readbacks
     std::snprintf(out, size, "%d %s %d", landings, kMiddleDot, readbacks);
 }
 
+void FormatTextureUploads(char* out, size_t size, int upload_count, float mb_per_sec) {
+    if (out == nullptr || size == 0) return;
+    char count_text[kSizeTextMax];
+    if (upload_count < 0)
+        std::snprintf(count_text, sizeof count_text, "%s", kUnknownValue);
+    else
+        std::snprintf(count_text, sizeof count_text, "%d/f", upload_count);
+    if (!std::isfinite(mb_per_sec) || mb_per_sec < 0.0f)
+        std::snprintf(out, size, "%s %s %s", count_text, kMiddleDot, kUnknownValue);
+    else
+        std::snprintf(out, size, "%s %s %.1f MB/s", count_text, kMiddleDot, static_cast<double>(mb_per_sec));
+}
+
 float MemoryUsageFraction(int used_megabytes, int total_megabytes) {
     if (used_megabytes < 0 || total_megabytes <= 0) return 0.0f;
     return md3::ProgressFraction(static_cast<float>(used_megabytes) / static_cast<float>(total_megabytes));

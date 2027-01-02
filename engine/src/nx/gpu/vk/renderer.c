@@ -933,7 +933,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                                               .compute_submitted = cs_sub,
                                               .compute_done = cs_done,
                                               .cpu_landings = own_landings(),
-                                              .rt_readbacks = g_vk_rt_readbacks};
+                                              .rt_readbacks = g_vk_rt_readbacks,
+                                              .tex_upload_bytes = is[7]};
             debug_stats_frame(now_ns, now_ns - show_start_ns, is[3], is[6], &vram, &transfers);
         }
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {

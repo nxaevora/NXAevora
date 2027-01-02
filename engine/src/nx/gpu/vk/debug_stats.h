@@ -48,6 +48,7 @@ typedef struct {
     /* the transfers since start, -1 when unknown: the submits pending are submitted less done, clamped at 0 */
     int submits_pending_gfx, submits_pending_compute;
     int cpu_landings, rt_readbacks;
+    float tex_upload_mb_s; /* the mean texture upload rate over the last 1 s window in MiB/s, -1 when unknown */
     const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
 
@@ -59,9 +60,10 @@ typedef struct {
     int has_heap_used;        /* nonzero when heap_used_bytes holds a valid sample */
 } DebugStatsVramPools;
 
-/* the engine's transfer counters for one present: the submit, compute and CPU producers' outputs */
+/* the engine's transfer counters for one present: the submit, compute, CPU and texture upload producers' outputs */
 typedef struct {
     uint64_t gfx_submitted, gfx_done, compute_submitted, compute_done, cpu_landings, rt_readbacks;
+    uint64_t tex_upload_bytes; /* vk_tex_stats' cumulative upload bytes */
 } DebugStatsTransfers;
 
 /* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
@@ -88,6 +90,9 @@ int debug_stats_u64_to_int(uint64_t value);
 
 /* submitted less done clamped at 0 and INT_MAX. Pure */
 int debug_stats_pending_count(uint64_t submitted, uint64_t done);
+
+/* the texture upload rate in MiB/s from bytes over dt_ns, -1 with dt_ns 0. Pure */
+float debug_stats_upload_mb_s(uint64_t bytes_delta, uint64_t dt_ns);
 
 /* total_used_mb less the rt, tex and buf pools in MiB, clamped to 0; -1 when any input is < 0. Pure */
 int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_mb);

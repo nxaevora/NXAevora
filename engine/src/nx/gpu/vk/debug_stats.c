@@ -26,10 +26,14 @@ enum {
     MB = 1 << 20
 };
 static const uint64_t POLL_NS = 1000000000;  /* the machine is read once a second */
+static const uint64_t UPLOAD_WINDOW_NS = 1000000000ull; /* the texture upload rate window, matches POLL_NS */
 
 typedef struct {
     float ms, prep_ms, cpu_ms, wait_ms, uploads;
 } FrameRecord;
+typedef struct {
+    uint64_t ns, bytes;
+} UploadSample;
 
 static PMutex g_lock = PMUTEX_INIT;
 static FrameRecord g_ring[DEBUG_STATS_RING];
@@ -46,8 +50,11 @@ static struct {
 static int g_vram_init; /* under g_lock: 1 once g_vram holds unknown_vram(), not zeros */
 static struct {
     int submits_pending_gfx, submits_pending_compute, cpu_landings, rt_readbacks;
+    float tex_upload_mb_s;
 } g_transfers; /* the latest engine transfer snapshot, under g_lock */
 static int g_transfers_init; /* under g_lock: 1 once g_transfers holds unknown_transfers(), not zeros */
+static UploadSample g_upload_ring[DEBUG_STATS_RING]; /* the texture upload samples, under g_lock */
+static int g_upload_next, g_upload_count;            /* under g_lock */
 /* the VRAM basis of this machine, latched once under g_lock: one basis per machine, never mixed */
 enum { NVML_PENDING = 0, NVML_AVAILABLE = 1, NVML_UNAVAILABLE = 2 };
 static int g_nvml_state;
@@ -124,12 +131,45 @@ int debug_stats_pending_count(uint64_t submitted, uint64_t done) {
     return submitted > done ? debug_stats_u64_to_int(submitted - done) : 0;
 }
 
+float debug_stats_upload_mb_s(uint64_t bytes_delta, uint64_t dt_ns) {
+    if (dt_ns == 0) return -1.0f;
+    return (float)((double)bytes_delta / (double)MB / ((double)dt_ns / 1e9));
+}
+
 int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_mb) {
     int64_t pools, other;
     if (total_used_mb < 0 || rt_mb < 0 || tex_mb < 0 || buf_mb < 0) return -1;
     pools = (int64_t)rt_mb + tex_mb + buf_mb;
     other = (int64_t)total_used_mb - pools;
     return other > 0 ? (int)other : 0;
+}
+
+/* the upload sample j calls back from the newest, j below g_upload_count. Under g_lock */
+static const UploadSample* upload_back(int j) {
+    return &g_upload_ring[(g_upload_next + DEBUG_STATS_RING - 1 - j) % DEBUG_STATS_RING];
+}
+
+/* pushes one upload sample and returns the mean rate over the newest 1 s window, -1 before a full window.
+   Under g_lock */
+static float upload_rate_sample(uint64_t now_ns, uint64_t bytes) {
+    const UploadSample* base = NULL;
+    uint64_t dt_ns, delta;
+    int j;
+    g_upload_ring[g_upload_next] = (UploadSample){now_ns, bytes};
+    g_upload_next = (g_upload_next + 1) % DEBUG_STATS_RING;
+    if (g_upload_count < DEBUG_STATS_RING) ++g_upload_count;
+    for (j = 0; j < g_upload_count; ++j) {
+        const UploadSample* s = upload_back(j);
+        if (now_ns >= s->ns && now_ns - s->ns >= UPLOAD_WINDOW_NS) {
+            base = s;
+            break;
+        }
+    }
+    if (!base && g_upload_count == DEBUG_STATS_RING) base = upload_back(DEBUG_STATS_RING - 1);
+    if (!base) return -1.0f;
+    dt_ns = now_ns >= base->ns ? now_ns - base->ns : 0;
+    delta = bytes >= base->bytes ? bytes - base->bytes : 0;
+    return debug_stats_upload_mb_s(delta, dt_ns);
 }
 
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
@@ -154,6 +194,7 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
             debug_stats_pending_count(transfers->compute_submitted, transfers->compute_done);
         g_transfers.cpu_landings = debug_stats_u64_to_int(transfers->cpu_landings);
         g_transfers.rt_readbacks = debug_stats_u64_to_int(transfers->rt_readbacks);
+        g_transfers.tex_upload_mb_s = upload_rate_sample(now_ns, transfers->tex_upload_bytes);
         g_transfers_init = 1;
     }
     if (!g_first_set) {
@@ -285,6 +326,7 @@ void debug_stats_get(DebugStats* out) {
     out->submits_pending_compute = g_transfers.submits_pending_compute;
     out->cpu_landings = g_transfers.cpu_landings;
     out->rt_readbacks = g_transfers.rt_readbacks;
+    out->tex_upload_mb_s = g_transfers.tex_upload_mb_s;
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -466,6 +508,7 @@ static void unknown_vram(void) {
 static void unknown_transfers(void) {
     g_transfers.submits_pending_gfx = g_transfers.submits_pending_compute = -1;
     g_transfers.cpu_landings = g_transfers.rt_readbacks = -1;
+    g_transfers.tex_upload_mb_s = -1.0f;
 }
 
 static void machine_thread(void* arg) {

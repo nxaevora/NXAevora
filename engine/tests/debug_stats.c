@@ -163,6 +163,16 @@ static void test_transfer_converters(void) {
     check(debug_stats_pending_count((uint64_t)INT_MAX + 5, 0) == INT_MAX, "pending clamps to INT_MAX");
 }
 
+static void test_upload_rate(void) {
+    const uint64_t mb = 1ull << 20;
+    check(debug_stats_upload_mb_s(0, 0) == -1.0f, "upload rate is -1 with a zero dt");
+    check(debug_stats_upload_mb_s(10ull * mb, 0) == -1.0f, "upload rate ignores bytes with a zero dt");
+    check(float_near(debug_stats_upload_mb_s(0, 1000000000ull), 0.0f), "upload rate of 0 bytes is 0");
+    check(float_near(debug_stats_upload_mb_s(10ull * mb, 1000000000ull), 10.0f),
+          "upload rate of 10 MiB in 1 s is 10");
+    check(float_near(debug_stats_upload_mb_s(10ull * mb, 2000000000ull), 5.0f), "upload rate of 10 MiB in 2 s is 5");
+}
+
 static int vram_unknown(const DebugStats* s) {
     return s->vram_rt_count == -1 && s->vram_rt_mb == -1 && s->vram_rt_parked == -1 && s->vram_tex_count == -1 &&
            s->vram_tex_mb == -1 && s->vram_buf_count == -1 && s->vram_buf_mb == -1 && s->vram_trimmed_mb == -1 &&
@@ -171,7 +181,7 @@ static int vram_unknown(const DebugStats* s) {
 
 static int transfers_unknown(const DebugStats* s) {
     return s->submits_pending_gfx == -1 && s->submits_pending_compute == -1 && s->cpu_landings == -1 &&
-           s->rt_readbacks == -1;
+           s->rt_readbacks == -1 && s->tex_upload_mb_s == -1.0f;
 }
 
 static void test_stats(void) {
@@ -348,6 +358,36 @@ static void test_stats(void) {
               s.rt_readbacks == INT_MAX,
           "NULL transfers snapshot keeps the last values");
     check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* the upload rate is unknown until a sample is 1 s old: the zero samples above are only 10 ms apart */
+    check(s.tex_upload_mb_s == -1.0f, "upload rate is -1 before a full 1 s window");
+    transfers.tex_upload_bytes = 0;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_get(&s);
+    check(s.tex_upload_mb_s == -1.0f, "upload rate stays -1 with samples inside the window");
+    /* samples every 100 ms: at the 1 s sample the newest sample 1 s old is the baseline */
+    for (i = 0; i < 9; ++i) {
+        now += 100000000ull;
+        debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    }
+    debug_stats_get(&s);
+    check(s.tex_upload_mb_s == -1.0f, "upload rate is -1 at 900 ms");
+    transfers.tex_upload_bytes = 10ull * mb;
+    now += 100000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_get(&s);
+    check(float_near(s.tex_upload_mb_s, 10.0f), "upload rate over a full 1 s window is 10 MB/s");
+    /* a NULL transfer snapshot keeps the last upload rate */
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_get(&s);
+    check(float_near(s.tex_upload_mb_s, 10.0f), "NULL transfer snapshot keeps the last upload rate");
+    /* a counter underflow (current below the baseline) clamps the bytes delta to 0 */
+    transfers.tex_upload_bytes = 5ull * mb;
+    now += 990000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_get(&s);
+    check(s.tex_upload_mb_s == 0.0f, "upload rate clamps a counter underflow to 0");
 }
 
 int main(void) {
@@ -357,6 +397,7 @@ int main(void) {
     test_vram_converters();
     test_vram_other_mb();
     test_transfer_converters();
+    test_upload_rate();
     test_stats();
     puts("debug_stats: ok");
     return 0;

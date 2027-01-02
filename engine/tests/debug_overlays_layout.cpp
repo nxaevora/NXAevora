@@ -434,6 +434,24 @@ void FormatTransfers() {
     debug_overlay::FormatLandingsReadbacks(nullptr, sizeof out, 14, 2);
     debug_overlay::FormatLandingsReadbacks(out, 0, 14, 2);
     assert(out[0] == 'x');
+    // Texture uploads: "<count>/f . <rate> MB/s"; an unknown count or a negative or non-finite rate gives the em dash
+    // in its part.
+    debug_overlay::FormatTextureUploads(out, sizeof out, 4, 1.8f);
+    assert(std::strcmp(out, "4/f \xC2\xB7 1.8 MB/s") == 0);
+    debug_overlay::FormatTextureUploads(out, sizeof out, 4, -1.0f);
+    assert(std::strcmp(out, "4/f \xC2\xB7 \xE2\x80\x94") == 0);
+    debug_overlay::FormatTextureUploads(out, sizeof out, 4, NAN);
+    assert(std::strcmp(out, "4/f \xC2\xB7 \xE2\x80\x94") == 0);
+    debug_overlay::FormatTextureUploads(out, sizeof out, 4, INFINITY);
+    assert(std::strcmp(out, "4/f \xC2\xB7 \xE2\x80\x94") == 0);
+    debug_overlay::FormatTextureUploads(out, sizeof out, 0, 0.0f);
+    assert(std::strcmp(out, "0/f \xC2\xB7 0.0 MB/s") == 0);
+    debug_overlay::FormatTextureUploads(out, sizeof out, -1, 1.8f);
+    assert(std::strcmp(out, "\xE2\x80\x94 \xC2\xB7 1.8 MB/s") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatTextureUploads(nullptr, sizeof out, 4, 1.8f);
+    debug_overlay::FormatTextureUploads(out, 0, 4, 1.8f);
+    assert(out[0] == 'x');
 }
 
 void BoundBadgeRules() {
