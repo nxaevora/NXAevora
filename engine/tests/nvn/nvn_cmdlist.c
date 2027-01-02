@@ -1532,10 +1532,21 @@ typedef struct {
     uint64_t fail_tex;
 } MockTexLookupCtx;
 
-static int mock_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+static int mock_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen,
+                               NvnPinnedTexture** out_pin) {
     const MockTexLookupCtx* m = ctx;
+    if (out_pin) *out_pin = NULL;
     if (!epoch || (m && m->fail_tex == texture)) return 0;
-    *out_gen = epoch + 1000u;
+    const uint32_t gen = epoch + 1000u;
+    if (out_pin) {
+        NvnTexture tex = {0};
+        tex.address = texture + 0x100000000ull;
+        tex.builder.flags = epoch;
+        NvnPinnedTexture* pin = nvn_pinned_texture_new(&tex, texture, gen, epoch);
+        if (!pin) return 0;
+        *out_pin = pin;
+    }
+    *out_gen = gen;
     return 1;
 }
 
@@ -1561,7 +1572,8 @@ static void test_wave14_bake_and_chunks(void) {
     MockTexLookupCtx bad_ctx = {.fail_tex = 0x9040u};
     nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &bad_ctx, 5u);
     CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 0 && leaf_tex.asagiri_flat.tex_bind_epochs == NULL &&
-          leaf_tex.asagiri_flat.tex_checks == NULL && leaf_tex.asagiri_flat.tex_valid_obj_epoch == 0);
+          leaf_tex.asagiri_flat.tex_checks == NULL && leaf_tex.asagiri_flat.tex_pins == NULL &&
+          leaf_tex.asagiri_flat.tex_pin_count == 0 && leaf_tex.asagiri_flat.tex_valid_obj_epoch == 0);
     {
         NvnNativeBindTexture chk;
         memcpy(&chk, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[1], sizeof chk);
@@ -1572,6 +1584,14 @@ static void test_wave14_bake_and_chunks(void) {
     nvn_oplist_bake_tex_gens(&leaf_tex, mock_tex_gen_lookup, &ok_ctx, 5u);
     CHECK(leaf_tex.asagiri_flat.tex_gens_baked == 1 && leaf_tex.asagiri_flat.tex_check_count == 2u &&
           leaf_tex.asagiri_flat.tex_valid_obj_epoch == 5u);
+    CHECK(leaf_tex.asagiri_flat.tex_pin_count == 2u && leaf_tex.asagiri_flat.tex_pins != NULL);
+    if (leaf_tex.asagiri_flat.tex_pin_count == 2u)
+        for (uint32_t i = 0; i < 2u; i++) {
+            const NvnPinnedTexture* pin = leaf_tex.asagiri_flat.tex_pins[i];
+            CHECK(pin && pin->addr == leaf_tex.asagiri_flat.tex_checks[i].texture &&
+                  pin->native_epoch == leaf_tex.asagiri_flat.tex_checks[i].epoch &&
+                  pin->generation == leaf_tex.asagiri_flat.tex_checks[i].epoch + 1000u && pin->refs == 1u);
+        }
     {
         NvnNativeBindTexture chk0, chk1;
         memcpy(&chk0, leaf_tex.asagiri_flat.data + leaf_tex.asagiri_flat.tex_bind_offsets[0], sizeof chk0);
@@ -1728,6 +1748,57 @@ static void test_wave14_bake_and_chunks(void) {
     nvn_oplist_free(&root_raw);
     nvn_oplist_free(&big_ch);
     nvn_list_store_free(&s);
+}
+
+static void test_baked_pin_release_lock_free(void) {
+    const int saved_native = g_nvn_asagiri_native, saved_defer = g_nvn_defer_free;
+    g_nvn_asagiri_native = 1;
+    g_nvn_defer_free = 1;
+    NvnListStore s = {0};
+    NvnOpList list = {0};
+    NvnOpBindTexture bt = {.stage = 4, .slot = 0, .handle = 0x100};
+    NvnNativeBindTexture nb = {.header = {NVN_NATIVE_VERSION, sizeof nb}, .texture = 0x9100, .generation = 3, .resolved = 1};
+    CHECK(nvn_oplist_append(&list, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&list, NVN_OP_BIND_TEXTURE, list.ops - 1u, &nb, sizeof nb));
+    nvn_oplist_preserialize(&list);
+    MockTexLookupCtx ok_ctx = {0};
+    nvn_oplist_bake_tex_gens(&list, mock_tex_gen_lookup, &ok_ctx, 9u);
+    CHECK(list.asagiri_flat.tex_gens_baked == 1 && list.asagiri_flat.tex_pin_count == 1u &&
+          list.asagiri_flat.tex_pins && list.asagiri_flat.tex_pins[0]);
+    NvnPinnedTexture* pin = list.asagiri_flat.tex_pins[0];
+    CHECK(pin && pin->addr == 0x9100u && pin->native_epoch == 3u && pin->generation == 1003u && pin->refs == 1u);
+
+    /* Publish and detach through the deferred batch: nvn_free_drain -> nvn_oplist_free decrements the pin ref
+       with no lock. Hold an extra ref so the decrement is observable. */
+    const uint64_t h = nvn_list_publish(&s, &list);
+    CHECK(h != 0 && pin->refs == 1u);
+    nvn_pinned_texture_retain(pin);
+    CHECK(pin->refs == 2u);
+    NvnFreeBatch batch = {0};
+    nvn_list_unref_batch(&s, h, &batch);
+    CHECK(batch.count == 1u && pin->refs == 2u);
+    nvn_free_drain(&batch);
+    CHECK(pin->refs == 1u);
+
+    /* Immediate nvn_oplist_free path (W29 command_buffer_drop_immediate) decrements the pin ref once. */
+    NvnOpList open = {0};
+    CHECK(nvn_oplist_append(&open, NVN_OP_BIND_TEXTURE, &bt, sizeof bt));
+    CHECK(nvn_oplist_side_append(&open, NVN_OP_BIND_TEXTURE, open.ops - 1u, &nb, sizeof nb));
+    nvn_oplist_preserialize(&open);
+    nvn_oplist_bake_tex_gens(&open, mock_tex_gen_lookup, &ok_ctx, 9u);
+    CHECK(open.asagiri_flat.tex_pin_count == 1u && open.asagiri_flat.tex_pins && open.asagiri_flat.tex_pins[0]);
+    NvnPinnedTexture* pin_open = open.asagiri_flat.tex_pins[0];
+    CHECK(pin_open && pin_open->refs == 1u);
+    nvn_pinned_texture_retain(pin_open);
+    nvn_oplist_free(&open);
+    CHECK(pin_open->refs == 1u);
+    CHECK(!open.asagiri_flat.tex_pins && !open.asagiri_flat.tex_pin_count);
+
+    nvn_pinned_texture_release(pin_open);
+    nvn_pinned_texture_release(pin);
+    nvn_list_store_free(&s);
+    g_nvn_defer_free = saved_defer;
+    g_nvn_asagiri_native = saved_native;
 }
 
 typedef struct {
@@ -2189,6 +2260,7 @@ int main(void) {
     test_asagiri_serialize_op_budget();
     test_asagiri_serialize_list_segs();
     test_wave14_bake_and_chunks();
+    test_baked_pin_release_lock_free();
     test_wave16_list_pool();
     test_wave18_side_pool_and_gb2();
     test_owner_claim();

@@ -8,6 +8,7 @@ WDiag* w_gpu;
 #define OBJTAB_MIN_CAPACITY 256u
 #define OBJTAB_MAX_LOAD_NUM 3u /* grow when used slots pass 3/4 of the capacity */
 #define OBJTAB_MAX_LOAD_DEN 4u
+#define OBJTAB_GEN_MAX (NVN_PIN_GEN_BIT - 1u) /* the pin tag bit stays clear of real generations and epochs */
 
 static uint32_t hash_addr(uint64_t addr, uint32_t mask) {
     return (uint32_t)(((addr >> 2) * 0x9E3779B97F4A7C15ull) >> 32) & mask;
@@ -75,9 +76,17 @@ NvnObj* nvn_objtab_find(const NvnObjTab* t, uint64_t addr) {
     return o && o->kind != NVN_OBJ_NONE ? o : NULL;
 }
 
-/* a fresh non-zero native epoch; 0 is never one (skip it on wrap) */
+/* a fresh non-zero object generation in [1, 0x7FFFFFFF]; the pin tag bit is never set */
+static uint32_t take_generation(NvnObjTab* t) {
+    if (t->next_generation >= OBJTAB_GEN_MAX) t->next_generation = 1;
+    else t->next_generation++;
+    return t->next_generation;
+}
+
+/* a fresh non-zero native epoch in [1, 0x7FFFFFFF]; the pin tag bit is never set */
 static uint32_t take_native_epoch(NvnObjTab* t) {
-    if (++t->next_native_epoch == 0) t->next_native_epoch = 1;
+    if (t->next_native_epoch >= OBJTAB_GEN_MAX) t->next_native_epoch = 1;
+    else t->next_native_epoch++;
     return t->next_native_epoch;
 }
 
@@ -112,7 +121,7 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
     free(o->data);
     o->data = data;
     o->kind = kind;
-    o->generation = ++t->next_generation;
+    o->generation = take_generation(t);
     o->native_epoch = take_native_epoch(t);
     o->native_finalized = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
@@ -142,7 +151,7 @@ int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     o->data = NULL;
     o->kind = NVN_OBJ_NONE;
     o->native_finalized = 1;
-    o->generation = ++t->next_generation; /* a recorded handle to the removed record no longer matches */
+    o->generation = take_generation(t); /* a recorded handle to the removed record no longer matches */
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
     if (touch_buf) nvn_objtab_buf_seq_end(t, addr);
     if (touch_pool) nvn_objtab_pool_seq_end(t);
@@ -241,6 +250,18 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < t->capacity; i++) n += t->slot[i].addr && t->slot[i].kind == (uint32_t)kind;
     return n;
+}
+
+NvnPinnedTexture* nvn_objtab_pin_texture(const NvnObjTab* t, uint64_t addr, uint32_t epoch, uint32_t* out_gen) {
+    if (!t || !epoch || !addr) return NULL;
+    const NvnObj* o = nvn_objtab_find(t, addr);
+    if (!o || o->kind != (uint32_t)NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
+        !o->generation)
+        return NULL;
+    NvnPinnedTexture* record = nvn_pinned_texture_new((const NvnTexture*)o->data, addr, o->generation, epoch);
+    if (!record) return NULL;
+    if (out_gen) *out_gen = o->generation;
+    return record;
 }
 
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;

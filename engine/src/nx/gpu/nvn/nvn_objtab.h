@@ -2,9 +2,11 @@
    Copyright 2026 the NXAevora contributors */
 #ifndef SNX_NVN_OBJTAB_H
 #define SNX_NVN_OBJTAB_H
+#include "nx/gpu/nvn/nvn_params.h"
 #include "nx/thread_profile.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 /* The host's records of the NVN objects, keyed by the guest address of the object (nvn-design.md, 2-1). The guest
    memory of an object is never written: the game allocates it, and the host keeps its own state here. The table does
@@ -53,6 +55,43 @@ typedef struct {
     uint8_t native_finalized;  /* 1 when native_finalize ran or the record was removed */
     void* data;                /* the host state, zero filled at creation */
 } NvnObj;
+
+/* Tag bit of a wire texture generation that names a pinned record by native epoch. Real object generations and
+   native epochs stay below this bit. */
+#define NVN_PIN_GEN_BIT 0x80000000u
+
+/* An immutable texture descriptor record keyed by (addr, generation, native_epoch). EndRecording pins the record
+   for every unique texture bind of a baked list; QueueSubmit keeps one more ref through asagiri_submission_submit.
+   The refcount is atomic and release needs no lock, so nvn_oplist_free and W29 drains may decrement it without
+   objs_lock. A record is freed only when its last reference goes. */
+typedef struct NvnPinnedTexture {
+    uint64_t addr;
+    uint32_t generation;
+    uint32_t native_epoch;
+    uint32_t refs;
+    NvnTexture texture;
+} NvnPinnedTexture;
+
+static inline NvnPinnedTexture* nvn_pinned_texture_new(const NvnTexture* source, uint64_t addr, uint32_t generation,
+                                                       uint32_t native_epoch) {
+    NvnPinnedTexture* record = (NvnPinnedTexture*)calloc(1, sizeof *record);
+    if (!record) return NULL;
+    record->addr = addr;
+    record->generation = generation;
+    record->native_epoch = native_epoch;
+    record->refs = 1u;
+    if (source) record->texture = *source;
+    return record;
+}
+
+static inline NvnPinnedTexture* nvn_pinned_texture_retain(NvnPinnedTexture* record) {
+    if (record) __atomic_fetch_add(&record->refs, 1u, __ATOMIC_RELAXED);
+    return record;
+}
+
+static inline void nvn_pinned_texture_release(NvnPinnedTexture* record) {
+    if (record && __atomic_fetch_sub(&record->refs, 1u, __ATOMIC_ACQ_REL) == 1u) free(record);
+}
 
 /* Callbacks for indexes derived from the table. forget runs before a live record is replaced or removed. */
 typedef void (*NvnObjTabForgetFn)(void* ctx, uint64_t addr, uint32_t kind, void* data);
@@ -161,6 +200,9 @@ int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 /* 1 when the live record at addr has this kind and was not finalized yet: marks it native_finalized */
 int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind);
 uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
+/* Caller holds objs_lock shared. Makes a new record with one ref from the live texture at addr that matches epoch
+   and is not finalized, or NULL. On success *out_gen is its object generation. */
+NvnPinnedTexture* nvn_objtab_pin_texture(const NvnObjTab* t, uint64_t addr, uint32_t epoch, uint32_t* out_gen);
 
 /* Atomic 1 while an Asagiri instance is live and has not fallen back; 0 otherwise (including standalone tests). */
 extern int g_nvn_asagiri_live;

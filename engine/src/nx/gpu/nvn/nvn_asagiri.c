@@ -184,6 +184,11 @@ static int g_asagiri_active_calls; /* atomic: calls between admission and return
 static AsagiriInFlight* g_asagiri_in_flight;
 static int* g_asagiri_current_sync_done;
 static AsagiriInFlight* g_asagiri_current_submission; /* the submission that runs submission_submit on this thread */
+/* Pinned texture records of the submission in flight (sink->tex_pins while asagiri_submission_submit runs). The
+   callback object_find resolves by (addr, generation) from this set; asagiri_unpin_all releases the refs after the
+   submit returns. flight lock for set/clear, immutable while set. */
+static NvnPinnedTexture** g_asagiri_current_tex_pins;
+static uint32_t g_asagiri_current_tex_pin_count;
 static PMutex g_asagiri_in_flight_lock = PMUTEX_INIT;
 static uint64_t g_asagiri_sync_token; /* in-flight lock */
 static uint64_t g_asagiri_frame_number; /* GPU thread only */
@@ -762,15 +767,11 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
     pm_lock(&g_asagiri_in_flight_lock);
     AsagiriInFlight* submission = g_asagiri_current_submission;
     const uint64_t submission_token = submission ? submission->sync_token : 0;
+    NvnPinnedTexture** pinned_set = g_asagiri_current_tex_pins;
+    const uint32_t pinned_count = g_asagiri_current_tex_pin_count;
     pm_unlock(&g_asagiri_in_flight_lock);
     if (!submission) {
         WARN("asagiri: object_find refused object=%llx: no active submission\n", (unsigned long long)address);
-        return false;
-    }
-    NvnObjTab* objs = nvn_asagiri_objtab();
-    PMutex* lock = nvn_asagiri_objs_lock();
-    if (!objs || !lock) {
-        WARN("asagiri: object_find refused object=%llx: object table is not available\n", (unsigned long long)address);
         return false;
     }
     asagiri_object_kind kind = ASAGIRI_OBJECT_TEXTURE;
@@ -783,22 +784,62 @@ static bool asagiri_cb_object_find(void* user_data, uint64_t address, uint64_t g
         asagiri_sync_desc sync;
     } snapshot = {0};
     const char* reason = NULL;
-    pm_lock_shared(lock);
-    if (!nvn_objtab_valid(objs, address, (uint32_t)generation)) {
-        reason = "the address and generation do not name a live object";
-    } else {
-        const NvnObj* object = nvn_objtab_find(objs, address);
-        if (!object || !object->data) {
-            reason = "the object record has no data";
-        } else if (object->native_finalized) {
-            reason = "the native object was finalized";
-        } else if (!asagiri_object_type(object->kind, &kind, &payload_size)) {
-            reason = "the object kind is not an Asagiri object";
-        } else {
-            reason = asagiri_copy_object(objs, object, &snapshot);
+    /* Tagged generations name an immutable pinned texture record by native epoch. The tagged path takes no
+       objs_lock and never falls through to the live object table. Untagged generations use the live table only. */
+    const NvnPinnedTexture* pinned = NULL;
+    if (generation & NVN_PIN_GEN_BIT) {
+        const uint32_t pin_epoch = (uint32_t)(generation & ~NVN_PIN_GEN_BIT);
+        if (!pin_epoch) {
+            WARN("asagiri: object_find refused object=%llx: tagged generation has epoch 0\n",
+                 (unsigned long long)address);
+            return false;
+        }
+        if (pinned_set) {
+            for (uint32_t i = 0; i < pinned_count; i++) {
+                const NvnPinnedTexture* p = pinned_set[i];
+                if (p && p->addr == address && p->native_epoch == pin_epoch) {
+                    pinned = p;
+                    break;
+                }
+            }
+        }
+        if (!pinned) {
+            WARN("asagiri: object_find refused object=%llx generation=%llu: no pinned record for this epoch\n",
+                 (unsigned long long)address, (unsigned long long)generation);
+            return false;
         }
     }
-    pm_unlock_shared(lock);
+    if (pinned) {
+        if (!asagiri_object_type(NVN_OBJ_TEXTURE, &kind, &payload_size)) {
+            reason = "the object kind is not an Asagiri object";
+        } else {
+            reason = asagiri_copy_texture(&pinned->texture, &snapshot.texture);
+        }
+    } else {
+        NvnObjTab* objs = nvn_asagiri_objtab();
+        PMutex* lock = nvn_asagiri_objs_lock();
+        if (!objs || !lock) {
+            WARN("asagiri: object_find refused object=%llx: object table is not available\n",
+                 (unsigned long long)address);
+            return false;
+        }
+        pm_lock_shared(lock);
+        if (!nvn_objtab_valid(objs, address, (uint32_t)generation)) {
+            reason = "the address and generation do not name a live object";
+        } else {
+            const NvnObj* object = nvn_objtab_find(objs, address);
+            if (!object || !object->data) {
+                reason = "the object record has no data";
+            } else if (object->native_finalized) {
+                reason = "the native object was finalized";
+            } else if (!asagiri_object_type(object->kind, &kind, &payload_size)) {
+                reason = "the object kind is not an Asagiri object";
+            } else {
+                reason = asagiri_copy_object(objs, object, &snapshot);
+            }
+        }
+        pm_unlock_shared(lock);
+    }
     if (reason) {
         WARN("asagiri: object_find refused object=%llx generation=%llu: %s\n", (unsigned long long)address,
              (unsigned long long)generation, reason);
@@ -2868,6 +2909,12 @@ static void asagiri_unpin_all(NvnListStore* store, PMutex* lock, NvnAsagiriSegSi
         list_unlock_ex(lock);
         nvn_free_drain(&batch);
     }
+    /* The submission's extra refs on the pinned texture records go after asagiri_submission_submit returns. The
+       lists keep their own base refs (released lock-free in nvn_asagiri_buffer_free from nvn_oplist_free). */
+    for (uint32_t i = 0; i < sink->tex_pin_count; i++) nvn_pinned_texture_release(sink->tex_pins[i]);
+    free(sink->tex_pins);
+    sink->tex_pins = NULL;
+    sink->tex_pin_count = sink->tex_pin_cap = 0;
     if (sink->items && sink->items != sink->stack_items) free(sink->items);
     if (sink->validate_items && sink->validate_items != sink->stack_validate_items) free(sink->validate_items);
     sink->items = sink->stack_items;
@@ -2919,6 +2966,20 @@ int asagiri_effects_store_frame(uint64_t sync_token, uint64_t frame_number, cons
 void asagiri_effects_clear_vfog_on(uint64_t sync_token) { (void)sync_token; }
 int vk_vfog_direct_disabled(void) { return 0; }
 int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    (void)state;
+    if (out_bytes) *out_bytes = NULL;
+    if (out_size) *out_size = 0;
+    return 0;
+}
+int asagiri_effects_grade_wanted(void) { return 0; }
+void asagiri_effects_scan_grade_slice(AsagiriEffectGradeScan* scan, const uint8_t* data, size_t length,
+                                      AsagiriEffectFrameState* out_state) {
+    (void)scan;
+    (void)data;
+    (void)length;
+    (void)out_state;
+}
+int asagiri_effects_build_grade_copy(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
     (void)state;
     if (out_bytes) *out_bytes = NULL;
     if (out_size) *out_size = 0;
@@ -3828,22 +3889,51 @@ typedef struct {
     uint32_t epoch, gen;
 } AsagiriTexGenSlot;
 
-static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cache[64], uint64_t texture,
-                                         uint32_t epoch, uint32_t* out_gen) {
-    if (!epoch) return 0;
+/* The pinned record matching (texture, native_epoch) in one record list, or NULL. */
+static const NvnPinnedTexture* asagiri_find_pin_in(NvnPinnedTexture* const* pins, uint32_t count, uint64_t texture,
+                                                   uint32_t epoch) {
+    if (!pins) return NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        const NvnPinnedTexture* pin = pins[i];
+        if (pin && pin->addr == texture && pin->native_epoch == epoch && pin->generation) return pin;
+    }
+    return NULL;
+}
+
+static const NvnPinnedTexture* asagiri_find_tex_pin(const NvnAsagiriBuffer* meta, const NvnAsagiriSegSink* sink,
+                                                    uint64_t texture, uint32_t epoch) {
+    const NvnPinnedTexture* pin =
+        meta ? asagiri_find_pin_in(meta->tex_pins, meta->tex_pin_count, texture, epoch) : NULL;
+    if (!pin && sink) pin = asagiri_find_pin_in(sink->tex_pins, sink->tex_pin_count, texture, epoch);
+    return pin;
+}
+
+static inline int asagiri_lookup_tex_gen(NvnObjTab* objs, AsagiriTexGenSlot cache[64], const NvnAsagiriBuffer* meta,
+                                         const NvnAsagiriSegSink* sink, uint64_t texture, uint32_t epoch,
+                                         uint32_t* out_gen, int* used_pin) {
+    if (!objs || !cache || !out_gen || !epoch) return 0;
+    if (used_pin) *used_pin = 0;
     AsagiriTexGenSlot* slot = &cache[((uint32_t)(texture >> 4) * 2654435761u) & 63u];
     if (slot->gen && slot->texture == texture && slot->epoch == epoch) {
         *out_gen = slot->gen;
+        if (used_pin) *used_pin = (slot->gen & NVN_PIN_GEN_BIT) != 0;
         return 1;
     }
     const NvnObj* o = nvn_objtab_find(objs, texture);
-    if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
-        !o->generation)
-        return 0;
+    uint32_t gen = 0;
+    if (o && o->kind == NVN_OBJ_TEXTURE && o->data && !o->native_finalized && o->native_epoch == epoch && o->generation)
+        gen = o->generation;
+    else {
+        /* A texture finalized or reinitialized after EndRecording resolves from the pinned record instead. */
+        const NvnPinnedTexture* pin = asagiri_find_tex_pin(meta, sink, texture, epoch);
+        if (!pin) return 0;
+        gen = NVN_PIN_GEN_BIT | pin->native_epoch;
+        if (used_pin) *used_pin = 1;
+    }
     slot->texture = texture;
     slot->epoch = epoch;
-    slot->gen = o->generation;
-    *out_gen = o->generation;
+    slot->gen = gen;
+    *out_gen = gen;
     return 1;
 }
 
@@ -3876,7 +3966,7 @@ static int asagiri_private_list(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* 
    by object generation. Validate the epoch after dropping lists_lock, and translate only the private copy.
    The list may be pinned and shared across submits, including after a texture is reinitialized in place. */
 static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagiriBuffer* scratch,
-                                          asagiri_command_list* wire) {
+                                          asagiri_command_list* wire, const NvnAsagiriSegSink* sink) {
     if (!meta->has_texture_binds) return 1;
     if (!asagiri_private_list(meta, scratch, wire)) return 0;
     NvnObjTab* objs = nvn_asagiri_objtab();
@@ -3896,7 +3986,7 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
             memcpy(&bind, side, sizeof bind);
             if (bind.resolved) {
                 uint32_t gen = 0;
-                if (!asagiri_lookup_tex_gen(objs, cache, bind.texture, bind.generation, &gen)) {
+                if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen, NULL)) {
                     ok = 0;
                     break;
                 }
@@ -3920,7 +4010,8 @@ static int asagiri_texture_generations_ex(const NvnAsagiriBuffer* meta, NvnAsagi
                 memcpy(&bind, side, sizeof bind);
                 if (bind.resolved) {
                     uint32_t gen = 0;
-                    if (!asagiri_lookup_tex_gen(objs, cache, bind.texture, bind.generation, &gen)) break;
+                    if (!asagiri_lookup_tex_gen(objs, cache, meta, sink, bind.texture, bind.generation, &gen, NULL))
+                        break;
                     memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
                 }
             }
@@ -3968,9 +4059,9 @@ static int asagiri_typed_binds(NvnAsagiriBuffer* buffer) {
 
 /* Return the number of lists prepared, or the index of the first rejected list. The effect scanner
    needs the original epochs. The renderer needs object generations or typed payloads after the scan. */
-static uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnAsagiriBuffer* buffers,
-                                      asagiri_command_list* lists, uint32_t count, AsagiriEffectFrameState* state,
-                                      int typed_binds) {
+static uint32_t asagiri_prepare_lists_sink(const NvnAsagiriBuffer* const* metas, NvnAsagiriBuffer* buffers,
+                                           asagiri_command_list* lists, uint32_t count, AsagiriEffectFrameState* state,
+                                           int typed_binds, NvnAsagiriSegSink* sink) {
     const int scan = asagiri_effects_enabled();
     if (scan) {
         for (uint32_t i = 0; i < count; i++)
@@ -3993,7 +4084,7 @@ static uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnA
             wire->data = buffers[i].data;
             wire->length = buffers[i].used;
         }
-        if (!asagiri_texture_generations_ex(meta, &buffers[i], wire)) break;
+        if (!asagiri_texture_generations_ex(meta, &buffers[i], wire, sink)) break;
         if (typed_binds && meta->has_bind_side) {
             if (!asagiri_private_list(meta, &buffers[i], wire) || !asagiri_typed_binds(&buffers[i])) break;
             wire->length = buffers[i].used;
@@ -4001,6 +4092,12 @@ static uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnA
     }
     if (gen_t0) __atomic_fetch_add(&g_asagiri_rb_ser_gen_ns, asagiri_mono_ns() - gen_t0, __ATOMIC_RELAXED);
     return i;
+}
+
+static inline uint32_t asagiri_prepare_lists(const NvnAsagiriBuffer* const* metas, NvnAsagiriBuffer* buffers,
+                                             asagiri_command_list* lists, uint32_t count, AsagiriEffectFrameState* state,
+                                             int typed_binds) {
+    return asagiri_prepare_lists_sink(metas, buffers, lists, count, state, typed_binds, NULL);
 }
 
 B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
@@ -4104,7 +4201,7 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                         root_pinned[i] = 1;
                         step_ok = 1;
                     }
-                } else {
+                } else if (nvn_asagiri_sink_pin_flat(&sink, &list->asagiri_flat)) {
                     metas[i] = &list->asagiri_flat;
                     cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
                                                                         .version = ASAGIRI_INTERFACE_VERSION,
@@ -4122,7 +4219,9 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                 step_ok = (b ? nvn_asagiri_serialize_list_segs_diag(&buffers[i], list, list->side, &serializer, &sink, b)
                              : nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink)) &&
                           !stats.budget_exhausted;
-            } else if (!sink.oom && nvn_asagiri_serialize_list(&buffers[i], list, list->side, &serializer) &&
+            } else if (!sink.oom &&
+                       (sink.scratch_idx = i, sink.root_handle = handles[i],
+                        nvn_asagiri_serialize_list_segs(&buffers[i], list, list->side, &serializer, &sink)) &&
                        !stats.budget_exhausted) {
                 metas[i] = &buffers[i];
                 cmd_lists[list_offset + i] = (asagiri_command_list){.size = sizeof(asagiri_command_list),
@@ -4146,8 +4245,8 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
     int lists_oom = 0;
     if (i == count && count) {
         if (!allow_split) {
-            i = asagiri_prepare_lists(metas, buffers, cmd_lists + list_offset, count, &effect_state,
-                                      SNX_ASAGIRI_TYPED_BINDS);
+            i = asagiri_prepare_lists_sink(metas, buffers, cmd_lists + list_offset, count, &effect_state,
+                                           SNX_ASAGIRI_TYPED_BINDS, &sink);
         } else {
             const uint64_t gen_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
             uint32_t fail_root = count;
@@ -4158,28 +4257,83 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                 const uint64_t check_epoch = nvn_objtab_tex_epoch(objs);
                 for (uint32_t v = 0; v < sink.validate_count; v++) {
                     const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
-                    int ok = 1;
+                    int ok = 1, flat_used_pin = 0;
                     for (uint32_t k = 0; k < flat->tex_check_count; k++) {
                         if (b) ++b->c.checks;
                         uint32_t gen = 0;
-                        if (!asagiri_lookup_tex_gen(objs, cache, flat->tex_checks[k].texture,
-                                                    flat->tex_checks[k].epoch, &gen)) {
+                        int used_pin = 0;
+                        if (!asagiri_lookup_tex_gen(objs, cache, flat, &sink, flat->tex_checks[k].texture,
+                                                    flat->tex_checks[k].epoch, &gen, &used_pin)) {
                             ok = 0;
                             break;
                         }
+                        if (used_pin) flat_used_pin = 1;
                     }
                     if (!ok) {
                         fail_root = 0;
                         break;
                     }
-                    __atomic_store_n(&((NvnAsagiriBuffer*)flat)->tex_valid_obj_epoch, check_epoch, __ATOMIC_RELEASE);
+                    /* A flat that resolved through a pin keeps its old stamp and is rewritten below. */
+                    if (!flat_used_pin)
+                        __atomic_store_n(&((NvnAsagiriBuffer*)flat)->tex_valid_obj_epoch, check_epoch,
+                                         __ATOMIC_RELEASE);
                 }
                 pm_unlock_shared(objs_lock);
+                if (fail_root == count) {
+                    uint32_t rewrite_count = 0;
+                    for (uint32_t v = 0; v < sink.validate_count; v++) {
+                        const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
+                        if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) != check_epoch)
+                            rewrite_count++;
+                    }
+                    if (rewrite_count) {
+                        const uint32_t base = scratch.cap;
+                        NvnAsagiriBuffer* grown = NULL;
+                        if (base <= UINT32_MAX - rewrite_count &&
+                            (size_t)(base + rewrite_count) <= SIZE_MAX / sizeof *grown)
+                            grown = realloc(scratch.buffers, (size_t)(base + rewrite_count) * sizeof *grown);
+                        if (!grown) {
+                            WARN("asagiri: out of memory for %u pinned texture rewrites\n", rewrite_count);
+                            fail_root = 0;
+                        } else {
+                            memset(grown + base, 0, (size_t)rewrite_count * sizeof *grown);
+                            buffers = scratch.buffers = grown;
+                            scratch.cap = base + rewrite_count;
+                            uint32_t next = base;
+                            for (uint32_t v = 0; v < sink.validate_count; v++) {
+                                const NvnAsagiriBuffer* flat = sink.validate_items[v].flat;
+                                if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) == check_epoch)
+                                    continue;
+                                NvnAsagiriBuffer* copy = &buffers[next];
+                                asagiri_command_list tmp = {.data = flat->data, .length = flat->used};
+                                if (!asagiri_texture_generations_ex(flat, copy, &tmp, &sink)) {
+                                    WARN("asagiri: pinned texture rewrite failed for a validated flat\n");
+                                    fail_root = 0;
+                                    break;
+                                }
+                                int referenced = 0;
+                                for (uint32_t s = 0; s < sink.count; s++) {
+                                    NvnAsagiriWireSeg* seg = &sink.items[s];
+                                    if (seg->pinned != flat) continue;
+                                    seg->pinned = NULL;
+                                    seg->scratch_idx = next;
+                                    referenced = 1;
+                                }
+                                if (!referenced) {
+                                    WARN("asagiri: pinned texture flat has no pinned segment\n");
+                                    fail_root = 0;
+                                    break;
+                                }
+                                next++;
+                            }
+                        }
+                    }
+                }
             }
             for (uint32_t r = 0; fail_root == count && r < count; r++) {
                 if (root_pinned[r] || !buffers[r].has_texture_binds) continue;
                 asagiri_command_list tmp = {.data = buffers[r].data, .length = buffers[r].used};
-                if (!asagiri_texture_generations_ex(&buffers[r], &buffers[r], &tmp)) {
+                if (!asagiri_texture_generations_ex(&buffers[r], &buffers[r], &tmp, &sink)) {
                     fail_root = r;
                     break;
                 }
@@ -4191,7 +4345,7 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
                     continue;
                 const uint32_t r = seg->scratch_idx;
                 asagiri_command_list tmp = {.data = seg->pinned->data, .length = seg->pinned->used};
-                if (!asagiri_texture_generations_ex(seg->pinned, &buffers[r], &tmp)) {
+                if (!asagiri_texture_generations_ex(seg->pinned, &buffers[r], &tmp, &sink)) {
                     fail_root = r;
                     break;
                 }
@@ -4262,6 +4416,15 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
         __atomic_store_n(&g_nvn_asagiri_live, 0, __ATOMIC_RELEASE);
         return 0;
     }
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    if (final_wire_count > list_offset && asagiri_effects_grade_wanted()) {
+        AsagiriEffectGradeScan grade_scan;
+        memset(&grade_scan, 0, sizeof grade_scan);
+        for (uint32_t s = list_offset; s < final_wire_count && !grade_scan.stopped; s++)
+            asagiri_effects_scan_grade_slice(&grade_scan, (const uint8_t*)cmd_lists[s].data, cmd_lists[s].length,
+                                             &effect_state);
+    }
+#endif
     uint8_t present_bind_buf[ASAGIRI_PRESENT_BIND_BYTES];
     VkSemaphore ready_sem = VK_NULL_HANDLE;
     if (present) {
@@ -4347,6 +4510,28 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
         if (mute_wanted) asagiri_effects_clear_vfog_on(sync_token);
     }
     const int have_mute = mute_bind.data != NULL;
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    uint8_t* grade_bytes = NULL;
+    uint32_t grade_size = 0;
+    asagiri_host_buffer_bind grade_bind = {0};
+    /* The grade copy is owned by the engine and freed after asagiri_submission_submit returns; the lib copies it
+       during the call. A refusal sends the frame with the game's bank 3 unchanged. */
+    if (asagiri_effects_build_grade_copy(&effect_state, &grade_bytes, &grade_size) && grade_bytes && grade_size) {
+        grade_bind = (asagiri_host_buffer_bind){.stage = ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT,
+                                                .slot = 0u,
+                                                .size = grade_size,
+                                                .data = grade_bytes,
+                                                .program_address = effect_state.grade_program};
+    } else {
+        free(grade_bytes);
+        grade_bytes = NULL;
+        grade_size = 0;
+    }
+    asagiri_host_buffer_bind host_binds[2];
+    uint32_t host_bind_count = 0;
+    if (have_mute) host_binds[host_bind_count++] = mute_bind;
+    if (grade_bind.data != NULL) host_binds[host_bind_count++] = grade_bind;
+#endif
 #else
     /* V4 cannot override the game's fog buffer. Leave fog to the game on that interface. */
     effect_state.vfog_on = 0;
@@ -4367,7 +4552,10 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
         .frame_number = frame_number,
         .completion_fence = (asagiri_vulkan_handle)(uintptr_t)fence,
         .is_frame_last = req->is_frame_last ? 1u : 0u,
-#if ASAGIRI_INTERFACE_VERSION >= 5u
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+        .host_buffer_count = host_bind_count,
+        .host_buffers = host_bind_count ? host_binds : NULL,
+#elif ASAGIRI_INTERFACE_VERSION >= 5u
         .host_buffer_count = have_mute ? 1u : 0u,
         .host_buffers = have_mute ? &mute_bind : NULL,
 #endif
@@ -4377,12 +4565,21 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
     int sync_done_seen = 0;
     g_asagiri_current_sync_done = &sync_done_seen;
     g_asagiri_current_submission = entry;
+    /* 1C boundary contract: asagiri_submission_submit calls callbacks.object_find synchronously. The engine owns the
+       pinned texture records and keeps one extra ref on each until asagiri_unpin_all releases them after the call
+       returns. No engine lock is held across asagiri_submission_submit: this flight lock is released below, and
+       inside object_find the objs_lock shared path is released before the flight lock is taken. */
+    g_asagiri_current_tex_pins = sink.tex_pins;
+    g_asagiri_current_tex_pin_count = sink.tex_pin_count;
     pm_unlock(&g_asagiri_in_flight_lock);
     own_watch_begin();
     const uint64_t sub_t0 = g_asagiri_profile_on ? asagiri_mono_ns() : 0;
     const uint64_t submit_start = w_start(w_gpu);
     const asagiri_result result = asagiri_submission_submit(instance, &submission, &reason);
     w_end(w_gpu, W_SUBMIT, submit_start, 0);
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    free(grade_bytes);
+#endif
 #if ASAGIRI_INTERFACE_VERSION >= 5u
     free(mute_bytes);
 #endif
@@ -4481,6 +4678,8 @@ B26_INLINE int asagiri_submit_frame(B26Job* b, const NvnAsagiriSubmitReq* req) {
     }
     g_asagiri_current_submission = NULL;
     g_asagiri_current_sync_done = NULL;
+    g_asagiri_current_tex_pins = NULL;
+    g_asagiri_current_tex_pin_count = 0;
     pm_unlock(&g_asagiri_in_flight_lock);
     B26_START(b);
     asagiri_unpin_all(store, lists_lock, &sink);

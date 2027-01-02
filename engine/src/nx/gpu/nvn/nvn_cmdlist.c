@@ -659,6 +659,9 @@ B26_INLINE int asagiri_copy_flat_slice(B26Job* b, NvnAsagiriBuffer* out, const N
     out->ops += slice_ops;
     out->has_bind_side |= flat->has_bind_side;
     if (flat->has_texture_binds) {
+        if (sink && !(sink->allow_split && flat->tex_gens_baked) &&
+            !nvn_asagiri_sink_pin_flat(sink, flat))
+            return 0;
         if (sink && sink->allow_split && flat->tex_gens_baked) {
             if (!nvn_asagiri_sink_note_baked(b, sink, flat, list_handle, 0)) return 0;
         } else if (flat->tex_bind_overflow || !flat->tex_bind_offsets || base > UINT32_MAX) {
@@ -967,6 +970,9 @@ int nvn_asagiri_serialize_list_segs_diag(NvnAsagiriBuffer* out, const NvnOpList*
 }
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
+    /* Lock-free atomic release (decision 4): nvn_oplist_free runs from W29 drains without objs_lock. */
+    for (uint32_t i = 0; i < buffer->tex_pin_count; i++) nvn_pinned_texture_release(buffer->tex_pins[i]);
+    free(buffer->tex_pins);
     free(buffer->data);
     free(buffer->tex_bind_offsets);
     free(buffer->tex_bind_epochs);
@@ -1124,13 +1130,15 @@ out:
 
 /* Bake object generations into an immutable preserialized list before publish, recording
    unique (texture, native_epoch) pairs for O(1) tex_epoch submit validation and original
-   epochs for dynamic effects restore. Fails closed with rollback on any invalid texture. */
+   epochs for dynamic effects restore. Each unique pair also pins an immutable texture descriptor record
+   (one ref owned by the flat; see nvn_asagiri_buffer_free for the lock-free release).
+   Fails closed with rollback on any invalid texture or a lookup that cannot pin. */
 void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const void* ctx, uint64_t tex_epoch) {
     if (!list || !lookup || !tex_epoch) return;
     if (list->asagiri_flat_state != NVN_FLAT_READY && list->asagiri_flat_state != NVN_FLAT_CHUNKS) return;
     NvnAsagiriBuffer* flat = &list->asagiri_flat;
     if (!flat->has_texture_binds || flat->tex_bind_overflow || !flat->tex_bind_offsets || !flat->tex_bind_count ||
-        flat->tex_gens_baked)
+        flat->tex_gens_baked || flat->tex_pins)
         return;
     const uint32_t n = flat->tex_bind_count;
     uint32_t* epochs = malloc((size_t)n * sizeof *epochs);
@@ -1141,6 +1149,7 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
     } BakeSlot;
     BakeSlot cache[64] = {0};
     NvnAsagiriTexCheck* checks = NULL;
+    NvnPinnedTexture** pins = NULL;
     uint32_t check_count = 0, check_cap = 0;
     uint32_t patched = 0;
     for (uint32_t k = 0; k < n; k++) {
@@ -1160,7 +1169,11 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
         if (in_cache) {
             gen = slot->gen;
         } else {
-            if (!lookup(ctx, bind.texture, bind.generation, &gen) || !gen) goto rollback;
+            NvnPinnedTexture* pin = NULL;
+            if (!lookup(ctx, bind.texture, bind.generation, &gen, &pin) || !gen || !pin) {
+                nvn_pinned_texture_release(pin);
+                goto rollback;
+            }
             slot->texture = bind.texture;
             slot->epoch = bind.generation;
             slot->gen = gen;
@@ -1174,14 +1187,31 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
             if (!dup) {
                 if (check_count == check_cap) {
                     const size_t cur = check_cap;
-                    if (cur > UINT32_MAX / 2u || cur > SIZE_MAX / 2u / sizeof *checks) goto rollback;
+                    if (cur > UINT32_MAX / 2u || cur > SIZE_MAX / 2u / sizeof *checks ||
+                        cur > SIZE_MAX / 2u / sizeof *pins) {
+                        nvn_pinned_texture_release(pin);
+                        goto rollback;
+                    }
                     const uint32_t next_cap = check_cap ? check_cap * 2u : 16u;
                     NvnAsagiriTexCheck* next = realloc(checks, (size_t)next_cap * sizeof *next);
-                    if (!next) goto rollback;
+                    if (!next) {
+                        nvn_pinned_texture_release(pin);
+                        goto rollback;
+                    }
                     checks = next;
+                    NvnPinnedTexture** next_pins = realloc(pins, (size_t)next_cap * sizeof *next_pins);
+                    if (!next_pins) {
+                        nvn_pinned_texture_release(pin);
+                        goto rollback;
+                    }
+                    pins = next_pins;
                     check_cap = next_cap;
                 }
-                checks[check_count++] = (NvnAsagiriTexCheck){bind.texture, bind.generation};
+                checks[check_count] = (NvnAsagiriTexCheck){bind.texture, bind.generation};
+                pins[check_count] = pin;
+                check_count++;
+            } else {
+                nvn_pinned_texture_release(pin);
             }
         }
         memcpy(side + offsetof(NvnNativeBindTexture, generation), &gen, sizeof gen);
@@ -1191,6 +1221,9 @@ void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const v
     flat->tex_checks = checks;
     flat->tex_check_count = check_count;
     flat->tex_check_cap = check_cap;
+    flat->tex_pins = pins;
+    flat->tex_pin_count = check_count;
+    flat->tex_pin_cap = check_cap;
     flat->tex_gens_baked = 1;
     __atomic_store_n(&flat->tex_valid_obj_epoch, tex_epoch, __ATOMIC_RELEASE);
     return;
@@ -1199,8 +1232,11 @@ rollback:
         uint8_t* side = flat->data + flat->tex_bind_offsets[j];
         memcpy(side + offsetof(NvnNativeBindTexture, generation), &epochs[j], sizeof(uint32_t));
     }
+    if (pins)
+        for (uint32_t j = 0; j < check_count; j++) nvn_pinned_texture_release(pins[j]);
     free(epochs);
     free(checks);
+    free(pins);
 }
 
 #define ASAGIRI_INSERT_MIN_CAPACITY 256u
@@ -1629,7 +1665,8 @@ void nvn_list_unref_batch(NvnListStore* s, uint64_t handle, NvnFreeBatch* batch)
             if (side_pool_try_return(s, list->side)) list->side = NULL;
             if (g_nvn_defer_free && batch && batch->count < NVN_FREE_BATCH_MAX &&
                 (list->data || list->side || list->marks || list->asagiri_chunks || list->asagiri_flat.data ||
-                 list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks)) {
+                 list->asagiri_flat.tex_bind_offsets || list->asagiri_flat.tex_bind_epochs || list->asagiri_flat.tex_checks ||
+                 list->asagiri_flat.tex_pins)) {
                 batch->detached[batch->count++] = *list;
                 if (p2_current()) p2_current()->detached++;
                 w_note(w_store, W_DETACH);

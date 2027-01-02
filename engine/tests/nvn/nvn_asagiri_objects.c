@@ -295,7 +295,10 @@ int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list
 
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
+    for (uint32_t i = 0; i < buffer->tex_pin_count; i++) nvn_pinned_texture_release(buffer->tex_pins[i]);
+    free(buffer->tex_pins);
     free(buffer->data);
+    free(buffer->tex_checks);
     *buffer = (NvnAsagiriBuffer){0};
 }
 
@@ -754,7 +757,7 @@ static void test_texture_identities(void) {
     memcpy(raw + sizeof header + 1, &bind, sizeof bind);
     asagiri_command_list wire = {.data = raw, .length = sizeof raw};
     NvnAsagiriBuffer scratch = {.has_texture_binds = 1};
-    CHECK(asagiri_texture_generations_ex(&scratch, &scratch, &wire));
+    CHECK(asagiri_texture_generations_ex(&scratch, &scratch, &wire, NULL));
     CHECK(wire.data == scratch.data && wire.data != raw);
     NvnNativeBindTexture mapped;
     memcpy(&mapped, scratch.data + sizeof header + 1, sizeof mapped);
@@ -762,7 +765,7 @@ static void test_texture_identities(void) {
     CHECK(!memcmp(raw + sizeof header + 1, &bind, sizeof bind));
     CHECK(nvn_objtab_native_reinit(&g_objtab, addr, NVN_OBJ_TEXTURE));
     wire.data = raw;
-    CHECK(!asagiri_texture_generations_ex(&scratch, &scratch, &wire));
+    CHECK(!asagiri_texture_generations_ex(&scratch, &scratch, &wire, NULL));
     nvn_asagiri_buffer_free(&scratch);
 
     /* W6-D1 offset-indexed fast path + 64-entry stack cache (kills M2): repeated valid bind hits cache,
@@ -787,7 +790,7 @@ static void test_texture_identities(void) {
     NvnAsagiriBuffer meta = {.has_texture_binds = 1, .tex_bind_offsets = offs, .tex_bind_count = 3};
     NvnAsagiriBuffer priv = {0};
     asagiri_command_list mwire = {.data = multi, .length = sizeof multi};
-    CHECK(asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    CHECK(asagiri_texture_generations_ex(&meta, &priv, &mwire, NULL));
     CHECK(mwire.data == priv.data && mwire.data != multi);
     for (int k = 0; k < 3; k++) {
         NvnNativeBindTexture got = {0};
@@ -799,11 +802,11 @@ static void test_texture_identities(void) {
     b1_stale.generation = ep1 + 1u;
     memcpy(multi + offs[2], &b1_stale, sizeof b1_stale);
     mwire.data = multi;
-    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire, NULL));
     /* Overflow fallback path also rejects the stale 3rd bind cleanly. */
     meta.tex_bind_overflow = 1;
     mwire.data = multi;
-    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire));
+    CHECK(!asagiri_texture_generations_ex(&meta, &priv, &mwire, NULL));
     nvn_asagiri_buffer_free(&priv);
 
     CHECK(nvn_objtab_native_finalize(&g_objtab, addr, NVN_OBJ_TEXTURE));

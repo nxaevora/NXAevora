@@ -19,6 +19,7 @@
 #include "nx/gpu/vk/bls.h"
 #include "nx/gpu/vk/foliage.h"
 #include "nx/gpu/vk/foliage_math.h"
+#include "nx/gpu/vk/temporal_math.h"
 #include "nx/gpu/vk/vfog.h"
 #include "nx/gpu/vk/vfog_math.h"
 #include "nx/gpu/vk/vfog_shaft_math.h"
@@ -63,7 +64,8 @@ enum {
     ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_0 = 1u << 7,
     ASAGIRI_EFFECT_LOG_ZERO_SHADOW_CASCADE_1 = 1u << 8,
     ASAGIRI_EFFECT_LOG_NO_VFOG_DIRECT = 1u << 9,
-    ASAGIRI_EFFECT_LOG_VFOG_ALIAS = 1u << 10
+    ASAGIRI_EFFECT_LOG_VFOG_ALIAS = 1u << 10,
+    ASAGIRI_EFFECT_LOG_MULTI_COMPOSITE = 1u << 11
 };
 
 PMutex g_asagiri_effect_lock = PMUTEX_INIT;
@@ -1210,6 +1212,66 @@ int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_
     *out_bytes = bytes;
     *out_size = size;
     return 1;
+}
+
+int asagiri_effects_grade_wanted(void) { return !vk_grade_is_neutral(); }
+
+/* One wire slice of the read-only grade scan: the last fragment bind and its uniform slot 0, then the composite check
+   at a draw. A malformed entry stops the slice without a change to any captured grade entry. */
+void asagiri_effects_scan_grade_slice(AsagiriEffectGradeScan* scan, const uint8_t* data, size_t length,
+                                      AsagiriEffectFrameState* out_state) {
+    if (!scan || !out_state || !data || scan->stopped) return;
+    size_t offset = 0;
+    while (offset + sizeof(NvnAsagiriEntryHeader) <= length && !scan->stopped) {
+        NvnAsagiriEntryHeader h;
+        memcpy(&h, data + offset, sizeof h);
+        if (h.bytes > length - offset - sizeof h) break;
+        const uint8_t* raw = data + offset + sizeof h;
+        if (h.raw_bytes > h.bytes || h.native_bytes > h.bytes - h.raw_bytes) break;
+        if (h.code == NVN_OP_BIND_PROGRAM && h.raw_bytes >= sizeof(NvnOpBindProgram)) {
+            NvnOpBindProgram op;
+            memcpy(&op, raw, sizeof op);
+            if (op.stage_mask & (1u << NVN_PROGRAM_STAGE_FRAGMENT)) scan->fs_program = op.program;
+        } else if (h.code == NVN_OP_BIND_BUFFER && h.raw_bytes >= sizeof(NvnOpBindBuffer)) {
+            NvnOpBindBuffer op;
+            memcpy(&op, raw, sizeof op);
+            if (op.kind == NVN_BIND_UNIFORM && op.stage == ASAGIRI_EFFECT_BIND_STAGE_FRAGMENT && op.slot == 0u) {
+                scan->bank3_addr = op.addr;
+                scan->bank3_size = op.size;
+                scan->bank3_valid = 1;
+            }
+        } else if (h.code == NVN_OP_DRAW && h.raw_bytes >= sizeof(NvnOpDraw)) {
+            if (scan->fs_program && scan->bank3_valid && scan->bank3_addr) {
+                if (scan->fs_program != scan->checked_program) {
+                    const uint64_t hash =
+                        asagiri_effect_program_hash(scan->fs_program, NVN_PROGRAM_STAGE_FRAGMENT, NULL);
+                    scan->checked_program = scan->fs_program;
+                    scan->is_composite = temporal_readers_program(hash) == 2;
+                }
+                if (scan->is_composite) {
+                    if (!out_state->grade_valid) {
+                        out_state->grade_program = scan->fs_program;
+                        out_state->grade_bank3_addr = scan->bank3_addr;
+                        out_state->grade_bank3_size = scan->bank3_size;
+                        out_state->grade_valid = 1u;
+                    } else if (out_state->grade_program != scan->fs_program) {
+                        if (asagiri_effect_log_once(ASAGIRI_EFFECT_LOG_MULTI_COMPOSITE))
+                            WARN("asagiri: colour grade keeps the first of two composite programs in one submission\n");
+                        scan->stopped = 1;
+                    }
+                }
+            }
+        }
+        offset += sizeof h + h.bytes;
+    }
+}
+
+int asagiri_effects_build_grade_copy(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    if (!out_bytes || !out_size) return 0;
+    *out_bytes = NULL;
+    *out_size = 0;
+    if (!state || !state->grade_valid || !state->grade_program) return 0;
+    return vk_grade_build_host_copy(state->grade_bank3_addr, state->grade_bank3_size, out_bytes, out_size);
 }
 
 static const AsagiriEffectTargetDesc* asagiri_effect_find_target(const AsagiriEffectTargetDesc* targets,

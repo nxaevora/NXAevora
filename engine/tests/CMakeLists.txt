@@ -827,6 +827,20 @@ snx_test_target(snx-test-grade-math 11)
 target_link_libraries(snx-test-grade-math PRIVATE m)
 add_test(NAME grade_math COMMAND snx-test-grade-math)
 
+# The colour grade host copy and neutrality check (src/nx/gpu/vk/grade.c) with guest memory and staging mocks.
+add_executable(snx-test-grade-copy grade_copy.c)
+snx_test_target(snx-test-grade-copy 11)
+add_test(NAME grade_copy COMMAND snx-test-grade-copy)
+if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    target_compile_definitions(snx-test-grade-copy PRIVATE SNX_GRADE_COPY_TEST=1 VK_NO_PROTOTYPES)
+    target_include_directories(snx-test-grade-copy PRIVATE "${volk_SOURCE_DIR}"
+                                                             "${VulkanMemoryAllocator_SOURCE_DIR}/include")
+    target_link_libraries(snx-test-grade-copy PRIVATE Vulkan::Headers)
+    if(NOT WIN32)
+        target_link_libraries(snx-test-grade-copy PRIVATE m)
+    endif()
+endif()
+
 # The boundary to an upscaler's module (src/nx/gpu/vk/upscaler.h), no SDK, no GPU: five stand-ins, loaded through the
 # runtime's own loader by a host that sends sentinels through every call. The stand-ins use nothing of the C++
 # library, so they depend on system files only. The host is named in the temporal family, which the PC's tests run.

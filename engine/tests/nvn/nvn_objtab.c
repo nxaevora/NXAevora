@@ -459,6 +459,78 @@ static void test_tex_epoch(void) {
     nvn_objtab_free(&t);
 }
 
+static void test_pinned_texture_records(void) {
+    NvnObjTab t = {0};
+    NvnObj* o = nvn_objtab_put(&t, 0x7000, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(o && o->data);
+    if (!o || !o->data) {
+        nvn_objtab_free(&t);
+        return;
+    }
+    NvnTexture* tex = (NvnTexture*)o->data;
+    tex->address = 0x123456789ull;
+    tex->builder.flags = 0xABCu;
+    tex->layout.width = 640u;
+    const uint32_t gen = o->generation, epoch = o->native_epoch;
+    const NvnTexture snapshot = *tex;
+    uint32_t out_gen = 0;
+    NvnPinnedTexture* pin = nvn_objtab_pin_texture(&t, 0x7000, epoch, &out_gen);
+    CHECK(pin && out_gen == gen && pin->addr == 0x7000 && pin->generation == gen && pin->native_epoch == epoch);
+    CHECK(pin && pin->refs == 1u && pin->texture.address == snapshot.address &&
+          pin->texture.builder.flags == snapshot.builder.flags && pin->texture.layout.width == snapshot.layout.width);
+    CHECK(!nvn_objtab_pin_texture(&t, 0x7000, epoch + 1u, &out_gen)); /* wrong epoch */
+    CHECK(!nvn_objtab_pin_texture(&t, 0x7100, epoch, &out_gen));      /* no record */
+    CHECK(!nvn_objtab_pin_texture(&t, 0x7000, 0u, &out_gen));         /* epoch 0 never matches */
+
+    /* In-place reinit changes epoch and live bytes; the pinned snapshot stays immutable. */
+    memset(o->data, 0x55, sizeof(NvnTexture));
+    CHECK(nvn_objtab_native_reinit(&t, 0x7000, NVN_OBJ_TEXTURE));
+    CHECK(pin && pin->texture.address == snapshot.address && pin->texture.builder.flags == snapshot.builder.flags &&
+          pin->refs == 1u);
+    uint32_t gen2 = 0;
+    NvnPinnedTexture* pin2 = nvn_objtab_pin_texture(&t, 0x7000, o->native_epoch, &gen2);
+    CHECK(pin2 && pin2 != pin && gen2 == gen && pin2->native_epoch == o->native_epoch);
+    CHECK(pin2 && pin2->texture.address == 0x5555555555555555ull && pin2->refs == 1u);
+
+    /* Finalize refuses new pins but old pins stay readable. A put that replaces the record changes the generation. */
+    CHECK(nvn_objtab_native_finalize(&t, 0x7000, NVN_OBJ_TEXTURE));
+    CHECK(!nvn_objtab_pin_texture(&t, 0x7000, o->native_epoch, &gen2));
+    CHECK(pin && pin2 && pin->refs == 1u && pin2->refs == 1u);
+    NvnObj* replaced = nvn_objtab_put(&t, 0x7000, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(replaced && replaced->generation != gen);
+    CHECK(pin && pin->generation == gen && pin->refs == 1u);
+
+    /* Atomic retain/release balance and free at 0. */
+    CHECK(nvn_pinned_texture_retain(pin) == pin && __atomic_load_n(&pin->refs, __ATOMIC_RELAXED) == 2u);
+    nvn_pinned_texture_release(pin);
+    CHECK(__atomic_load_n(&pin->refs, __ATOMIC_RELAXED) == 1u);
+    nvn_pinned_texture_release(pin);
+    CHECK(__atomic_load_n(&pin2->refs, __ATOMIC_RELAXED) == 1u);
+    nvn_pinned_texture_release(pin2);
+    nvn_objtab_free(&t);
+}
+
+static void test_pin_gen_bit_wrap(void) {
+    NvnObjTab t = {0};
+    t.next_generation = 0x7FFFFFFFu;
+    t.next_native_epoch = 0x7FFFFFFFu;
+    NvnObj* o = nvn_objtab_put(&t, 0xE000, NVN_OBJ_TEXTURE, 8);
+    CHECK(o);
+    if (!o) {
+        nvn_objtab_free(&t);
+        return;
+    }
+    CHECK(o->generation == 1u && o->native_epoch == 1u);
+    CHECK((o->generation & NVN_PIN_GEN_BIT) == 0 && (o->native_epoch & NVN_PIN_GEN_BIT) == 0);
+    t.next_generation = 0x7FFFFFFFu;
+    t.next_native_epoch = 0x7FFFFFFFu;
+    CHECK(nvn_objtab_native_reinit(&t, 0xE000, NVN_OBJ_TEXTURE));
+    CHECK(o->generation == 1u && o->native_epoch == 1u);
+    CHECK((o->generation & NVN_PIN_GEN_BIT) == 0 && (o->native_epoch & NVN_PIN_GEN_BIT) == 0);
+    CHECK(t.next_generation == 0x7FFFFFFFu && t.next_native_epoch == 1u);
+    nvn_objtab_free(&t);
+}
+
 int main(void) {
     test_put_find();
     test_replace();
@@ -474,6 +546,8 @@ int main(void) {
     test_native_bind_texture_valid();
     test_native_descriptor_pool_valid();
     test_tex_epoch();
+    test_pinned_texture_records();
+    test_pin_gen_bit_wrap();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

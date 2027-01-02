@@ -52,6 +52,7 @@ static void* test_realloc(void* p, size_t size) {
 #pragma GCC diagnostic pop
 #undef calloc
 #undef realloc
+#include "nx/gpu/vk/grade.c"
 #include "nx/gpu/vk/foliage.c"
 /* The direct vfog adapter's platform and engine dependencies, mocked for vfog.c. */
 static u64 mock_plat_ns_now = 1000000ull;
@@ -186,6 +187,14 @@ static void guest_store_f32(uint64_t addr, float value) {
 #define TEST_PROG_SHADOW_A 0x3200ull
 #define TEST_PROG_SHADOW_B 0x3300ull
 #define TEST_PROG_SKY 0x3400ull
+#define TEST_PROG_COMPOSITE_A 0x3500ull
+#define TEST_PROG_COMPOSITE_B 0x3600ull
+#define TEST_PROG_NONCOMPOSITE 0x3700ull
+/* The two composite fragment program hashes of temporal_readers_program (temporal_math.h). */
+#define TEST_COMPOSITE_HASH_A 0x8a160a27d90af72dull
+#define TEST_COMPOSITE_HASH_B 0x63b3848c1a6e23e0ull
+/* A reader program hash that temporal_readers_program classifies as 0, not 2. */
+#define TEST_NONCOMPOSITE_HASH 0x21fbfbecbf90f4a3ull
 
 #define TEST_BANK1 0x400100ull
 #define TEST_BANK3 0x400140ull
@@ -2698,9 +2707,127 @@ static void test_ao_off_zero_overhead(void) {
     free_buffers(buffers, 4u);
 }
 
+/* With AO, foliage and volumetric fog off, non-neutral grading does not enable effects scanning, and wanted is 1. */
+static void test_grade_wanted_with_effects_off(void) {
+    reset_all_effects();
+    g_settings.ambient_occlusion = AO_MODE_OFF;
+    g_settings.ao_strength = 1.0f;
+    g_settings.foliage_light = 0;
+    g_settings.volumetric_fog = 0;
+    g_settings.saturation = 1.2f;
+    g_settings.contrast = 1.0f;
+    g_settings.brightness = 1.0f;
+    g_settings.color_temperature = 0.0f;
+    CHECK(asagiri_effects_enabled() == 0);
+    CHECK(asagiri_effects_grade_wanted() == 1);
+    g_settings.saturation = GRADE_SATURATION_NEUTRAL;
+    CHECK(asagiri_effects_grade_wanted() == 0);
+}
+
+/* Two wire slices: program and fragment uniform slot 0 in slice 0, the draw in slice 1. */
+static void test_grade_scan_two_slices(void) {
+    reset_all_effects();
+    g_settings.saturation = 1.2f;
+    g_settings.contrast = 1.0f;
+    g_settings.brightness = 1.0f;
+    g_settings.color_temperature = 0.0f;
+    setup_objects();
+    add_program_obj(TEST_PROG_COMPOSITE_A, 0x500u, TEST_COMPOSITE_HASH_A);
+    NvnAsagiriBuffer first = {0}, second = {0};
+    append_bind_program(&first, TEST_PROG_COMPOSITE_A);
+    append_bind_uniform(&first, 0u, TEST_BANK3, TEST_BANK3_SIZE);
+    append_draw(&second);
+    AsagiriEffectGradeScan scan = {0};
+    AsagiriEffectFrameState state = {0};
+    asagiri_effects_scan_grade_slice(&scan, first.data, first.used, &state);
+    asagiri_effects_scan_grade_slice(&scan, second.data, second.used, &state);
+    CHECK(state.grade_valid == 1);
+    CHECK(state.grade_program == TEST_PROG_COMPOSITE_A);
+    CHECK(state.grade_bank3_addr == TEST_BANK3);
+    CHECK(state.grade_bank3_size == TEST_BANK3_SIZE);
+    CHECK(state.valid == 0);
+    CHECK(scan.stopped == 0);
+    buffer_free(&first);
+    buffer_free(&second);
+}
+
+/* Two distinct composite programs in one submission: stop, log once and keep the first captured program. */
+static void test_grade_scan_second_composite_stops(void) {
+    reset_all_effects();
+    g_settings.saturation = 1.2f;
+    setup_objects();
+    add_program_obj(TEST_PROG_COMPOSITE_A, 0x500u, TEST_COMPOSITE_HASH_A);
+    add_program_obj(TEST_PROG_COMPOSITE_B, 0x600u, TEST_COMPOSITE_HASH_B);
+    NvnAsagiriBuffer wire = {0};
+    append_bind_program(&wire, TEST_PROG_COMPOSITE_A);
+    append_bind_uniform(&wire, 0u, TEST_BANK3, TEST_BANK3_SIZE);
+    append_draw(&wire);
+    append_bind_program(&wire, TEST_PROG_COMPOSITE_B);
+    append_bind_uniform(&wire, 0u, TEST_BANK3 + 0x10u, TEST_BANK3_SIZE);
+    append_draw(&wire);
+    AsagiriEffectGradeScan scan = {0};
+    AsagiriEffectFrameState state = {0};
+    mock_effect_log_calls = 0;
+    mock_effect_warn_calls = 0;
+    mock_effect_last_log[0] = '\0';
+    asagiri_effects_scan_grade_slice(&scan, wire.data, wire.used, &state);
+    CHECK(scan.stopped == 1);
+    CHECK(state.grade_valid == 1);
+    CHECK(state.grade_program == TEST_PROG_COMPOSITE_A);
+    CHECK(state.grade_bank3_addr == TEST_BANK3);
+    CHECK(state.grade_bank3_size == TEST_BANK3_SIZE);
+    CHECK(mock_effect_warn_calls == 1);
+    AsagiriEffectGradeScan scan2 = {0};
+    AsagiriEffectFrameState state2 = {0};
+    asagiri_effects_scan_grade_slice(&scan2, wire.data, wire.used, &state2);
+    CHECK(scan2.stopped == 1 && state2.grade_program == TEST_PROG_COMPOSITE_A);
+    CHECK(mock_effect_warn_calls == 1);
+    buffer_free(&wire);
+}
+
+/* A non-composite program with a nonzero hash is not captured as the grade program and does not stop the scan. */
+static void test_grade_scan_noncomposite_keeps_scanning(void) {
+    reset_all_effects();
+    g_settings.saturation = 1.2f;
+    g_settings.contrast = 1.0f;
+    g_settings.brightness = 1.0f;
+    g_settings.color_temperature = 0.0f;
+    setup_objects();
+    add_program_obj(TEST_PROG_NONCOMPOSITE, 0x700u, TEST_NONCOMPOSITE_HASH);
+    NvnAsagiriBuffer noncomposite = {0};
+    append_bind_program(&noncomposite, TEST_PROG_NONCOMPOSITE);
+    append_bind_uniform(&noncomposite, 0u, TEST_BANK3, TEST_BANK3_SIZE);
+    append_draw(&noncomposite);
+    AsagiriEffectGradeScan scan = {0};
+    AsagiriEffectFrameState state = {0};
+    mock_effect_log_calls = 0;
+    mock_effect_warn_calls = 0;
+    mock_effect_last_log[0] = '\0';
+    asagiri_effects_scan_grade_slice(&scan, noncomposite.data, noncomposite.used, &state);
+    CHECK(state.grade_valid == 0);
+    CHECK(scan.stopped == 0);
+    CHECK(mock_effect_warn_calls == 0);
+    add_program_obj(TEST_PROG_COMPOSITE_A, 0x500u, TEST_COMPOSITE_HASH_A);
+    NvnAsagiriBuffer composite = {0};
+    append_bind_program(&composite, TEST_PROG_COMPOSITE_A);
+    append_bind_uniform(&composite, 0u, TEST_BANK3, TEST_BANK3_SIZE);
+    append_draw(&composite);
+    asagiri_effects_scan_grade_slice(&scan, composite.data, composite.used, &state);
+    CHECK(state.grade_valid == 1);
+    CHECK(state.grade_program == TEST_PROG_COMPOSITE_A);
+    CHECK(scan.stopped == 0);
+    CHECK(mock_effect_warn_calls == 0);
+    buffer_free(&noncomposite);
+    buffer_free(&composite);
+}
+
 int main(void) {
     set_vulkan_handles();
     test_typed_bind_validation();
+    test_grade_wanted_with_effects_off();
+    test_grade_scan_two_slices();
+    test_grade_scan_second_composite_stops();
+    test_grade_scan_noncomposite_keeps_scanning();
     test_prepare_effect_lists();
     test_ao_off_zero_overhead();
     test_ao_direct_and_guards();
