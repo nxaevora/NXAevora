@@ -163,6 +163,13 @@ static void test_transfer_converters(void) {
     check(debug_stats_pending_count((uint64_t)INT_MAX + 5, 0) == INT_MAX, "pending clamps to INT_MAX");
 }
 
+static void test_runtime_delta(void) {
+    check(debug_stats_counter_delta(10, 7) == 3, "runtime delta 10 from 7 is 3");
+    check(debug_stats_counter_delta(5, 5) == 0, "runtime delta 5 from 5 is 0");
+    check(debug_stats_counter_delta(5, 9) == 0, "runtime delta clamps an underflow to 0");
+    check(debug_stats_counter_delta((uint64_t)INT_MAX + 5, 0) == INT_MAX, "runtime delta clamps to INT_MAX");
+}
+
 static void test_upload_rate(void) {
     const uint64_t mb = 1ull << 20;
     check(debug_stats_upload_mb_s(0, 0) == -1.0f, "upload rate is -1 with a zero dt");
@@ -184,6 +191,11 @@ static int transfers_unknown(const DebugStats* s) {
            s->rt_readbacks == -1 && s->tex_upload_mb_s == -1.0f;
 }
 
+static int runtime_unknown(const DebugStats* s) {
+    return s->pipes_gfx == -1 && s->pipes_compute == -1 && s->prewarm_made == -1 && s->prewarm_left == -1 &&
+           s->pipeline_wait_hits == -1 && s->draws_per_frame == -1 && s->dispatches_per_frame == -1;
+}
+
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
@@ -192,22 +204,26 @@ static void test_stats(void) {
     debug_stats_get(&s);
     check(vram_unknown(&s), "VRAM fields start unknown");
     check(transfers_unknown(&s), "transfer fields start unknown");
+    check(runtime_unknown(&s), "runtime fields start unknown");
+    check(s.pipeline_wait_ms_avg == -1.0f, "avg wait starts unknown");
     /* the first present latches the clock; plat_ns() is 0 there and moves after */
     g_fake_ns = 0;
-    debug_stats_frame(now, 0, 0, 0, NULL, NULL);
+    debug_stats_frame(now, 0, 0, 0, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.uptime_s == 0.0f, "uptime before the clock moves");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields start unknown");
     check(s.commit_used_mb == -1 && s.commit_total_mb == -1, "commit fields start unknown");
     check(vram_unknown(&s), "VRAM fields stay unknown with NULL");
     check(transfers_unknown(&s), "transfer fields stay unknown with NULL");
+    check(runtime_unknown(&s), "runtime fields stay unknown with NULL");
+    check(s.pipeline_wait_ms_avg == -1.0f, "avg wait stays unknown without a record");
     g_fake_ns = 2500000000ull;
     debug_stats_get(&s);
     check(s.uptime_s == 2.5f, "uptime after a zero first plat_ns");
     check(s.frame_count == 0, "no record from the first frame");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     /* zero frame deltas: the mean is 0, so cpu_percent is -1 */
-    for (i = 0; i < 5; ++i) debug_stats_frame(now, 0, 0, 0, NULL, NULL);
+    for (i = 0; i < 5; ++i) debug_stats_frame(now, 0, 0, 0, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.frame_count == 5, "five zero-delta frames");
     check(s.fps == -1.0f, "fps is -1 with a zero span");
@@ -216,11 +232,11 @@ static void test_stats(void) {
     /* 130 more frames: the first 10 are 20 ms and the other 120 are 10 ms */
     for (i = 0; i < 10; ++i) {
         now += 20000000ull;
-        debug_stats_frame(now, 0, 0, 0, NULL, NULL);
+        debug_stats_frame(now, 0, 0, 0, NULL, NULL, NULL);
     }
     for (i = 0; i < 120; ++i) {
         now += 10000000ull;
-        debug_stats_frame(now, 0, 0, 0, NULL, NULL);
+        debug_stats_frame(now, 0, 0, 0, NULL, NULL, NULL);
     }
     g_fake_ns = 10000000000ull;
     debug_stats_get(&s);
@@ -240,7 +256,7 @@ static void test_stats(void) {
        last AVERAGED_FRAMES (60) records because GetProcessTimes is too coarse for a single frame */
     now += 10000000ull;
     g_fake_cpu_ns += 2000000ull;
-    debug_stats_frame(now, 3000000ull, 10, 4, NULL, NULL);
+    debug_stats_frame(now, 3000000ull, 10, 4, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
     /* cpu_ms: 59 zero records + one 2.0 record over 60 = 2.0/60 */
@@ -249,7 +265,7 @@ static void test_stats(void) {
     check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
     now += 10000000ull;
     g_fake_cpu_ns += 5000000ull;
-    debug_stats_frame(now, 7000000ull, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 7000000ull, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
     /* cpu_ms: 58 zero records + 2.0 + 5.0 over 60 = 7.0/60 */
@@ -258,14 +274,14 @@ static void test_stats(void) {
     check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
     /* a frame with no CPU reading stores -1; the mean skips it and averages the remaining valid records */
     g_fake_cpu_ns = 0;
-    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     /* cpu_ms: 57 zero records + 2.0 + 5.0 over 59 valid = 7.0/59 (the -1 record is skipped) */
     check(float_near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
     /* the engine's VRAM pools: a zero snapshot updates all eight fields immediately */
     DebugStatsVramPools pools = {0};
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, &pools, NULL);
+    debug_stats_frame(now, 0, 25, 9, &pools, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_rt_count == 0 && s.vram_rt_mb == 0 && s.vram_rt_parked == 0 && s.vram_tex_count == 0 &&
               s.vram_tex_mb == 0 && s.vram_buf_count == 0 && s.vram_buf_mb == 0 && s.vram_trimmed_mb == 0,
@@ -282,7 +298,7 @@ static void test_stats(void) {
     pools.buf_bytes = 7ull * mb + mb - 1;
     pools.trimmed_bytes = 2048ull * mb;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, &pools, NULL);
+    debug_stats_frame(now, 0, 25, 9, &pools, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_rt_count == 12 && s.vram_rt_mb == 256 && s.vram_rt_parked == 3 && s.vram_tex_count == 40 &&
               s.vram_tex_mb == 1536 && s.vram_buf_count == 8 && s.vram_buf_mb == 7 && s.vram_trimmed_mb == 2048,
@@ -290,7 +306,7 @@ static void test_stats(void) {
     check(!strcmp(s.commit, "test"), "commit is the test one");
     /* a NULL snapshot keeps the last VRAM values */
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_rt_count == 12 && s.vram_rt_mb == 256 && s.vram_rt_parked == 3 && s.vram_tex_count == 40 &&
               s.vram_tex_mb == 1536 && s.vram_buf_count == 8 && s.vram_buf_mb == 7 && s.vram_trimmed_mb == 2048,
@@ -300,7 +316,7 @@ static void test_stats(void) {
     pools.has_heap_used = 1;
     pools.heap_used_bytes = 2000ull * mb;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, &pools, NULL);
+    debug_stats_frame(now, 0, 25, 9, &pools, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_driver_other_mb == -1, "Driver & other stays -1 while NVML is pending with a heap sample");
     /* the plat_thread stub returns -1: the basis latches to the VMA heap usage */
@@ -312,18 +328,18 @@ static void test_stats(void) {
     pools.has_heap_used = 0;
     pools.heap_used_bytes = 2000ull * mb;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, &pools, NULL);
+    debug_stats_frame(now, 0, 25, 9, &pools, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_driver_other_mb == -1, "Driver & other is -1 without a heap sample");
     pools.has_heap_used = 1;
     pools.heap_used_bytes = 100ull * mb;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, &pools, NULL);
+    debug_stats_frame(now, 0, 25, 9, &pools, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_driver_other_mb == 0, "Driver & other clamps a negative heap less pools to 0");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.vram_driver_other_mb == 0 && s.vram_rt_mb == 256 && s.vram_tex_mb == 1536 && s.vram_buf_mb == 7,
           "NULL snapshot keeps the last Driver & other and pools");
@@ -331,7 +347,7 @@ static void test_stats(void) {
     /* the engine's transfer counters: a zero snapshot updates all four fields immediately */
     DebugStatsTransfers transfers = {0};
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     debug_stats_get(&s);
     check(s.submits_pending_gfx == 0 && s.submits_pending_compute == 0 && s.cpu_landings == 0 && s.rt_readbacks == 0,
           "zero transfers snapshot updates all four fields");
@@ -344,7 +360,7 @@ static void test_stats(void) {
     transfers.cpu_landings = 14;
     transfers.rt_readbacks = (uint64_t)INT_MAX + 5;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     debug_stats_get(&s);
     check(s.submits_pending_gfx == 3 && s.submits_pending_compute == 0 && s.cpu_landings == 14 &&
               s.rt_readbacks == INT_MAX,
@@ -352,7 +368,7 @@ static void test_stats(void) {
     check(!strcmp(s.commit, "test"), "commit is the test one");
     /* a NULL transfer snapshot keeps the last values */
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(s.submits_pending_gfx == 3 && s.submits_pending_compute == 0 && s.cpu_landings == 14 &&
               s.rt_readbacks == INT_MAX,
@@ -362,32 +378,94 @@ static void test_stats(void) {
     check(s.tex_upload_mb_s == -1.0f, "upload rate is -1 before a full 1 s window");
     transfers.tex_upload_bytes = 0;
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     debug_stats_get(&s);
     check(s.tex_upload_mb_s == -1.0f, "upload rate stays -1 with samples inside the window");
     /* samples every 100 ms: at the 1 s sample the newest sample 1 s old is the baseline */
     for (i = 0; i < 9; ++i) {
         now += 100000000ull;
-        debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+        debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     }
     debug_stats_get(&s);
     check(s.tex_upload_mb_s == -1.0f, "upload rate is -1 at 900 ms");
     transfers.tex_upload_bytes = 10ull * mb;
     now += 100000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     debug_stats_get(&s);
     check(float_near(s.tex_upload_mb_s, 10.0f), "upload rate over a full 1 s window is 10 MB/s");
     /* a NULL transfer snapshot keeps the last upload rate */
     now += 10000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, NULL);
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
     debug_stats_get(&s);
     check(float_near(s.tex_upload_mb_s, 10.0f), "NULL transfer snapshot keeps the last upload rate");
     /* a counter underflow (current below the baseline) clamps the bytes delta to 0 */
     transfers.tex_upload_bytes = 5ull * mb;
     now += 990000000ull;
-    debug_stats_frame(now, 0, 25, 9, NULL, &transfers);
+    debug_stats_frame(now, 0, 25, 9, NULL, &transfers, NULL);
     debug_stats_get(&s);
     check(s.tex_upload_mb_s == 0.0f, "upload rate clamps a counter underflow to 0");
+    /* the engine's runtime counters: NULL keeps the unknown values before the first snapshot */
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
+    debug_stats_get(&s);
+    check(runtime_unknown(&s), "NULL runtime snapshot keeps the fields unknown");
+    /* the first snapshot sets the cumulative fields; the per-frame draws wait for the second */
+    DebugStatsRuntime runtime = {0};
+    runtime.gfx_pipes = 7;
+    runtime.compute_pipes = 3;
+    runtime.prewarm_made = 20;
+    runtime.prewarm_left = 4;
+    runtime.wait_hits = 11;
+    runtime.draws = 100;
+    runtime.dispatches = 5;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, &runtime);
+    debug_stats_get(&s);
+    check(s.pipes_gfx == 7 && s.pipes_compute == 3 && s.prewarm_made == 20 && s.prewarm_left == 4 &&
+              s.pipeline_wait_hits == 11,
+          "first runtime snapshot sets the cumulative fields");
+    check(s.draws_per_frame == -1 && s.dispatches_per_frame == -1, "draws and dispatches wait for frame 2");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* the second snapshot sets the draws and dispatches per frame as deltas */
+    runtime.gfx_pipes = 8;
+    runtime.compute_pipes = 4;
+    runtime.prewarm_made = 21;
+    runtime.prewarm_left = 3;
+    runtime.wait_hits = 13;
+    runtime.draws = 160;
+    runtime.dispatches = 9;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, &runtime);
+    debug_stats_get(&s);
+    check(s.pipes_gfx == 8 && s.pipes_compute == 4 && s.prewarm_made == 21 && s.prewarm_left == 3 &&
+              s.pipeline_wait_hits == 13,
+          "second runtime snapshot sets the cumulative fields");
+    check(s.draws_per_frame == 60 && s.dispatches_per_frame == 4, "draws and dispatches are frame deltas");
+    /* a counter below the previous one clamps to 0 */
+    runtime.draws = 50;
+    runtime.dispatches = 9;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, &runtime);
+    debug_stats_get(&s);
+    check(s.draws_per_frame == 0 && s.dispatches_per_frame == 0, "draws and dispatches clamp an underflow to 0");
+    /* a NULL snapshot keeps the last runtime values */
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL, NULL, NULL);
+    debug_stats_get(&s);
+    check(s.pipes_gfx == 8 && s.pipes_compute == 4 && s.prewarm_made == 21 && s.prewarm_left == 3 &&
+              s.pipeline_wait_hits == 13 && s.draws_per_frame == 0 && s.dispatches_per_frame == 0,
+          "NULL runtime snapshot keeps the last values");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* 60 frames with a 10 ms wait delta each: the mean is 10 ms/f, the latest is unchanged */
+    uint64_t wait_ms = 25;
+    for (i = 0; i < 60; ++i) {
+        wait_ms += 10;
+        now += 10000000ull;
+        debug_stats_frame(now, 0, wait_ms, 9, NULL, NULL, NULL);
+    }
+    debug_stats_get(&s);
+    check(float_near(s.pipeline_wait_ms_avg, 10.0f), "pipeline_wait_ms_avg is the 60-frame mean");
+    check(s.pipeline_wait_ms == 10.0f, "pipeline_wait_ms is still the latest frame's delta");
 }
 
 int main(void) {
@@ -397,6 +475,7 @@ int main(void) {
     test_vram_converters();
     test_vram_other_mb();
     test_transfer_converters();
+    test_runtime_delta();
     test_upload_rate();
     test_stats();
     puts("debug_stats: ok");

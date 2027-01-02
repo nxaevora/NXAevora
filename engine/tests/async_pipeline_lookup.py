@@ -62,6 +62,7 @@ typedef struct { int ready, p, prewarm, fast_state, fast, k; } Pipe;
 static Pipe entry;
 static int exists, workers, threaded, queued, saved, promoted, locked, g_pj_lock, fail, link_fast;
 static u64 g_pipe_wait_ns;
+static u64 g_pipe_wait_hits;
 static int vk_rec_threaded(void) { return threaded; }
 static int vk_pipeline_get(const PipeKey* k) { assert(k); return SYNC; }
 static Pipe* pipe_entry(const PipeKey* k, int* found) {

@@ -454,6 +454,75 @@ void FormatTransfers() {
     assert(out[0] == 'x');
 }
 
+void FormatRuntime() {
+    const char* const dash = "\xE2\x80\x94";
+    char out[64];
+    // Pipelines: "<gfx> gfx . <compute> compute", plain numbers, any negative gives the em dash.
+    debug_overlay::FormatPipelines(out, sizeof out, -1, 0);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPipelines(out, sizeof out, 0, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPipelines(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0 gfx \xC2\xB7 0 compute") == 0);
+    debug_overlay::FormatPipelines(out, sizeof out, 2841, 142);
+    assert(std::strcmp(out, "2841 gfx \xC2\xB7 142 compute") == 0);
+    debug_overlay::FormatPipelines(out, sizeof out, INT_MAX, INT_MAX);
+    assert(std::strcmp(out, "2147483647 gfx \xC2\xB7 2147483647 compute") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatPipelines(nullptr, sizeof out, 3, 2);
+    debug_overlay::FormatPipelines(out, 0, 3, 2);
+    assert(out[0] == 'x');
+    // Prewarm: "<made> made . <left> left", plain numbers, any negative gives the em dash.
+    debug_overlay::FormatPrewarm(out, sizeof out, -1, 0);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPrewarm(out, sizeof out, 0, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPrewarm(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0 made \xC2\xB7 0 left") == 0);
+    debug_overlay::FormatPrewarm(out, sizeof out, 1920, 7);
+    assert(std::strcmp(out, "1920 made \xC2\xB7 7 left") == 0);
+    debug_overlay::FormatPrewarm(out, sizeof out, INT_MAX, INT_MAX);
+    assert(std::strcmp(out, "2147483647 made \xC2\xB7 2147483647 left") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatPrewarm(nullptr, sizeof out, 3, 2);
+    debug_overlay::FormatPrewarm(out, 0, 3, 2);
+    assert(out[0] == 'x');
+    // Pipeline wait: "<mean> ms/f . <hits> hits", an unknown part shows the em dash.
+    debug_overlay::FormatPipelineWait(out, sizeof out, 0.0f, 0);
+    assert(std::strcmp(out, "0.0 ms/f \xC2\xB7 0 hits") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, 1.5f, 1412);
+    assert(std::strcmp(out, "1.5 ms/f \xC2\xB7 1412 hits") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, -1.0f, 1412);
+    assert(std::strcmp(out, "\xE2\x80\x94 \xC2\xB7 1412 hits") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, 1.5f, -1);
+    assert(std::strcmp(out, "1.5 ms/f \xC2\xB7 \xE2\x80\x94") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, NAN, 1412);
+    assert(std::strcmp(out, "\xE2\x80\x94 \xC2\xB7 1412 hits") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, INFINITY, 1412);
+    assert(std::strcmp(out, "\xE2\x80\x94 \xC2\xB7 1412 hits") == 0);
+    debug_overlay::FormatPipelineWait(out, sizeof out, 1.5f, INT_MAX);
+    assert(std::strcmp(out, "1.5 ms/f \xC2\xB7 2147483647 hits") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatPipelineWait(nullptr, sizeof out, 1.5f, 1412);
+    debug_overlay::FormatPipelineWait(out, 0, 1.5f, 1412);
+    assert(out[0] == 'x');
+    // Draws / dispatches: "<draws>/f . <dispatches>/f", any negative gives the em dash.
+    debug_overlay::FormatDrawsDispatches(out, sizeof out, -1, 0);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDrawsDispatches(out, sizeof out, 0, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatDrawsDispatches(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0/f \xC2\xB7 0/f") == 0);
+    debug_overlay::FormatDrawsDispatches(out, sizeof out, 618, 24);
+    assert(std::strcmp(out, "618/f \xC2\xB7 24/f") == 0);
+    debug_overlay::FormatDrawsDispatches(out, sizeof out, INT_MAX, INT_MAX);
+    assert(std::strcmp(out, "2147483647/f \xC2\xB7 2147483647/f") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatDrawsDispatches(nullptr, sizeof out, 3, 2);
+    debug_overlay::FormatDrawsDispatches(out, 0, 3, 2);
+    assert(out[0] == 'x');
+}
+
 void BoundBadgeRules() {
     assert(std::strcmp(debug_overlay::BoundBadge(45, 41), "CPU-bound") == 0);
     assert(std::strcmp(debug_overlay::BoundBadge(10, 90), "GPU-bound") == 0);
@@ -686,6 +755,7 @@ int main() {
     FormatFallback();
     FormatVramPools();
     FormatTransfers();
+    FormatRuntime();
     MemoryUsageFractionRules();
     BoundBadgeRules();
     GpuEstimateMsRules();

@@ -349,6 +349,46 @@ void FormatTextureUploads(char* out, size_t size, int upload_count, float mb_per
         std::snprintf(out, size, "%s %s %.1f MB/s", count_text, kMiddleDot, static_cast<double>(mb_per_sec));
 }
 
+void FormatPipelines(char* out, size_t size, int gfx_pipes, int compute_pipes) {
+    if (out == nullptr || size == 0) return;
+    if (gfx_pipes < 0 || compute_pipes < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%d gfx %s %d compute", gfx_pipes, kMiddleDot, compute_pipes);
+}
+
+void FormatPrewarm(char* out, size_t size, int made, int left) {
+    if (out == nullptr || size == 0) return;
+    if (made < 0 || left < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%d made %s %d left", made, kMiddleDot, left);
+}
+
+void FormatPipelineWait(char* out, size_t size, float ms_per_frame, int hits) {
+    if (out == nullptr || size == 0) return;
+    char mean_text[kSizeTextMax];
+    if (!std::isfinite(ms_per_frame) || ms_per_frame < 0.0f)
+        std::snprintf(mean_text, sizeof mean_text, "%s", kUnknownValue);
+    else
+        std::snprintf(mean_text, sizeof mean_text, "%.1f ms/f", static_cast<double>(ms_per_frame));
+    if (hits < 0)
+        std::snprintf(out, size, "%s %s %s", mean_text, kMiddleDot, kUnknownValue);
+    else
+        std::snprintf(out, size, "%s %s %d hits", mean_text, kMiddleDot, hits);
+}
+
+void FormatDrawsDispatches(char* out, size_t size, int draws, int dispatches) {
+    if (out == nullptr || size == 0) return;
+    if (draws < 0 || dispatches < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    std::snprintf(out, size, "%d/f %s %d/f", draws, kMiddleDot, dispatches);
+}
+
 float MemoryUsageFraction(int used_megabytes, int total_megabytes) {
     if (used_megabytes < 0 || total_megabytes <= 0) return 0.0f;
     return md3::ProgressFraction(static_cast<float>(used_megabytes) / static_cast<float>(total_megabytes));

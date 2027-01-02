@@ -1298,6 +1298,7 @@ VkPipeline vk_pipeline_now(VkPipeline h, int* pending);
 /* so far: pipelines made, how many of them the pipeline cache had, ms the workers took making them, ms the GPU thread
    waited for new ones, shaders translated, ms translating them */
 void vk_pipeline_stats(u64* pipes, u64* hits, u64* make_ms, u64* wait_ms, u64* shaders, u64* shader_ms);
+u64 vk_pipeline_wait_hits(void); /* the waits for a pipeline that was not ready so far */
 /* with has_pipe_parts: the fast links made, their mean and largest time, and the no-link reasons */
 void vk_pipeline_parts_stats_log(void);
 void vk_tex_stats(u64* uploads, u64* bytes); /* texture uploads from guest memory so far, and their bytes */

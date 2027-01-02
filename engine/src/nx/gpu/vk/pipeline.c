@@ -446,7 +446,8 @@ static int code_same(const ShA* ca, u64 gva, u32 len, u64 qh) {
 /* for the stats line: pipelines made, the GPU thread's time waiting for new ones, shaders translated and the time
    their translation and modules took (all on the GPU thread) */
 static u64 g_pipes_new, g_sh_new, g_sh_ns;
-static u64 g_pipe_wait_ns; /* the GPU thread's and the recording thread's waits, added atomically */
+static u64 g_pipe_wait_ns;   /* the GPU thread's and the recording thread's waits, added atomically */
+static u64 g_pipe_wait_hits; /* the number of those waits, added atomically */
 static u64 g_pipe_make_ns; /* the workers' time making pipelines, added atomically */
 static u64 g_pipe_hits;    /* pipelines the pipeline cache had */
 /* what a shader's key words (vk_shader_get's mask) tell its translation, into si zeroed */
@@ -1166,6 +1167,7 @@ static VkPipeline pipe_wait_here(Pipe* p) {
     VkPipeline got = pipe_wait(p, -1);
     gpu_wait_note(NULL, 0);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_pipe_wait_hits, 1, __ATOMIC_RELAXED);
     return got;
 }
 /* k's entry, found or added (NULL with no memory): *found says whether it was there */
@@ -1211,6 +1213,7 @@ VkPipeline vk_pipeline_get(const PipeKey* k) {
     p->p = pipe_make(p, 1);
     __atomic_store_n(&p->ready, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_pipe_wait_hits, 1, __ATOMIC_RELAXED);
     return p->p;
 }
 /* A draw's pipeline when its commands go through the recording thread: the pipeline if it is ready, otherwise a
@@ -1245,6 +1248,7 @@ VkPipeline vk_pipeline_get_async(const PipeKey* k, int allow_skip, int* skipped)
             p->p = pipe_make(p, 0);
             __atomic_store_n(&p->ready, 1, __ATOMIC_RELEASE);
             __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_pipe_wait_hits, 1, __ATOMIC_RELAXED);
             return p->p;
         }
     }
@@ -1289,6 +1293,7 @@ VkPipeline vk_pipeline_resolve(VkPipeline h) {
     u64 t0 = plat_ns();
     VkPipeline got = pipe_wait(p, -1);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_pipe_wait_hits, 1, __ATOMIC_RELAXED);
     return got;
 }
 /* the pipeline a handle from vk_pipeline_get_deferred names once it is ready, else the handle: without waiting */
@@ -1319,6 +1324,7 @@ void vk_pipeline_stats(u64* pipes, u64* hits, u64* make_ms, u64* wait_ms, u64* s
     *shaders = g_sh_new;
     *shader_ms = g_sh_ns / 1000000;
 }
+u64 vk_pipeline_wait_hits(void) { return __atomic_load_n(&g_pipe_wait_hits, __ATOMIC_RELAXED); }
 void vk_pipeline_parts_stats_log(void) {
     if (!g_vk.has_pipe_parts) return;
     u64 links = __atomic_load_n(&g_parts.links_made, __ATOMIC_RELAXED);

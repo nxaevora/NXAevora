@@ -114,6 +114,14 @@ void FormatSubmitsPending(char* out, size_t size, int gfx_pending, int compute_p
 void FormatLandingsReadbacks(char* out, size_t size, int landings, int readbacks);
 // Formats the Texture uploads row as "<count>/f . <rate> MB/s", with an em dash for an unknown count or rate.
 void FormatTextureUploads(char* out, size_t size, int upload_count, float mb_per_sec);
+// Formats the Pipelines row as "<gfx> gfx . <compute> compute", or an em dash when either count is negative.
+void FormatPipelines(char* out, size_t size, int gfx_pipes, int compute_pipes);
+// Formats the Prewarm row as "<made> made . <left> left", or an em dash when either count is negative.
+void FormatPrewarm(char* out, size_t size, int made, int left);
+// Formats the Pipeline wait row as "<mean> ms/f . <hits> hits", with an em dash for an unknown mean or hits.
+void FormatPipelineWait(char* out, size_t size, float ms_per_frame, int hits);
+// Formats the Draws / dispatches row as "<draws>/f . <dispatches>/f", or an em dash when either count is negative.
+void FormatDrawsDispatches(char* out, size_t size, int draws, int dispatches);
 // The used fraction in 0..1 of a used/total megabyte pair, or 0 when either
 // value is unknown or the total is not positive.
 float MemoryUsageFraction(int used_megabytes, int total_megabytes);

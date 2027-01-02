@@ -53,6 +53,13 @@ static struct {
     float tex_upload_mb_s;
 } g_transfers; /* the latest engine transfer snapshot, under g_lock */
 static int g_transfers_init; /* under g_lock: 1 once g_transfers holds unknown_transfers(), not zeros */
+static struct {
+    int pipes_gfx, pipes_compute, prewarm_made, prewarm_left, pipeline_wait_hits;
+    int draws_per_frame, dispatches_per_frame;
+    uint64_t draws_prev, dispatches_prev;
+    int have_prev; /* under g_lock: 1 once a runtime snapshot set the draw/dispatch baseline */
+} g_runtime;       /* the latest engine runtime snapshot, under g_lock */
+static int g_runtime_init; /* under g_lock: 1 once g_runtime holds unknown_runtime(), not zeros */
 static UploadSample g_upload_ring[DEBUG_STATS_RING]; /* the texture upload samples, under g_lock */
 static int g_upload_next, g_upload_count;            /* under g_lock */
 /* the VRAM basis of this machine, latched once under g_lock: one basis per machine, never mixed */
@@ -61,6 +68,7 @@ static int g_nvml_state;
 static DebugStats unknown_machine(void);
 static void unknown_vram(void);
 static void unknown_transfers(void);
+static void unknown_runtime(void);
 static int g_demand;       /* the window is open: atomic */
 static int g_thread_tried; /* under g_lock: the thread is started once, and a failure is not tried again */
 static uint8_t g_gpu_uuid[UUID_BYTES];
@@ -131,6 +139,10 @@ int debug_stats_pending_count(uint64_t submitted, uint64_t done) {
     return submitted > done ? debug_stats_u64_to_int(submitted - done) : 0;
 }
 
+int debug_stats_counter_delta(uint64_t now, uint64_t before) {
+    return now > before ? debug_stats_u64_to_int(now - before) : 0;
+}
+
 float debug_stats_upload_mb_s(uint64_t bytes_delta, uint64_t dt_ns) {
     if (dt_ns == 0) return -1.0f;
     return (float)((double)bytes_delta / (double)MB / ((double)dt_ns / 1e9));
@@ -173,7 +185,8 @@ static float upload_rate_sample(uint64_t now_ns, uint64_t bytes) {
 }
 
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
-                       const DebugStatsVramPools* vram, const DebugStatsTransfers* transfers) {
+                       const DebugStatsVramPools* vram, const DebugStatsTransfers* transfers,
+                       const DebugStatsRuntime* runtime) {
     uint64_t cpu = snx_process_cpu_ns();
     pm_lock(&g_lock);
     if (vram) {
@@ -196,6 +209,23 @@ void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait
         g_transfers.rt_readbacks = debug_stats_u64_to_int(transfers->rt_readbacks);
         g_transfers.tex_upload_mb_s = upload_rate_sample(now_ns, transfers->tex_upload_bytes);
         g_transfers_init = 1;
+    }
+    if (runtime) {
+        g_runtime.pipes_gfx = debug_stats_u64_to_int(runtime->gfx_pipes);
+        g_runtime.pipes_compute = debug_stats_u64_to_int(runtime->compute_pipes);
+        g_runtime.prewarm_made = debug_stats_u64_to_int(runtime->prewarm_made);
+        g_runtime.prewarm_left = debug_stats_u64_to_int(runtime->prewarm_left);
+        g_runtime.pipeline_wait_hits = debug_stats_u64_to_int(runtime->wait_hits);
+        if (g_runtime.have_prev) {
+            g_runtime.draws_per_frame = debug_stats_counter_delta(runtime->draws, g_runtime.draws_prev);
+            g_runtime.dispatches_per_frame = debug_stats_counter_delta(runtime->dispatches, g_runtime.dispatches_prev);
+        } else {
+            g_runtime.draws_per_frame = g_runtime.dispatches_per_frame = -1;
+            g_runtime.have_prev = 1;
+        }
+        g_runtime.draws_prev = runtime->draws;
+        g_runtime.dispatches_prev = runtime->dispatches;
+        g_runtime_init = 1;
     }
     if (!g_first_set) {
         g_first_ns = plat_ns();
@@ -229,8 +259,7 @@ static float latest(size_t offset) {
 }
 
 /* the mean of the field over the last AVERAGED_FRAMES, -1 when there are none or a record had no value (< 0).
-   Used for cpu_ms only: GetProcessTimes advances in ~15.6 ms steps on Windows, so a single-frame delta is
-   too coarse. Under g_lock */
+   Used for cpu_ms, whose GetProcessTimes advances in ~15.6 ms steps, and for the pipeline wait mean. Under g_lock */
 static float mean(size_t offset) {
     int n = g_count < AVERAGED_FRAMES ? g_count : AVERAGED_FRAMES, j, used = 0;
     double sum = 0;
@@ -264,6 +293,10 @@ void debug_stats_get(DebugStats* out) {
         unknown_transfers();
         g_transfers_init = 1;
     }
+    if (!g_runtime_init) {
+        unknown_runtime();
+        g_runtime_init = 1;
+    }
     n = g_count;
     graph = n < DEBUG_STATS_FRAMES ? n : DEBUG_STATS_FRAMES;
     out->frame_count = graph;
@@ -290,6 +323,7 @@ void debug_stats_get(DebugStats* out) {
     out->prep_ms = latest(offsetof(FrameRecord, prep_ms));
     out->cpu_ms = mean(offsetof(FrameRecord, cpu_ms));
     out->pipeline_wait_ms = latest(offsetof(FrameRecord, wait_ms));
+    out->pipeline_wait_ms_avg = mean(offsetof(FrameRecord, wait_ms));
     out->texture_uploads = latest(offsetof(FrameRecord, uploads));
     first_set = g_first_set;
     first = g_first_ns;
@@ -327,6 +361,13 @@ void debug_stats_get(DebugStats* out) {
     out->cpu_landings = g_transfers.cpu_landings;
     out->rt_readbacks = g_transfers.rt_readbacks;
     out->tex_upload_mb_s = g_transfers.tex_upload_mb_s;
+    out->pipes_gfx = g_runtime.pipes_gfx;
+    out->pipes_compute = g_runtime.pipes_compute;
+    out->prewarm_made = g_runtime.prewarm_made;
+    out->prewarm_left = g_runtime.prewarm_left;
+    out->pipeline_wait_hits = g_runtime.pipeline_wait_hits;
+    out->draws_per_frame = g_runtime.draws_per_frame;
+    out->dispatches_per_frame = g_runtime.dispatches_per_frame;
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -509,6 +550,13 @@ static void unknown_transfers(void) {
     g_transfers.submits_pending_gfx = g_transfers.submits_pending_compute = -1;
     g_transfers.cpu_landings = g_transfers.rt_readbacks = -1;
     g_transfers.tex_upload_mb_s = -1.0f;
+}
+
+static void unknown_runtime(void) {
+    g_runtime.pipes_gfx = g_runtime.pipes_compute = -1;
+    g_runtime.prewarm_made = g_runtime.prewarm_left = -1;
+    g_runtime.pipeline_wait_hits = -1;
+    g_runtime.draws_per_frame = g_runtime.dispatches_per_frame = -1;
 }
 
 static void machine_thread(void* arg) {

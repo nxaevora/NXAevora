@@ -49,6 +49,13 @@ typedef struct {
     int submits_pending_gfx, submits_pending_compute;
     int cpu_landings, rt_readbacks;
     float tex_upload_mb_s; /* the mean texture upload rate over the last 1 s window in MiB/s, -1 when unknown */
+    /* the runtime counters, -1 when unknown: the pipeline and wait counters are cumulative, prewarm is a snapshot,
+       and the draws and dispatches are per-frame deltas */
+    int pipes_gfx, pipes_compute;
+    int prewarm_made, prewarm_left;
+    int pipeline_wait_hits;
+    int draws_per_frame, dispatches_per_frame;
+    float pipeline_wait_ms_avg; /* the mean wait for a pipeline over the last averaged frames, -1 when unknown */
     const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
 
@@ -65,6 +72,14 @@ typedef struct {
     uint64_t gfx_submitted, gfx_done, compute_submitted, compute_done, cpu_landings, rt_readbacks;
     uint64_t tex_upload_bytes; /* vk_tex_stats' cumulative upload bytes */
 } DebugStatsTransfers;
+
+/* the engine's runtime counters for one present: the pipeline, prewarm and draw producers' outputs */
+typedef struct {
+    uint64_t gfx_pipes, compute_pipes;
+    uint64_t prewarm_made, prewarm_left;
+    uint64_t wait_hits;
+    uint64_t draws, dispatches;
+} DebugStatsRuntime;
 
 /* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
    -1 when n < 2. Pure: the array is not changed */
@@ -91,6 +106,9 @@ int debug_stats_u64_to_int(uint64_t value);
 /* submitted less done clamped at 0 and INT_MAX. Pure */
 int debug_stats_pending_count(uint64_t submitted, uint64_t done);
 
+/* a counter's change since before, clamped at 0 and INT_MAX. Pure */
+int debug_stats_counter_delta(uint64_t now, uint64_t before);
+
 /* the texture upload rate in MiB/s from bytes over dt_ns, -1 with dt_ns 0. Pure */
 float debug_stats_upload_mb_s(uint64_t bytes_delta, uint64_t dt_ns);
 
@@ -99,10 +117,11 @@ int debug_stats_vram_other_mb(int total_used_mb, int rt_mb, int tex_mb, int buf_
 
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
    totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). vram is the engine's pool counters after this
-   present's trim and transfers is the engine's transfer counters, each NULL to keep the last values (all -1 before the
-   first non-NULL one). Under vk_lock */
+   present's trim, transfers is the engine's transfer counters and runtime is the engine's runtime counters, each NULL
+   to keep the last values (all -1 before the first non-NULL one). Under vk_lock */
 void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
-                       const DebugStatsVramPools* vram, const DebugStatsTransfers* transfers);
+                       const DebugStatsVramPools* vram, const DebugStatsTransfers* transfers,
+                       const DebugStatsRuntime* runtime);
 void debug_stats_get(DebugStats* out); /* any thread */
 /* the window is open (called at every frame it draws): poll the machine once a second. gpu_uuid is the rendering
    Vulkan device's UUID (16 bytes), which picks the NVIDIA device. NULL when the window is closed: the polling stops */

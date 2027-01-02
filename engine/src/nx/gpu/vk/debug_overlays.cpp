@@ -937,15 +937,18 @@ float DrawDetailedRuntime(ImDrawList* draw, float x, float width, float y, const
                           const DebugStats& stats, float alpha) {
     const md3::Theme theme = PerfTheme(md3::CurrentTheme());
     y = DrawSectionHeaderAt(x, y, "Runtime", nullptr, theme.scheme.primary, alpha, theme);
-    char wait_value[kValueTextMax];
-    FormatDashedTenths(wait_value, sizeof wait_value, stats.pipeline_wait_ms, "ms/f");
-    DrawKvRow(draw, x, width, y, "Pipelines", kUnknownValue, theme, alpha);
+    char pipelines[kLineTextMax], prewarm[kLineTextMax], wait_value[kLineTextMax], draws[kLineTextMax];
+    FormatPipelines(pipelines, sizeof pipelines, stats.pipes_gfx, stats.pipes_compute);
+    FormatPrewarm(prewarm, sizeof prewarm, stats.prewarm_made, stats.prewarm_left);
+    FormatPipelineWait(wait_value, sizeof wait_value, stats.pipeline_wait_ms_avg, stats.pipeline_wait_hits);
+    FormatDrawsDispatches(draws, sizeof draws, stats.draws_per_frame, stats.dispatches_per_frame);
+    DrawKvRow(draw, x, width, y, "Pipelines", pipelines, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Prewarm", kUnknownValue, theme, alpha);
+    DrawKvRow(draw, x, width, y, "Prewarm", prewarm, theme, alpha);
     y += m.line_medium + m.kv_gap;
     DrawKvRow(draw, x, width, y, "Pipeline wait", wait_value, theme, alpha);
     y += m.line_medium + m.kv_gap;
-    DrawKvRow(draw, x, width, y, "Draws / dispatches", kUnknownValue, theme, alpha);
+    DrawKvRow(draw, x, width, y, "Draws / dispatches", draws, theme, alpha);
     return y + m.line_medium;
 }
 
