@@ -2520,7 +2520,7 @@ static void test_w27_objs_cache(void) {
     assert(map3 == STORAGE + 0x200 && t_w27_buf_misses == 2 && t_w27_buf_hits == 3);
     assert(invoke("nvnBufferMap", buf, 0, 0, 0, 0) == map3 && t_w27_buf_hits == 4);
 
-    /* 3. Texture bake TLS cache: first EndRecording populates, second hits lock-free, reinit invalidates. */
+    /* 3. Texture bake under Option 1C: the TLS lookup always misses (no pinned record without objs_lock), so every EndRecording takes the locked bake; reinit still invalidates. */
     assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
     invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
     assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
@@ -2537,7 +2537,7 @@ static void test_w27_objs_cache(void) {
         assert(pl && pl->asagiri_flat.tex_gens_baked == 1);
         nvn_list_unref(&lists, h);
     }
-    assert(t_w27_tex_misses >= 1 && t_w27_tex_hits >= 1);
+    assert(t_w27_tex_misses >= 2 && t_w27_tex_hits == 0);
     const uint64_t hits_before = t_w27_tex_hits, misses_before = t_w27_tex_misses;
     assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
     invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
@@ -2552,7 +2552,7 @@ static void test_w27_objs_cache(void) {
     invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
     invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
     u64 h_rehit = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
-    assert(h_rehit != 0 && t_w27_tex_hits > hits_before);
+    assert(h_rehit != 0 && t_w27_tex_hits == hits_before && t_w27_tex_misses > misses_before);
     nvn_list_unref(&lists, h_rehit);
     invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
 

@@ -1447,8 +1447,13 @@ void vk_temporal_spatial_binding(int on, int listed, int given); /* around a sce
 void vk_temporal_spatial_fault(const char* what);
 /* the scene camera's constant block with this frame's jitter in place of the guest's, 1 when buffer and offset are set */
 int vk_temporal_camera_block(u64 address, u32 bound, u32 size, VkBuffer* buffer, u64* offset);
+/* 1 when the four colour grade settings are their neutral values; takes no lock */
+int vk_grade_is_neutral(void);
 /* the composite's fragment bank 3 with the colour grade applied, 1 when buffer and offset are set */
 int vk_grade_look_block(u64 address, u32 bound, u32 size, VkBuffer* buffer, u64* offset);
+/* the composite's fragment bank 3 with the colour grade applied as a calloc'd host copy; 1 with the copy in
+   *out_bytes and its size in *out_size, 0 with both NULL/0 on neutral settings or a refusal */
+int vk_grade_build_host_copy(u64 address, u32 bound, uint8_t** out_bytes, uint32_t* out_size);
 void vk_temporal_camera_seen(u64 address, u32 bound, u32 size, u64 program);
 void vk_temporal_object_failed(const char* what);
 /* SNX_ARCEUS_TEMPORAL_GPUTIME: the results of brackets whose submission has completed, without waiting */

@@ -243,6 +243,18 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
     return n;
 }
 
+NvnPinnedTexture* nvn_objtab_pin_texture(const NvnObjTab* t, uint64_t addr, uint32_t epoch, uint32_t* out_gen) {
+    if (!t || !epoch || !addr) return NULL;
+    const NvnObj* o = nvn_objtab_find(t, addr);
+    if (!o || o->kind != (uint32_t)NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
+        !o->generation)
+        return NULL;
+    NvnPinnedTexture* record = nvn_pinned_texture_new((const NvnTexture*)o->data, addr, o->generation, epoch);
+    if (!record) return NULL;
+    if (out_gen) *out_gen = o->generation;
+    return record;
+}
+
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;
 uint32_t g_nvn_diag_any;
 void nvn_diag_set_bit(uint32_t bit, int on) {

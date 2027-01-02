@@ -2,6 +2,7 @@
    Copyright 2026 the NXAevora contributors */
 #ifndef SNX_NVN_CMDLIST_H
 #define SNX_NVN_CMDLIST_H
+#include "nx/gpu/nvn/nvn_objtab.h"
 #include "nx/gpu/nvn/nvn_params.h"
 #include "nx/gpu/nvn/nvn_side.h"
 #include "nx/w26_bridge.h"
@@ -474,6 +475,8 @@ typedef struct {
     uint32_t* tex_bind_epochs; /* parallel original native_epoch per offset when tex_gens_baked != 0 */
     NvnAsagiriTexCheck* tex_checks; /* deduplicated unique (texture, native_epoch) pairs when baked */
     uint32_t tex_check_count, tex_check_cap;
+    NvnPinnedTexture** tex_pins; /* one retained immutable record per tex_checks[] entry when baked */
+    uint32_t tex_pin_count, tex_pin_cap;
     uint64_t tex_valid_obj_epoch; /* atomic logical nvn_objtab_tex_epoch at last verification, 0 unbaked */
     uint8_t has_bind_side; /* texture or buffer side data, including unresolved records */
     uint8_t has_texture_binds; /* native epochs need validation before handing the list to Asagiri */
@@ -712,8 +715,11 @@ int nvn_oplist_pool_track_list(NvnPoolTracker* track, const NvnOpList* list, siz
 /* Prepare a finished leaf or CALL-bearing list on the recording thread before taking the list store lock. */
 void nvn_oplist_preserialize(NvnOpList* list);
 void nvn_oplist_preserialize_calls(NvnOpList* list);
-/* Lookup callback for EndRecording texture-generation baking (returns 1 with object generation when valid). */
-typedef int (*NvnTexGenLookupFn)(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen);
+/* Lookup callback for EndRecording texture-generation baking. Returns 1 with the object generation and a new
+   NvnPinnedTexture (one ref) when the live texture matches epoch. A callback that cannot pin (the lockless TLS path)
+   returns 0 so the locked bake runs instead. */
+typedef int (*NvnTexGenLookupFn)(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen,
+                                 NvnPinnedTexture** out_pin);
 void nvn_oplist_bake_tex_gens(NvnOpList* list, NvnTexGenLookupFn lookup, const void* ctx, uint64_t tex_epoch);
 /* Takes the memory of *list (it is empty after) and makes the handle, with one reference. 0 when memory is out of; *list
    is unchanged then. A handle is never 0, has bit 0 clear, and names the slot and a generation. */
@@ -825,6 +831,10 @@ typedef struct {
     NvnAsagiriValidateItem* validate_items;
     NvnAsagiriValidateItem* stack_validate_items; /* caller-owned inline backing array; never freed by sink */
     uint32_t validate_count, validate_cap;
+    /* Retained pinned texture records of every baked flat this submission references. asagiri_cb_object_find
+       resolves by (addr, generation) from this set; asagiri_unpin_all releases it after submit returns. */
+    NvnPinnedTexture** tex_pins;
+    uint32_t tex_pin_count, tex_pin_cap;
 } NvnAsagiriSegSink;
 int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list, const NvnNativeSide* side,
                                     const NvnAsagiriSerializer* ser, NvnAsagiriSegSink* sink);
@@ -868,10 +878,47 @@ static inline int nvn_asagiri_seg_reserve(NvnAsagiriSegSink* sink, uint32_t need
     sink->cap = next_cap;
     return 1;
 }
-/* Notes a baked flat buffer in sink->validate_items when its tex_valid_obj_epoch != sink->snap_tex_epoch. */
+/* Retains the pinned texture records of flat in the submission sink (one ref each, deduplicated by record pointer).
+   Called for every baked flat whose wire bytes reach the submission, including the tex_epoch fast path. 0 on OOM. */
+static inline int nvn_asagiri_sink_pin_flat(NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat) {
+    if (!sink || !flat || !flat->tex_pins || !flat->tex_pin_count) return 1;
+    const uint32_t n = flat->tex_pin_count < flat->tex_check_count ? flat->tex_pin_count : flat->tex_check_count;
+    for (uint32_t i = 0; i < n; i++) {
+        NvnPinnedTexture* record = flat->tex_pins[i];
+        if (!record) continue;
+        int dup = 0;
+        for (uint32_t j = 0; j < sink->tex_pin_count; j++)
+            if (sink->tex_pins[j] == record) {
+                dup = 1;
+                break;
+            }
+        if (dup) continue;
+        if (sink->tex_pin_count == sink->tex_pin_cap) {
+            const uint32_t cur = sink->tex_pin_cap;
+            if (cur > UINT32_MAX / 2u || (size_t)cur > SIZE_MAX / 2u / sizeof *sink->tex_pins) {
+                sink->oom = 1;
+                return 0;
+            }
+            const uint32_t next_cap = cur ? cur * 2u : 16u;
+            NvnPinnedTexture** next = realloc(sink->tex_pins, (size_t)next_cap * sizeof *next);
+            if (!next) {
+                sink->oom = 1;
+                return 0;
+            }
+            sink->tex_pins = next;
+            sink->tex_pin_cap = next_cap;
+        }
+        sink->tex_pins[sink->tex_pin_count++] = nvn_pinned_texture_retain(record);
+    }
+    return 1;
+}
+
+/* Notes a baked flat buffer in sink->validate_items when its tex_valid_obj_epoch != sink->snap_tex_epoch, and always
+   retains its pinned texture records for object_find resolution through the submission. */
 B26_INLINE int nvn_asagiri_sink_note_baked(B26Job* b, NvnAsagiriSegSink* sink, const NvnAsagiriBuffer* flat, uint64_t handle,
                                               int already_pinned) {
     if (!sink || !flat || !flat->tex_gens_baked || !sink->snap_tex_epoch) return 1;
+    if (!nvn_asagiri_sink_pin_flat(sink, flat)) return 0;
     if (__atomic_load_n(&flat->tex_valid_obj_epoch, __ATOMIC_ACQUIRE) == sink->snap_tex_epoch) return 1;
     for (uint32_t i = 0; i < sink->validate_count; i++) {
         if (b) ++b->c.comparisons;

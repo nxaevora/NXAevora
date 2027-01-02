@@ -4482,35 +4482,36 @@ static int command_buffer_own(CommandBufferRec* cb, uint64_t handle) {
     cb->owned[cb->owned_count++] = (OwnedList){handle, cb->control_begin, cb->control_end};
     return 1;
 }
-static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
-    if (!epoch) return 0;
-    const NvnObj* o = nvn_objtab_find((const NvnObjTab*)ctx, texture);
-    if (!o || o->kind != NVN_OBJ_TEXTURE || !o->data || o->native_finalized || o->native_epoch != epoch ||
-        !o->generation)
-        return 0;
-    *out_gen = o->generation;
+static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen,
+                                 NvnPinnedTexture** out_pin) {
+    if (out_pin) *out_pin = NULL;
+    NvnPinnedTexture* pin = nvn_objtab_pin_texture((const NvnObjTab*)ctx, texture, epoch, out_gen);
+    if (!pin) return 0;
+    if (out_pin) *out_pin = pin;
+    else nvn_pinned_texture_release(pin);
     return 1;
 }
 typedef struct {
     uint64_t tex_seq, reset_gen;
 } W27TexCtx;
-static int w27_tex_gen_tls_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
-    if (!epoch) return 0;
-    const W27TexCtx* c = (const W27TexCtx*)ctx;
-    const W27TexTls* e = &t_w27_tex_tls[w27_objs_slot(texture)];
-    if (e->tex_seq == c->tex_seq && e->reset_gen == c->reset_gen && e->texture == texture && e->epoch == epoch &&
-        e->gen && nvn_objtab_tex_seq_read(&objs) == c->tex_seq &&
-        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == c->reset_gen) {
-        *out_gen = e->gen;
-        t_w27_tex_hits++;
-        return 1;
-    }
+static int w27_tex_gen_tls_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen,
+                                  NvnPinnedTexture** out_pin) {
+    (void)ctx;
+    (void)texture;
+    (void)epoch;
+    (void)out_gen;
+    (void)t_w27_tex_hits;
+    if (out_pin) *out_pin = NULL;
+    /* Option 1C: a TLS cache entry holds no pinned texture record, and this path holds no objs_lock. Return a miss
+       so h_command_buffer_end_recording takes the locked bake, which pins the TextureRec under objs_lock shared. */
     t_w27_tex_misses++;
     return 0;
 }
-static int w27_tex_gen_locked_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+static int w27_tex_gen_locked_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen,
+                                     NvnPinnedTexture** out_pin) {
     uint32_t gen = 0;
-    if (!native_tex_gen_lookup(&objs, texture, epoch, &gen)) return 0;
+    NvnPinnedTexture* pin = nvn_objtab_pin_texture(&objs, texture, epoch, &gen);
+    if (!pin) return 0;
     const W27TexCtx* c = (const W27TexCtx*)ctx;
     if (!(c->tex_seq & 1u)) {
         t_w27_tex_tls[w27_objs_slot(texture)] =
@@ -4518,6 +4519,8 @@ static int w27_tex_gen_locked_lookup(const void* ctx, uint64_t texture, uint32_t
                         .reset_gen = c->reset_gen};
     }
     *out_gen = gen;
+    if (out_pin) *out_pin = pin;
+    else nvn_pinned_texture_release(pin);
     return 1;
 }
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {

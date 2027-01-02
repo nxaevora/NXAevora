@@ -130,7 +130,23 @@ typedef struct {
     uint8_t vfog_on; /* g_settings.volumetric_fog loaded once per submission */
     uint8_t bls_foliage_folded; /* 1 when the lit draw has the folded BLS foliage light; 0 today */
     uint8_t valid;
+    uint64_t grade_program;
+    uint64_t grade_bank3_addr;
+    uint32_t grade_bank3_size;
+    uint8_t grade_valid;
 } AsagiriEffectFrameState;
+
+/* The read-only colour grade scan state of one submission: the bound fragment program and its fragment uniform slot
+   0, the composite check cached for that program, and the stop flag of a second distinct composite program. */
+typedef struct {
+    uint64_t fs_program;
+    uint64_t checked_program;
+    uint8_t is_composite;
+    uint64_t bank3_addr;
+    uint32_t bank3_size;
+    uint8_t bank3_valid;
+    uint8_t stopped;
+} AsagiriEffectGradeScan;
 
 /* One target of the Asagiri effect_point callback, copied from the v4 asagiri_target. */
 typedef struct {
@@ -231,6 +247,15 @@ void asagiri_effects_clear_vfog_on(uint64_t sync_token);
    calloc'd *out_bytes of *out_size bytes; 0 with both set to NULL/0 and one warning on a refusal or allocation
    failure. Reads guest memory only; takes no lock and calls no library function. */
 int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size);
+/* 1 when the colour grade settings are not neutral; takes no lock. */
+int asagiri_effects_grade_wanted(void);
+/* Scans one wire slice read-only for the composite draw's grade bank 3 and sets the grade entry of out_state. No
+   lock is held across the call; scan stops at a malformed entry or after a second distinct composite program. */
+void asagiri_effects_scan_grade_slice(AsagiriEffectGradeScan* scan, const uint8_t* data, size_t length,
+                                      AsagiriEffectFrameState* out_state);
+/* Builds the grade host copy of a captured composite bank 3. 1 with a calloc'd *out_bytes of *out_size bytes; 0
+   with both NULL/0 when the state has no grade capture or the copy is refused. Takes no lock. */
+int asagiri_effects_build_grade_copy(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size);
 /* Marks the submission slot of sync_token recorded, when its command buffers are ready for submission. */
 void asagiri_effects_mark_recorded(uint64_t sync_token);
 /* Retires the submission slot of sync_token: destroys its direct AO, foliage and vfog state and views, resets its

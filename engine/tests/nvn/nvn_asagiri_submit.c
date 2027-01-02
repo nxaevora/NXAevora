@@ -96,6 +96,42 @@ int asagiri_effects_build_vfog_mute(const AsagiriEffectFrameState* state, uint8_
     *out_size = size;
     return 1;
 }
+/* Colour grade mocks for the v6 host-buffer override tests. */
+static int mock_grade_wanted, mock_grade_scan_calls, mock_grade_build_calls, mock_grade_ready;
+static const uint8_t* mock_grade_scan_data;
+static size_t mock_grade_scan_length;
+static uint64_t mock_grade_program = 0x123456789abcdef0ull;
+static uint32_t mock_grade_size = 96u;
+static uint8_t mock_grade_source[256];
+int asagiri_effects_grade_wanted(void) { return mock_grade_wanted; }
+void asagiri_effects_scan_grade_slice(AsagiriEffectGradeScan* scan, const uint8_t* data, size_t length,
+                                      AsagiriEffectFrameState* out_state) {
+    mock_grade_scan_calls++;
+    mock_grade_scan_data = data;
+    mock_grade_scan_length = length;
+    if (scan) scan->stopped = 0;
+    if (mock_grade_ready && out_state && !out_state->grade_valid) {
+        out_state->grade_program = mock_grade_program;
+        out_state->grade_bank3_addr = 0x400140ull;
+        out_state->grade_bank3_size = mock_grade_size;
+        out_state->grade_valid = 1u;
+    }
+}
+int asagiri_effects_build_grade_copy(const AsagiriEffectFrameState* state, uint8_t** out_bytes, uint32_t* out_size) {
+    mock_grade_build_calls++;
+    if (out_bytes) *out_bytes = NULL;
+    if (out_size) *out_size = 0;
+    if (!mock_grade_ready || !state || !state->grade_valid || !state->grade_program || !out_bytes || !out_size)
+        return 0;
+    const uint32_t size = state->grade_bank3_size;
+    if (size == 0u || size > sizeof mock_grade_source) return 0;
+    uint8_t* bytes = malloc(size);
+    if (!bytes) return 0;
+    memcpy(bytes, mock_grade_source, size);
+    *out_bytes = bytes;
+    *out_size = size;
+    return 1;
+}
 void asagiri_effects_mark_recorded(uint64_t sync_token) { (void)sync_token; }
 void asagiri_effects_retire_submission(uint64_t sync_token) { (void)sync_token; }
 void asagiri_effects_on_effect_point(const char* point_name, VkCommandBuffer cb,
@@ -139,10 +175,14 @@ static int mock_instance_marker;
 static asagiri_submission mock_submission;
 static asagiri_command_list mock_submission_lists[MOCK_MAX_LISTS];
 #if ASAGIRI_INTERFACE_VERSION >= 5u
+#define MOCK_HOST_BINDS_MAX 4u
 static uint32_t mock_host_buffer_count;
 static int mock_host_buffers_null;
 static asagiri_host_buffer_bind mock_host_bind;
 static uint8_t mock_host_data[2048];
+static uint32_t mock_host_bind_count;
+static asagiri_host_buffer_bind mock_host_binds[MOCK_HOST_BINDS_MAX];
+static uint8_t mock_host_data_second[2048];
 #endif
 
 /* Display lifecycle. A mock wait delivers frame_done after submit returns, or the producer can finish inline. */
@@ -319,10 +359,20 @@ asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submis
         mock_host_buffers_null = submission->host_buffers == NULL;
         memset(&mock_host_bind, 0, sizeof mock_host_bind);
         memset(mock_host_data, 0, sizeof mock_host_data);
+        mock_host_bind_count = submission->host_buffer_count;
+        memset(mock_host_binds, 0, sizeof mock_host_binds);
+        memset(mock_host_data_second, 0, sizeof mock_host_data_second);
         if (submission->host_buffer_count != 0 && submission->host_buffers != NULL) {
             mock_host_bind = submission->host_buffers[0];
             if (submission->host_buffers[0].data && submission->host_buffers[0].size <= sizeof mock_host_data)
                 memcpy(mock_host_data, submission->host_buffers[0].data, (size_t)submission->host_buffers[0].size);
+            for (uint32_t i = 0; i < submission->host_buffer_count && i < MOCK_HOST_BINDS_MAX; i++) {
+                mock_host_binds[i] = submission->host_buffers[i];
+                if (i == 1 && submission->host_buffers[i].data &&
+                    submission->host_buffers[i].size <= sizeof mock_host_data_second)
+                    memcpy(mock_host_data_second, submission->host_buffers[i].data,
+                           (size_t)submission->host_buffers[i].size);
+            }
         }
 #endif
         uint32_t n = submission->command_list_count < MOCK_MAX_LISTS ? submission->command_list_count : MOCK_MAX_LISTS;
@@ -481,6 +531,8 @@ int nvn_asagiri_serialize_list_segs(NvnAsagiriBuffer* out, const NvnOpList* list
 void nvn_asagiri_buffer_free(NvnAsagiriBuffer* buffer) {
     if (!buffer) return;
     mock_buffer_free_calls++;
+    for (uint32_t i = 0; i < buffer->tex_pin_count; i++) nvn_pinned_texture_release(buffer->tex_pins[i]);
+    free(buffer->tex_pins);
     free(buffer->data);
     free(buffer->tex_bind_offsets);
     free(buffer->tex_bind_epochs);
@@ -2698,6 +2750,158 @@ static void test_wave14_bridge(void) {
     __atomic_store_n(&g_asagiri_fallen_back, 0, __ATOMIC_RELEASE);
 }
 
+/* Option 1C: pinned texture records keep object_find valid across finalize and reinit through one submission. */
+static NvnPinnedTexture* e2_pin;
+static uint32_t e2_pin_refs_in_flight;
+static asagiri_object_desc e2_pin_desc;
+static int e2_pin_found;
+static uint64_t e2_find_addr, e2_find_gen;
+static int e2_find_second_wanted, e2_find_second_found;
+static uint64_t e2_find_second_addr, e2_find_second_gen;
+static asagiri_object_desc e2_find_second_desc;
+
+static void e2_pin_hook(void) {
+    e2_pin_refs_in_flight = e2_pin ? e2_pin->refs : 0u;
+    memset(&e2_pin_desc, 0, sizeof e2_pin_desc);
+    e2_pin_found = mock_info.callbacks.object_find(NULL, e2_find_addr, e2_find_gen, &e2_pin_desc) ? 1 : 0;
+    if (e2_find_second_wanted) {
+        memset(&e2_find_second_desc, 0, sizeof e2_find_second_desc);
+        e2_find_second_found =
+            mock_info.callbacks.object_find(NULL, e2_find_second_addr, e2_find_second_gen, &e2_find_second_desc) ? 1 : 0;
+    }
+}
+
+static void test_e2_pinned_texture_lifetime(void) {
+    static uint8_t wire[8] = {0};
+    static NvnAsagiriTexCheck check;
+    start_asagiri();
+    NvnObjTab* objs = nvn_asagiri_objtab();
+    CHECK(objs != NULL);
+
+    /* 1. Finalize after EndRecording (before submit): validation and object_find resolve the pinned record. */
+    NvnObj* live = nvn_objtab_put(objs, 0x51000u, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(live && live->data);
+    NvnTexture* tex = (NvnTexture*)live->data;
+    tex->address = 0x20000000ull;
+    tex->builder.flags = 0x1111u;
+    tex->layout.width = 100u;
+    const uint64_t e0 = nvn_objtab_tex_epoch(objs);
+    const NvnTexture snapshot = *tex;
+    const uint32_t gen = live->generation, epoch = live->native_epoch;
+    NvnPinnedTexture* pin1 = nvn_pinned_texture_new(&snapshot, 0x51000u, gen, epoch);
+    e2_pin = pin1;
+    CHECK(pin1 && pin1->refs == 1u);
+    check = (NvnAsagiriTexCheck){.texture = 0x51000u, .epoch = epoch};
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire,
+                                                             .used = sizeof wire,
+                                                             .cap = sizeof wire,
+                                                             .ops = 1,
+                                                             .tex_checks = &check,
+                                                             .tex_check_count = 1,
+                                                             .tex_check_cap = 1,
+                                                             .tex_pins = &e2_pin,
+                                                             .tex_pin_count = 1,
+                                                             .tex_pin_cap = 1,
+                                                             .tex_valid_obj_epoch = e0,
+                                                             .has_texture_binds = 1,
+                                                             .tex_gens_baked = 1}};
+    CHECK(nvn_objtab_native_finalize(objs, 0x51000u, NVN_OBJ_TEXTURE) == 1);
+    mock_baked_pin_test = 1;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    e2_find_addr = 0x51000u;
+    e2_find_gen = gen;
+    e2_find_second_wanted = 0;
+    e2_pin_refs_in_flight = 0;
+    mock_submit_hook = e2_pin_hook;
+    refs = unrefs = 0;
+    const uint64_t h = 1;
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(e2_pin_found == 1 && e2_pin_refs_in_flight == 2u);
+    const asagiri_texture_desc* found = e2_pin_desc.data;
+    CHECK(found && found->address == snapshot.address && found->flags == snapshot.builder.flags &&
+          found->width == snapshot.layout.width);
+    /* 3. After submit returns and unpin runs, only the flat base ref remains (no leak). */
+    CHECK(e2_pin->refs == 1u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* 2. Same addr with a new generation (in-place reinit path) resolves the pinned old record while in flight,
+       and object_find with the new generation resolves the live record. */
+    NvnObj* live2 = nvn_objtab_put(objs, 0x52000u, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(live2 && live2->data);
+    NvnTexture* tex2 = (NvnTexture*)live2->data;
+    tex2->address = 0x30000000ull;
+    tex2->builder.flags = 0x2222u;
+    tex2->layout.width = 200u;
+    const NvnTexture snapshot2 = *tex2;
+    const uint32_t gen2 = live2->generation, epoch2 = live2->native_epoch;
+    NvnPinnedTexture* pin2 = nvn_pinned_texture_new(&snapshot2, 0x52000u, gen2, epoch2);
+    CHECK(pin2 && pin2->refs == 1u);
+    check = (NvnAsagiriTexCheck){.texture = 0x52000u, .epoch = epoch2};
+    flat[0].asagiri_flat.tex_checks = &check;
+    flat[0].asagiri_flat.tex_pins = &pin2;
+    flat[0].asagiri_flat.tex_valid_obj_epoch = nvn_objtab_tex_epoch(objs);
+    NvnObj* replaced = nvn_objtab_put(objs, 0x52000u, NVN_OBJ_TEXTURE, sizeof(NvnTexture));
+    CHECK(replaced && replaced->generation != gen2);
+    NvnTexture* new_tex = (NvnTexture*)replaced->data;
+    new_tex->address = 0x40000000ull;
+    new_tex->builder.flags = 0x3333u;
+    new_tex->layout.width = 300u;
+    const uint32_t gen3 = replaced->generation;
+    e2_pin = pin2;
+    e2_find_addr = 0x52000u;
+    e2_find_gen = gen2;
+    e2_find_second_wanted = 1;
+    e2_find_second_addr = 0x52000u;
+    e2_find_second_gen = gen3;
+    e2_find_second_found = 0;
+    e2_pin_refs_in_flight = 0;
+    mock_submit_hook = e2_pin_hook;
+    refs = unrefs = 0;
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(e2_pin_found == 1 && e2_pin_refs_in_flight == 2u);
+    const asagiri_texture_desc* old_found = e2_pin_desc.data;
+    CHECK(old_found && old_found->address == snapshot2.address && old_found->flags == snapshot2.builder.flags &&
+          old_found->width == snapshot2.layout.width);
+    CHECK(e2_find_second_found == 1);
+    const asagiri_texture_desc* new_found = e2_find_second_desc.data;
+    CHECK(new_found && new_found->address == new_tex->address && new_found->flags == new_tex->builder.flags &&
+          new_found->width == new_tex->layout.width);
+    CHECK(pin2->refs == 1u);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    /* 3b. A later submission without pins sees the live record again. */
+    flat[0] = (NvnOpList){.asagiri_flat_state = NVN_FLAT_READY,
+                          .asagiri_flat = (NvnAsagiriBuffer){.data = wire, .used = sizeof wire, .cap = sizeof wire, .ops = 1}};
+    e2_pin = NULL;
+    e2_find_addr = 0x52000u;
+    e2_find_gen = gen3;
+    e2_find_second_wanted = 0;
+    e2_pin_refs_in_flight = 0;
+    mock_submit_hook = e2_pin_hook;
+    refs = unrefs = 0;
+    CHECK(nvn_asagiri_submit_frame(&h, 1, 1) == 1);
+    mock_submit_hook = NULL;
+    CHECK(refs == 1 && unrefs == 1);
+    CHECK(e2_pin_found == 1);
+    const asagiri_texture_desc* live_found = e2_pin_desc.data;
+    CHECK(live_found && live_found->address == new_tex->address && live_found->flags == new_tex->builder.flags &&
+          live_found->width == new_tex->layout.width);
+    asagiri_cb_submission_done(NULL, mock_submission.sync_token);
+
+    mock_baked_pin_test = 0;
+    flat[0] = (NvnOpList){0};
+    e2_pin = NULL;
+    CHECK(pin1->refs == 1u && pin2->refs == 1u);
+    nvn_pinned_texture_release(pin1);
+    nvn_pinned_texture_release(pin2);
+    nvn_asagiri_shutdown();
+}
+
 static int producers_done;
 #ifdef _WIN32
 static DWORD WINAPI ring_worker(void* arg) {
@@ -3042,6 +3246,138 @@ static void test_submit_vfog_host_override(void) {
     mock_mute_ready = 0;
     mock_effect_state_ready = 0;
 }
+
+static void reset_grade_submit_mocks(void) {
+    mock_effect_state_ready = 0;
+    mock_mute_ready = 0;
+    mock_store_frame_result = 1;
+    mock_vfog_direct_disabled = 0;
+    mock_grade_wanted = 1;
+    mock_grade_ready = 1;
+    mock_grade_program = 0xabcdef0123456789ull;
+    mock_grade_size = 96u;
+    for (uint32_t i = 0; i < sizeof mock_grade_source; i++) mock_grade_source[i] = (uint8_t)(0x90u + i);
+    mock_find_calls = mock_serialize_calls = mock_buffer_free_calls = 0;
+    mock_fence_create_calls = mock_fence_destroy_calls = 0;
+    mock_submit_calls = 0;
+    mock_lists_lock_depth = 0;
+    mock_submit_result = ASAGIRI_RESULT_OK;
+    mock_created_fence = (VkFence)(uintptr_t)0x1111;
+    refs = unrefs = lock_calls = shared_lock_calls = 0;
+    mock_grade_scan_calls = mock_grade_build_calls = 0;
+    mock_grade_scan_data = NULL;
+    mock_grade_scan_length = 0;
+    mock_host_buffer_count = 0;
+    mock_host_buffers_null = 0;
+    mock_host_bind = (asagiri_host_buffer_bind){0};
+    mock_host_bind_count = 0;
+    memset(mock_host_binds, 0, sizeof mock_host_binds);
+    memset(mock_host_data, 0, sizeof mock_host_data);
+    memset(mock_host_data_second, 0, sizeof mock_host_data_second);
+}
+
+static void test_submit_grade_host_override(void) {
+    static uint8_t wire[32];
+    for (uint32_t i = 0; i < sizeof wire; i++) wire[i] = (uint8_t)(0x40u + i);
+    memset(flat, 0, sizeof flat);
+    flat[0].asagiri_flat_state = NVN_FLAT_READY;
+    flat[0].asagiri_flat = (NvnAsagiriBuffer){.data = wire, .used = sizeof wire, .cap = sizeof wire, .ops = 1};
+    mock_baked_pin_test = 1;
+    pin_test = 0;
+    reset_grade_submit_mocks();
+    const uint64_t handle = 1;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0) == 1);
+    CHECK(mock_submit_calls == 1);
+    /* Wave 26 split-list pinning stays on: the NVN_FLAT_READY root is not copied or serialized. */
+    CHECK(mock_serialize_calls == 0);
+    CHECK(mock_submission.command_list_count == 1u);
+    CHECK(mock_submission_lists[0].data == wire && mock_submission_lists[0].length == sizeof wire);
+    CHECK(refs == 1 && unrefs == 1);
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    CHECK(mock_grade_scan_calls == 1);
+    CHECK(mock_grade_scan_data == wire && mock_grade_scan_length == sizeof wire);
+    CHECK(mock_grade_build_calls == 1);
+    CHECK(mock_host_buffer_count == 1);
+    CHECK(mock_host_buffers_null == 0);
+    CHECK(mock_submission.host_buffer_count == 1);
+    CHECK(mock_submission.host_buffers != NULL);
+    CHECK(mock_host_bind.stage == 1u);
+    CHECK(mock_host_bind.slot == 0u);
+    CHECK(mock_host_bind.size == mock_grade_size);
+    CHECK(mock_host_bind.program_address == mock_grade_program);
+    CHECK(mock_host_bind.data != NULL);
+    if (mock_host_bind.size == mock_grade_size)
+        CHECK(memcmp(mock_host_data, mock_grade_source, mock_grade_size) == 0);
+#else
+    /* v5 has no per-program host override: grading adds no host buffer and runs no grade scan. */
+    CHECK(mock_grade_scan_calls == 0);
+    CHECK(mock_grade_build_calls == 0);
+    CHECK(mock_host_buffer_count == 0);
+    CHECK(mock_host_buffers_null == 1);
+    CHECK(mock_submission.host_buffer_count == 0);
+    CHECK(mock_submission.host_buffers == NULL);
+#endif
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+
+    /* Neutral grade: the scan is skipped and the host buffer count is unchanged. */
+    mock_baked_pin_test = 0;
+    reset_grade_submit_mocks();
+    mock_grade_wanted = 0;
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_grade_scan_calls == 0);
+    CHECK(mock_host_buffer_count == 0);
+    CHECK(mock_host_buffers_null == 1);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+
+    /* Neutral grade with the vfog mute: only the mute bind is sent, still no grade scan. */
+    reset_grade_submit_mocks();
+    mock_grade_wanted = 0;
+    mock_effect_state_ready = 1;
+    mock_mute_ready = 1;
+    mock_mute_size = 1040u;
+    for (uint32_t i = 0; i < sizeof mock_mute_source; i++) mock_mute_source[i] = 0x11u;
+    memset(mock_mute_source + 1020u, 0x22, 4u);
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_grade_scan_calls == 0);
+    CHECK(mock_host_buffer_count == 1);
+    CHECK(mock_host_bind.stage == 1u);
+    CHECK(mock_host_bind.slot == 0u);
+    CHECK(mock_host_bind.size == 1040u);
+    CHECK(mock_host_bind.program_address == 0u);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+
+#if ASAGIRI_INTERFACE_VERSION >= 6u
+    /* Non-neutral grade with both the vfog mute and the grade: mute first, grade second. */
+    reset_grade_submit_mocks();
+    mock_effect_state_ready = 1;
+    mock_mute_ready = 1;
+    mock_mute_size = 1040u;
+    for (uint32_t i = 0; i < sizeof mock_mute_source; i++) mock_mute_source[i] = 0x11u;
+    memset(mock_mute_source + 1020u, 0x22, 4u);
+    CHECK(nvn_asagiri_submit_frame(&handle, 1, 0) == 1);
+    CHECK(mock_submit_calls == 1);
+    CHECK(mock_grade_scan_calls == 1);
+    CHECK(mock_host_buffer_count == 2);
+    CHECK(mock_host_bind_count == 2);
+    CHECK(mock_host_binds[0].stage == 1u && mock_host_binds[0].slot == 0u);
+    CHECK(mock_host_binds[0].program_address == 0u && mock_host_binds[0].size == 1040u);
+    CHECK(mock_host_binds[1].stage == 1u && mock_host_binds[1].slot == 0u);
+    CHECK(mock_host_binds[1].program_address == mock_grade_program);
+    CHECK(mock_host_binds[1].size == mock_grade_size);
+    CHECK(mock_host_binds[1].data != NULL);
+    if (mock_host_binds[1].size == mock_grade_size)
+        CHECK(memcmp(mock_host_data_second, mock_grade_source, mock_grade_size) == 0);
+    mock_info.callbacks.submission_done(NULL, mock_submission.sync_token);
+#endif
+    mock_baked_pin_test = 0;
+    mock_grade_wanted = mock_grade_ready = 0;
+    mock_effect_state_ready = 0;
+    mock_mute_ready = 0;
+    mock_store_frame_result = 1;
+    mock_vfog_direct_disabled = 0;
+}
 #endif
 
 int main(void) {
@@ -3057,6 +3393,7 @@ int main(void) {
     start_asagiri();
 #if ASAGIRI_INTERFACE_VERSION >= 5u
     test_submit_vfog_host_override();
+    test_submit_grade_host_override();
     nvn_asagiri_shutdown();
     start_asagiri();
 #endif
@@ -3081,6 +3418,7 @@ int main(void) {
     test_ww_buffers();
     test_wave12_bridge();
     test_wave14_bridge();
+    test_e2_pinned_texture_lifetime();
     start_asagiri();
     test_present();
     test_5090_tex_watch(0);
