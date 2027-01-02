@@ -6,8 +6,8 @@
    hands it a CPU in a stack slot holding those constants, and the module goes through LLVM's O2: the guards fold, and
    the probe must have no call left, the soft-float helpers' included. A guard that is always false for the case
    keeps its helper call: llvm_vfp_lanes checks the results the paths give, this checks that the fast one is used.
-   A probe in round towards plus infinity, which the fast paths leave to the helpers, must keep its call, so a probe
-   folded away entirely can't pass */
+   Probes for operations sensitive to FPCR rounding must keep a call in round towards plus infinity.
+   Estimates and explicit rounding instructions ignore the rounding mode on these inputs. */
 #include "llvm_steps.h"
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <stddef.h>
@@ -18,19 +18,27 @@
 #define FPCR_RP   (1u << 22) /* RMode: towards plus infinity */
 #define FPSR_IXC  (1u << 4)
 
+enum { ORDINARY, FUSED, CANCEL, ESTIMATE, ROUND, WIDEN, NARROW };
 typedef struct {
     const char* name;
     u32 word;
     int dbl;  /* doubles (else singles) */
-    int fma;  /* needs the host's FMA for its fast path */
+    int kind;
 } Insn;
 static const Insn g_insns[] = {
-    {"FADD S", 0x1E222820u, 0, 0},    {"FMUL S", 0x1E220820u, 0, 0},     {"FDIV S", 0x1E221820u, 0, 0},
-    {"FSQRT S", 0x1E21C020u, 0, 0},   {"FADD D", 0x1E622820u, 1, 0},     {"FMUL D", 0x1E620820u, 1, 0},
-    {"FDIV D", 0x1E621820u, 1, 0},    {"FMADD S", 0x1F020C20u, 0, 1},    {"FADD 4S", 0x4E22D420u, 0, 0},
-    {"FMUL 4S", 0x6E22DC20u, 0, 0},   {"FDIV 4S", 0x6E22FC20u, 0, 0},    {"FMLA 4S", 0x4E22CC20u, 0, 1},
-    {"FADD 2D", 0x4E62D420u, 1, 0},   {"FMUL 2D", 0x6E62DC20u, 1, 0},    {"FDIV 2D", 0x6E62FC20u, 1, 0},
-    {"FSQRT 2D", 0x6EE1F820u, 1, 0},
+    {"FADD S", 0x1E222820u, 0, ORDINARY},    {"FMUL S", 0x1E220820u, 0, ORDINARY},     {"FDIV S", 0x1E221820u, 0, ORDINARY},
+    {"FSQRT S", 0x1E21C020u, 0, ORDINARY},   {"FADD D", 0x1E622820u, 1, ORDINARY},     {"FMUL D", 0x1E620820u, 1, ORDINARY},
+    {"FDIV D", 0x1E621820u, 1, ORDINARY},    {"FMADD S", 0x1F020C20u, 0, FUSED},    {"FADD 4S", 0x4E22D420u, 0, ORDINARY},
+    {"FMUL 4S", 0x6E22DC20u, 0, ORDINARY},   {"FDIV 4S", 0x6E22FC20u, 0, ORDINARY},    {"FMLA 4S", 0x4E22CC20u, 0, FUSED},
+    {"FADD 2D", 0x4E62D420u, 1, ORDINARY},   {"FMUL 2D", 0x6E62DC20u, 1, ORDINARY},    {"FDIV 2D", 0x6E62FC20u, 1, ORDINARY},
+    {"FSQRT 2D", 0x6EE1F820u, 1, ORDINARY},
+    {"FMADD S cancellation", 0x1F020C20u, 0, CANCEL},
+    {"FRECPS 4S", 0x4E22FC20u, 0, FUSED}, {"FRSQRTS 4S", 0x4EA2FC20u, 0, FUSED},
+    {"FRECPE S", 0x5EA1D820u, 0, ESTIMATE}, {"FRSQRTE 4S", 0x6EA1D820u, 0, ESTIMATE},
+    {"FRINTN S", 0x1E244020u, 0, ROUND}, {"FRINTP D", 0x1E64C020u, 1, ROUND},
+    {"FRINTM S", 0x1E254020u, 0, ROUND}, {"FRINTZ D", 0x1E65C020u, 1, ROUND},
+    {"FCVT S,H", 0x1EE24020u, 0, WIDEN}, {"FCVTL 4S", 0x0E217820u, 0, WIDEN},
+    {"FCVT H,S", 0x1E23C020u, 0, NARROW}, {"FCVTN 4H", 0x0E216820u, 0, NARROW},
 };
 #define NINSNS (sizeof(g_insns) / sizeof(g_insns[0]))
 
@@ -64,6 +72,8 @@ static LLVMValueRef probe(SnxIr* ir, LLVMValueRef step, const Insn* insn, u32 fp
     unsigned long long a = insn->dbl ? 0x3FF8000000000000ull : 0x3FC000003FC00000ull;
     unsigned long long b = insn->dbl ? 0x4002000000000000ull : 0x4010000040100000ull;
     unsigned v, half;
+    if (insn->kind == WIDEN) a = 0x3E003E003E003E00ull;
+    if (insn->kind == CANCEL) a = 0xBF800000BF800000ull; /* -1 * 2.25 + 2.25 */
     LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, fn, "entry"));
     c = LLVMBuildAlloca(ir->b, LLVMArrayType(ir->t_i8, (unsigned)sizeof(CPU)), "c");
     LLVMSetAlignment(c, 16);
@@ -120,7 +130,10 @@ int main(void) {
         for (i = 0; i < NINSNS; ++i) {
             size_t at;
             probes[k][i] = NULL;
-            if (g_insns[i].fma && !fma) continue;
+            if ((g_insns[i].kind == FUSED || g_insns[i].kind == CANCEL) && !fma) continue;
+            if ((g_insns[i].kind == WIDEN || g_insns[i].kind == NARROW) && !s.ir->features->f16c) continue;
+            if (g_insns[i].kind == ROUND && !s.ir->features->aarch64 &&
+                !(s.ir->features->x86 && s.ir->features->sse42)) continue;
             at = llvm_steps_add(&s, g_insns[i].word, 0x1000, 0);
             LLVMAddAttributeAtIndex(s.fns[at], LLVMAttributeFunctionIndex,
                                     LLVMCreateEnumAttribute(s.ir->ctx, LLVMGetEnumAttributeKindForName("alwaysinline", 12), 0));
@@ -141,13 +154,15 @@ int main(void) {
     for (k = 0; k < NCASES; ++k)
         for (i = 0; i < NINSNS; ++i) {
             unsigned n;
+            int fast = g_cases[k].fast || g_insns[i].kind == ROUND ||
+                       g_insns[i].kind == ESTIMATE || g_insns[i].kind == WIDEN;
             if (!probes[k][i]) continue;
             first[0] = 0;
             n = calls(probes[k][i], first, sizeof(first));
             ++checked;
-            if (g_cases[k].fast ? n != 0 : n == 0) {
+            if (fast ? n != 0 : n == 0) {
                 ++failures;
-                if (g_cases[k].fast)
+                if (fast)
                     fprintf(stderr, "FAIL: %s, %s: the fast path isn't taken (%u call%s left, to %s)\n", g_insns[i].name,
                             g_cases[k].name, n, n == 1 ? "" : "s", first);
                 else

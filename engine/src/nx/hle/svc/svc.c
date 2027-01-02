@@ -537,7 +537,7 @@ static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     in->imm = imm;
     in->res = 0;
     in->o1 = 0;
-    if (!(flags & SVC_QUIET)) {
+    if (!((flags & SVC_QUIET) || w27_svc_ring_quiet(imm))) {
         n = __atomic_fetch_add(&g_hle.kernel.svc_ring_n, 1, __ATOMIC_RELAXED);
         g_hle.kernel.svc_ring[n & 63] = *in;
     }
@@ -564,7 +564,8 @@ static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64
         WARN_LIMIT(20, "svc %02x with an invalid handle (x0=%llx x1=%llx x2=%llx x3=%llx), lr %llx\n", in->imm,
                    (unsigned long long)in->a[0], (unsigned long long)in->a[1], (unsigned long long)in->a[2],
                    (unsigned long long)in->a[3], (unsigned long long)in->lr);
-    if (!(flags & SVC_QUIET) && __atomic_load_n(&g_hle.kernel.svc_ring_n, __ATOMIC_RELAXED) - n < 64) { /* not another SVC's yet */
+    if (!((flags & SVC_QUIET) || w27_svc_ring_quiet(in->imm)) &&
+        __atomic_load_n(&g_hle.kernel.svc_ring_n, __ATOMIC_RELAXED) - n < 64) { /* not another SVC's yet */
         g_hle.kernel.svc_ring[n & 63].res = (u32)res;
         g_hle.kernel.svc_ring[n & 63].o1 = o1;
     }

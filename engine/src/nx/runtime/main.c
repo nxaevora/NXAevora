@@ -84,6 +84,7 @@
 #include "nx/hle/services/services.h"
 #include "nx/hle/services/vi.h"
 #include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/arm.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/gdbstub.h"
@@ -1592,12 +1593,64 @@ int snx_main(int argc, char** argv) {
                 kernel_spin_on(KSPIN_NO_ADDR));
     }
     kernel_init();
+    {
+        int w27_bad = 0;
+        const char* w27_svc = getenv("SNX_ARCEUS_W27_SVC_FAST");
+        g_w27_svc_fast = w27_svc_fast_parse(w27_svc, &w27_bad);
+        if (w27_bad) WARN("w27-svc-fast: '%s' is not 0 or 1, keeping off\n", w27_svc ? w27_svc : "");
+        else if (w27_svc) LOG("w27-svc-fast: %s (override)\n", g_w27_svc_fast ? "on" : "off");
+        const char* w27_sync = getenv("SNX_ARCEUS_W27_SYNC_FLAG");
+        g_nvn_w27_sync_flag = nvn_w27_flag_parse(w27_sync, &w27_bad);
+        if (w27_bad) WARN("w27-sync-flag: '%s' is not 0 or 1, keeping off\n", w27_sync ? w27_sync : "");
+        else if (w27_sync) LOG("w27-sync-flag: %s (override)\n", g_nvn_w27_sync_flag ? "on" : "off");
+        const char* w27_pin = getenv("SNX_ARCEUS_W27_MULTI_PIN");
+        g_nvn_w27_multi_pin = nvn_w27_flag_parse(w27_pin, &w27_bad);
+        if (w27_bad) WARN("w27-multi-pin: '%s' is not 0 or 1, keeping off\n", w27_pin ? w27_pin : "");
+        else if (w27_pin) LOG("w27-multi-pin: %s (override)\n", g_nvn_w27_multi_pin ? "on" : "off");
+        const char* w27_objs = getenv("SNX_ARCEUS_W27_OBJS_CACHE");
+        g_nvn_w27_objs_cache = nvn_w27_flag_parse(w27_objs, &w27_bad);
+        if (w27_bad) WARN("w27-objs-cache: '%s' is not 0 or 1, keeping off\n", w27_objs ? w27_objs : "");
+        else if (w27_objs) LOG("w27-objs-cache: %s (override)\n", g_nvn_w27_objs_cache ? "on" : "off");
+#if SNX_ASAGIRI_WATCH
+        const char* w27_watch = getenv("SNX_ARCEUS_W27_WATCH_FAST");
+        const int w27_watch_on = nvn_w27_flag_parse(w27_watch, &w27_bad);
+        own_watch_w27_fast_set(w27_watch_on);
+        if (w27_bad) WARN("w27-watch-fast: '%s' is not 0 or 1, keeping off\n", w27_watch ? w27_watch : "");
+        else if (w27_watch) LOG("w27-watch-fast: %s (override)\n", w27_watch_on ? "on" : "off");
+#endif
+        const char* w27_disp = getenv("SNX_ARCEUS_W27_DISPATCH_FAST");
+        g_nvn_w27_dispatch_fast = nvn_w27_flag_parse(w27_disp, &w27_bad);
+        if (w27_bad) WARN("w27-dispatch-fast: '%s' is not 0 or 1, keeping off\n", w27_disp ? w27_disp : "");
+        else if (w27_disp) LOG("w27-dispatch-fast: %s (override)\n", g_nvn_w27_dispatch_fast ? "on" : "off");
+        const char* w27_unref = getenv("SNX_ARCEUS_W27_DEFER_UNREF");
+        g_nvn_w27_defer_unref = nvn_w27_flag_parse(w27_unref, &w27_bad);
+        if (w27_bad) WARN("w27-defer-unref: '%s' is not 0 or 1, keeping off\n", w27_unref ? w27_unref : "");
+        else if (w27_unref) LOG("w27-defer-unref: %s (override)\n", g_nvn_w27_defer_unref ? "on" : "off");
+    }
     kernel_profile_name = kernel_sdk_name;
     kernel_profile_current = kthread_cur;
     kernel_profile_reset_gpu = nvn_gt_reset_threads;
     nvn_gt_profile_register_threads(kernel_profile_tls_slot, kernel_profile_take);
     nvn_gt_register_cached(kernel_profile_cached_tls);
     nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);
+    {
+        int w28_bad = 0;
+        const char* w28_objs = getenv("SNX_ARCEUS_W28_OBJS_STRIPED");
+        g_nvn_w28_objs_striped = nvn_w28_flag_parse(w28_objs, &w28_bad);
+        if (w28_bad) WARN("w28-objs-striped: '%s' is not 0 or 1, keeping off\n", w28_objs ? w28_objs : "");
+        else if (w28_objs) LOG("w28-objs-striped: %s (override)\n", g_nvn_w28_objs_striped ? "on" : "off");
+        const char* w28_call = getenv("SNX_ARCEUS_W28_CALL_BATCH");
+        g_nvn_w28_call_batch = nvn_w28_flag_parse(w28_call, &w28_bad);
+        if (w28_bad) WARN("w28-call-batch: '%s' is not 0 or 1, keeping off\n", w28_call ? w28_call : "");
+        else if (w28_call) LOG("w28-call-batch: %s (override)\n", g_nvn_w28_call_batch ? "on" : "off");
+#if SNX_ASAGIRI_WATCH
+        const char* w28_watch = getenv("SNX_ARCEUS_W28_WATCH_SINGLE_TIER");
+        const int w28_watch_on = nvn_w28_flag_parse(w28_watch, &w28_bad);
+        own_watch_w28_single_tier_set(w28_watch_on);
+        if (w28_bad) WARN("w28-watch-single-tier: '%s' is not 0 or 1, keeping off\n", w28_watch ? w28_watch : "");
+        else if (w28_watch) LOG("w28-watch-single-tier: %s (override)\n", w28_watch_on ? "on" : "off");
+#endif
+    }
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
     load_hints();

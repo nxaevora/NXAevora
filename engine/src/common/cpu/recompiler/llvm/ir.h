@@ -53,6 +53,7 @@ enum {
     SNX_IR_STX,
     SNX_IR_LDXP,
     SNX_IR_STXP,
+    SNX_IR_TICKS,
     SNX_IR_LOOKUP,
     SNX_IR_DC_ZVA,
     SNX_IR_VFP_IMM32,
@@ -66,7 +67,7 @@ enum {
    on them is gated on the architecture */
 typedef struct {
     int x86;                                          /* x86-64 target: x86 intrinsics are available at all */
-    int sse42, crc32, pclmul, aes, sha_ni, gfni, fma; /* x86 extensions */
+    int sse42, crc32, pclmul, aes, sha_ni, gfni, fma, f16c; /* x86 extensions */
     int avx2, avx512bw, avx512vl, avx512bitalg;
     int aarch64;           /* AArch64 target: AArch64 intrinsics are available at all */
     int arm_aes, arm_sha2; /* AArch64 crypto extensions (PMULL comes with AES) */
@@ -146,6 +147,7 @@ typedef struct SnxIr {
     /* the target stores values big-endian (ppc64): guest memory and the vector registers hold the guest's
        little-endian bytes, so the accesses that read them as numbers swap (ir_rd, ir_vd and their siblings) */
     int big_endian;
+    int inline_cas128; /* the target lowers i128 cmpxchg without a runtime call */
     /* PowerPC64's ABI is ELFv2, else ELFv1 (new_ir): what a function pointer is, where the TOC is saved */
     int elfv2;
     /* the guest's features (snx_a64_features) for the function being emitted: what its system registers keep */
@@ -275,6 +277,9 @@ void ir_wr(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value);
 /* n bytes as <n x i8> */
 LLVMValueRef ir_rd_bytes(SnxIr* ir, LLVMValueRef address, unsigned bytes);
 void ir_wr_bytes(SnxIr* ir, LLVMValueRef address, LLVMValueRef value);
+/* Aligned pair of guest doublewords. Returns LLVM's {i128, i1} on inline_cas128 targets. */
+LLVMValueRef ir_cmpxchg128(SnxIr* ir, LLVMValueRef address, LLVMValueRef o0, LLVMValueRef o1,
+                           LLVMValueRef n0, LLVMValueRef n1);
 LLVMValueRef ir_ldacq(SnxIr* ir, LLVMValueRef address, unsigned bits);  /* LDACQ(uN,a) */
 void ir_strel(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value);
 

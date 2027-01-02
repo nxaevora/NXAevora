@@ -466,6 +466,20 @@ static void build_ldxp(SnxIr* ir, LLVMValueRef function) {
     ir_cpu_store(ir, ir_i32(ir, 1), offsetof(CPU, excl_on));
     LLVMBuildRetVoid(B);
 }
+static LLVMValueRef pack_pair(SnxIr* ir, LLVMValueRef low, LLVMValueRef high) {
+    LLVMValueRef top = LLVMBuildShl(B, LLVMBuildZExt(B, high, ir->t_i128, ""), LLVMConstInt(ir->t_i128, 64, 0), "");
+    return LLVMBuildOr(B, top, LLVMBuildZExt(B, low, ir->t_i128, ""), "");
+}
+
+LLVMValueRef ir_cmpxchg128(SnxIr* ir, LLVMValueRef address, LLVMValueRef o0, LLVMValueRef o1,
+                           LLVMValueRef n0, LLVMValueRef n1) {
+    LLVMValueRef pair = LLVMBuildAtomicCmpXchg(B, ir_mp(ir, address), pack_pair(ir, o0, o1), pack_pair(ir, n0, n1),
+                                               LLVMAtomicOrderingSequentiallyConsistent,
+                                               LLVMAtomicOrderingSequentiallyConsistent, 0);
+    LLVMSetAlignment(pair, 16);
+    return pair;
+}
+
 /* stxp(c,M,a,sz,v1,v2) */
 static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef a = P(2), sz = P(3), v1 = P(4), v2 = P(5), values[3], args[6];
@@ -483,15 +497,23 @@ static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef ok32 = cas(ir, a, 64, ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val)), packed);
     LLVMBuildBr(B, finish);
     LLVMPositionBuilderAtEnd(B, pair64);
-    params[0] = params[1] = ir->t_ptr;
-    params[2] = params[3] = params[4] = params[5] = ir->t_i64;
-    args[0] = ir->c; /* RISC-V and LoongArch reach the runtime's compare-and-swap through it (cpu.h) */
-    args[1] = ir_mp(ir, a);
-    args[2] = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val));
-    args[3] = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val2));
-    args[4] = v1;
-    args[5] = v2;
-    LLVMValueRef ok128 = ir_call(ir, ir_extern(ir, "snx_cas128", ir->t_i32, params, 6), args, 6);
+    LLVMValueRef o0 = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val));
+    LLVMValueRef o1 = ir_cpu_load(ir, ir->t_i64, offsetof(CPU, excl_val2));
+    LLVMValueRef ok128;
+    if (ir->inline_cas128) {
+        LLVMValueRef pair = ir_cmpxchg128(ir, a, o0, o1, v1, v2);
+        ok128 = ir_u32(ir, LLVMBuildExtractValue(B, pair, 1, ""));
+    } else {
+        params[0] = params[1] = ir->t_ptr;
+        params[2] = params[3] = params[4] = params[5] = ir->t_i64;
+        args[0] = ir->c;
+        args[1] = ir_mp(ir, a);
+        args[2] = o0;
+        args[3] = o1;
+        args[4] = v1;
+        args[5] = v2;
+        ok128 = ir_call(ir, ir_extern(ir, "snx_cas128", ir->t_i32, params, 6), args, 6);
+    }
     LLVMBuildBr(B, finish);
     LLVMPositionBuilderAtEnd(B, finish);
     LLVMValueRef ok = LLVMBuildPhi(B, ir->t_i32, "");
@@ -506,6 +528,22 @@ static void build_stxp(SnxIr* ir, LLVMValueRef function) {
     LLVMBuildRet(
         B, LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntNE, ok, ir_i32(ir, 0), ""), ir_i32(ir, 0), ir_i32(ir, 1), ""));
 }
+/* Both EL0 counters read the same clock. A CPU without a clock reads zero. */
+static void build_ticks(SnxIr* ir, LLVMValueRef function) {
+    LLVMBasicBlockRef lookup = ir_block(ir, "clock"), call = ir_block(ir, "ticks"), none = ir_block(ir, "none");
+    ir->c = P(0);
+    LLVMValueRef rt = ir_cpu_load(ir, ir->t_ptr, offsetof(CPU, rt));
+    ir_likely(ir, LLVMBuildCondBr(B, LLVMBuildIsNotNull(B, rt, ""), lookup, none));
+    LLVMPositionBuilderAtEnd(B, lookup);
+    LLVMValueRef offset = ir_i64(ir, offsetof(RtAPI, ticks));
+    LLVMValueRef ticks = ir_load(ir, ir->t_ptr, LLVMBuildInBoundsGEP2(B, ir->t_i8, rt, &offset, 1, ""));
+    ir_likely(ir, LLVMBuildCondBr(B, LLVMBuildIsNotNull(B, ticks, ""), call, none));
+    LLVMPositionBuilderAtEnd(B, call);
+    LLVMBuildRet(B, LLVMBuildCall2(B, LLVMFunctionType(ir->t_i64, NULL, 0, 0), ticks, NULL, 0, ""));
+    LLVMPositionBuilderAtEnd(B, none);
+    LLVMBuildRet(B, ir_i64(ir, 0));
+}
+
 /* snx_lookup(c,pc) */
 static void build_lookup(SnxIr* ir, LLVMValueRef function) {
     LLVMValueRef pc = P(1);
@@ -771,6 +809,12 @@ LLVMValueRef ir_helper(SnxIr* ir, int id) {
             BEGIN("stxp", i32, 6);
             ir_noregs(ir, function); /* the exclusive monitor alone */
             build_stxp(ir, function);
+            break;
+        case SNX_IR_TICKS:
+            p[0] = ptr;
+            BEGIN("snx_ticks", i64, 1);
+            ir_noregs(ir, function);
+            build_ticks(ir, function);
             break;
         case SNX_IR_LOOKUP:
             p[0] = ptr, p[1] = i64;

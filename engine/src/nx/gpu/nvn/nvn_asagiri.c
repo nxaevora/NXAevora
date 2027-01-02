@@ -2524,11 +2524,13 @@ int nvn_asagiri_start(void) {
                     free(p);
                     p = NULL;
                 } else {
+                    nvn_diag_set_bit(NVN_DIAG_P2, 1);
                     __atomic_store_n(&w_gpu->p2, p, __ATOMIC_RELEASE);
                 }
             }
         }
         if (p && p->mode == p2) {
+            nvn_diag_set_bit(NVN_DIAG_W23, 1);
             __atomic_store_n(&w_gpu->on, W_CV_ONLY, __ATOMIC_RELEASE);
             if (host_join) {
                 LOG("w26: version=1 scope=host clock=plat_ns bracket_ns=%llu burst=2/512 joins=unknown\n",
@@ -2539,11 +2541,13 @@ int nvn_asagiri_start(void) {
     } else if (cv < 0) {
         LOG("w24: W24_CV expects 0 or 1 and requires ASAGIRI_PROFILE=1 with W23 diagnostics off, disabled\n");
     } else if (cv && w_gpu) {
+        nvn_diag_set_bit(NVN_DIAG_W23, 1);
         __atomic_store_n(&w_gpu->on, cv, __ATOMIC_RELAXED);
     } else if (full) {
         if (!g_asagiri_profile_on) LOG("w23: W23_DIAG requires ASAGIRI_PROFILE=1, disabled\n");
         else if (w_gpu) {
             const int mode = gate_only ? 2 : 1;
+            nvn_diag_set_bit(NVN_DIAG_W23, 1);
             __atomic_store_n(&w_gpu->on, mode, __ATOMIC_RELAXED);
         }
     }

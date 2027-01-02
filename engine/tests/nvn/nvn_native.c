@@ -199,7 +199,9 @@ static struct {
     int atlas, removed;
 } tex_watches[16];
 static unsigned tex_watch_count;
+static int w27_objs_concurrent;
 static void note_write_range(u64 addr, u64 len) {
+    if (w27_objs_concurrent) return;
     assert(pm_trylock(&objs_lock));
     pm_unlock(&objs_lock);
     if (write_range_count < 16) {
@@ -2189,6 +2191,817 @@ static void test_pin_race(void) {
     nvn_list_store_free(&lists);
 }
 
+static void test_w27_sync_flag_scan(void) {
+    const int saved_flag = g_nvn_w27_sync_flag, saved_probes = g_perf_probes, saved_marks = g_nvn_oplist_marks;
+    g_nvn_oplist_marks = 1;
+    g_perf_probes = 1;
+
+    NvnObj* so = nvn_objtab_put(&objs, 0x99000, NVN_OBJ_SYNC, sizeof(SyncRec));
+    assert(so && so->data);
+    SyncRec* sync = so->data;
+    sync->state = NVN_SYNC_UNSIGNALED;
+
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h_leaf = nvn_list_publish(&lists, &l);
+    const NvnOpCall c_leaf = {h_leaf};
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_leaf, sizeof c_leaf));
+    const uint64_t h_clean_tree = nvn_list_publish(&lists, &l);
+
+    const NvnOpFenceSync fs = {.sync = 0x99000, .generation = so->generation, .condition = 0,
+                               .flags = NVN_QUEUE_FENCE_FLUSH_FOR_CPU};
+    assert(nvn_oplist_append(&l, NVN_OP_FENCE_SYNC, &fs, sizeof fs));
+    const uint64_t h_sync_leaf = nvn_list_publish(&lists, &l);
+    const NvnOpCall c_sync = {h_sync_leaf};
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_leaf, sizeof c_leaf));
+    assert(nvn_oplist_append(&l, NVN_OP_CALL, &c_sync, sizeof c_sync));
+    const uint64_t h_sync_tree = nvn_list_publish(&lists, &l);
+
+    QueueRec q = {0};
+    q.channel_id = 7;
+    SyncNotifyBatch notify;
+
+    /* With W27_SYNC_FLAG=0, clean subtree is walked (scan_marked increments). */
+    g_nvn_w27_sync_flag = 0;
+    scan_ops = scan_marked = 0;
+    int flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-off", nvn_list_find(&lists, h_clean_tree), h_clean_tree, 0, &flush, &notify);
+    assert(scan_marked > 0 && !flush);
+
+    /* With W27_SYNC_FLAG=1, clean subtree skips in O(1) with zero ops/marks touched. */
+    g_nvn_w27_sync_flag = 1;
+    scan_ops = scan_marked = 0;
+    flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-clean", nvn_list_find(&lists, h_clean_tree), h_clean_tree, 0, &flush, &notify);
+    assert(scan_ops == 0 && scan_marked == 0 && !flush);
+
+    /* With W27_SYNC_FLAG=1, subtree containing a nested FENCE_SYNC still triggers flush and marks sync pending. */
+    scan_ops = scan_marked = 0;
+    flush = 0;
+    sync_notify_init(&notify);
+    queue_scan_list(0x88000, &q, "w27-sync", nvn_list_find(&lists, h_sync_tree), h_sync_tree, 0, &flush, &notify);
+    assert(flush == 1 && sync->state == NVN_SYNC_PENDING && q.pending.token_count == 1);
+
+    nvn_frame_release(&q.pending, &lists);
+    nvn_list_unref(&lists, h_sync_tree);
+    nvn_list_unref(&lists, h_sync_leaf);
+    nvn_list_unref(&lists, h_clean_tree);
+    nvn_list_unref(&lists, h_leaf);
+    nvn_objtab_remove(&objs, 0x99000);
+    g_nvn_w27_sync_flag = saved_flag;
+    g_perf_probes = saved_probes;
+    g_nvn_oplist_marks = saved_marks;
+}
+
+typedef struct {
+    u64 cb_addr;
+    u64 handles_addr;
+    u32 count;
+    int rounds;
+} W27MultiPinCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_multi_pin_worker(LPVOID arg)
+#else
+static void* w27_multi_pin_worker(void* arg)
+#endif
+{
+    W27MultiPinCtx* ctx = (W27MultiPinCtx*)arg;
+    for (int r = 0; r < ctx->rounds; r++) {
+        invoke("nvnCommandBufferBeginRecording", ctx->cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferCallCommands", ctx->cb_addr, ctx->count, ctx->handles_addr, 0, 0);
+        u64 out = invoke("nvnCommandBufferEndRecording", ctx->cb_addr, 0, 0, 0, 0);
+        assert(out != 0);
+        list_lock_ex(&lists_lock);
+        nvn_list_unref(&lists, out);
+        list_unlock_ex(&lists_lock);
+    }
+    return 0;
+}
+
+static void test_w27_multi_pin(void) {
+    const int saved_native = g_nvn_asagiri_native, saved_pin = g_nvn_w27_multi_pin;
+    g_nvn_asagiri_native = 1;
+    g_nvn_w27_multi_pin = 1;
+    assert(nvn_list_enable_pin(&lists));
+
+    const u64 cb_a = 0x7100, cb_b = 0x7200;
+    const u64 h_arr_a = HANDLES, h_arr_b = HANDLES + 0x100;
+    assert(invoke("nvnCommandBufferInitialize", cb_a, 0, 0, 0, 0));
+    assert(invoke("nvnCommandBufferInitialize", cb_b, 0, 0, 0, 0));
+    CommandBufferRec* r_a = test_find_cb(cb_a);
+
+    /* Publish 3 leaf lists, where list 2 sets POOL_A and list 3 sets POOL_B. */
+    NvnOpList l = {0};
+    const NvnOpViewport vp = {0};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_VIEWPORT, &vp, sizeof vp));
+    const uint64_t h0 = nvn_list_publish(&lists, &l);
+    const NvnOpPool p_a = {.pool = POOL_A, .generation = 11, .native_epoch = 21};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p_a, sizeof p_a));
+    const uint64_t h1 = nvn_list_publish(&lists, &l);
+    const NvnOpPool p_b = {.pool = POOL_B, .generation = 12, .native_epoch = 22};
+    assert(nvn_oplist_append(&l, NVN_OP_SET_TEXTURE_POOL, &p_b, sizeof p_b));
+    const uint64_t h2 = nvn_list_publish(&lists, &l);
+
+    NvnListSlot* s0 = lists.slot[((uint32_t)h0 >> 1) - 1];
+    NvnListSlot* s1 = lists.slot[((uint32_t)h1 >> 1) - 1];
+    NvnListSlot* s2 = lists.slot[((uint32_t)h2 >> 1) - 1];
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 1. Multi-handle lock-free hit: all 3 handles recorded, refs incremented once each, last pool applied. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec1 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec1 != 0);
+    nvn_list_unref(&lists, rec1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 2. Partial miss rollback: dead handle at index 2 rolls back pins 0 and 1, then fallback records 0, 1, 3. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2 ^ (1ull << 32)); /* bad generation */
+    gw64(h_arr_a + 24, h2);
+    const uint32_t drops_before = r_a->dropped_ops;
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 4, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->dropped_ops == drops_before + 1 && r_a->texture_pool == POOL_B);
+    /* Exact refcounts prove no double-ref from the rolled-back lock-free prefix. */
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec2 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    nvn_list_unref(&lists, rec2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 3. Deep-chain fallback: list with call_depth >= NVN_CALL_DEPTH_MAX rolls back prefix and falls back cleanly. */
+    const uint8_t saved_depth = s1->list.call_depth;
+    s1->list.call_depth = NVN_CALL_DEPTH_MAX;
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 2);
+    u64 rec3 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    nvn_list_unref(&lists, rec3);
+    s1->list.call_depth = saved_depth;
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* 4. Concurrent multi-handle lock-free pinning across two threads (ASan/TSan). */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+    gw64(h_arr_b + 0, h2);
+    gw64(h_arr_b + 8, h1);
+    gw64(h_arr_b + 16, h0);
+    W27MultiPinCtx ctx_a = {cb_a, h_arr_a, 3, 200};
+    W27MultiPinCtx ctx_b = {cb_b, h_arr_b, 3, 200};
+#ifdef _WIN32
+    HANDLE th[2] = {CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_a, 0, NULL),
+                    CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_b, 0, NULL)};
+    assert(th[0] && th[1]);
+    WaitForMultipleObjects(2, th, TRUE, INFINITE);
+    CloseHandle(th[0]);
+    CloseHandle(th[1]);
+#else
+    pthread_t th_a, th_b;
+    assert(!pthread_create(&th_a, NULL, w27_multi_pin_worker, &ctx_a));
+    assert(!pthread_create(&th_b, NULL, w27_multi_pin_worker, &ctx_b));
+    assert(!pthread_join(th_a, NULL));
+    assert(!pthread_join(th_b, NULL));
+#endif
+    /* 5. W28-R3 batched CallCommands: duplicate coalescing, partial-miss rollback, concurrent ASan/TSan stress. */
+    const int saved_batch = g_nvn_w28_call_batch;
+    g_nvn_w28_call_batch = 1;
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h0);
+    gw64(h_arr_a + 16, h1);
+    gw64(h_arr_a + 24, h2);
+    gw64(h_arr_a + 32, h2);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 5, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 5 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 3);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 3);
+    u64 rec_w28 = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_w28 != 0);
+    nvn_list_unref(&lists, rec_w28);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    /* Partial miss in batched path rolls back coalesced prefix cleanly and falls back to locked path. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h0);
+    gw64(h_arr_a + 16, 0xdeadbeef00000002ull);
+    gw64(h_arr_a + 24, h1);
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 4, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_A && r_a->texture_pool_generation == 11);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 3);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 2);
+    u64 rec_w28_miss = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_w28_miss != 0);
+    nvn_list_unref(&lists, rec_w28_miss);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+
+    /* Concurrent batched multi-pin workers under ASan/TSan. */
+    gw64(h_arr_a + 0, h0);
+    gw64(h_arr_a + 8, h1);
+    gw64(h_arr_a + 16, h2);
+#ifdef _WIN32
+    HANDLE th_a2 = CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_a, 0, NULL);
+    HANDLE th_b2 = CreateThread(NULL, 0, w27_multi_pin_worker, &ctx_b, 0, NULL);
+    assert(th_a2 && th_b2);
+    assert(WaitForSingleObject(th_a2, INFINITE) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(th_b2, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th_a2);
+    CloseHandle(th_b2);
+#else
+    pthread_t th_a2, th_b2;
+    assert(!pthread_create(&th_a2, NULL, w27_multi_pin_worker, &ctx_a));
+    assert(!pthread_create(&th_b2, NULL, w27_multi_pin_worker, &ctx_b));
+    assert(!pthread_join(th_a2, NULL));
+    assert(!pthread_join(th_b2, NULL));
+#endif
+    g_nvn_w28_call_batch = saved_batch;
+
+    /* 6. Explicit rollback to 0 preserves multi-handle CallCommands behavior. */
+    g_nvn_w27_multi_pin = 0;
+    invoke("nvnCommandBufferBeginRecording", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferCallCommands", cb_a, 3, h_arr_a, 0, 0);
+    assert(r_a->open.ops == 3 && r_a->texture_pool == POOL_B && r_a->texture_pool_generation == 12);
+    u64 rec_off = invoke("nvnCommandBufferEndRecording", cb_a, 0, 0, 0, 0);
+    assert(rec_off != 0);
+    nvn_list_unref(&lists, rec_off);
+
+    invoke("nvnCommandBufferFinalize", cb_a, 0, 0, 0, 0);
+    invoke("nvnCommandBufferFinalize", cb_b, 0, 0, 0, 0);
+    assert((uint32_t)nvn_list_slot_state(&lists, s0) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s1) == 1);
+    assert((uint32_t)nvn_list_slot_state(&lists, s2) == 1);
+
+    nvn_list_unref(&lists, h0);
+    nvn_list_unref(&lists, h1);
+    nvn_list_unref(&lists, h2);
+    nvn_list_store_free(&lists);
+    g_nvn_asagiri_native = saved_native;
+    g_nvn_w27_multi_pin = saved_pin;
+}
+
+typedef struct {
+    u64 buf_addr;
+    u64 pool_addr;
+    int stop;
+} W27ObjsStressCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_objs_mutator(LPVOID arg)
+#else
+static void* w27_objs_mutator(void* arg)
+#endif
+{
+    W27ObjsStressCtx* ctx = (W27ObjsStressCtx*)arg;
+    const u64 builder = 0x7700;
+    for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE); i++) {
+        invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+        invoke("nvnBufferBuilderSetStorage", builder, ctx->pool_addr, (u64)((i & 1) ? 0x100 : 0x200), 0x100, 0);
+        assert(invoke("nvnBufferInitialize", ctx->buf_addr, builder, 0, 0, 0) == 1);
+    }
+    return 0;
+}
+
+static void test_w27_objs_cache(void) {
+    const int saved_objs = g_nvn_w27_objs_cache, saved_native = g_nvn_asagiri_native;
+    g_nvn_w27_objs_cache = 1;
+    g_nvn_asagiri_native = 1;
+    const u64 buf = 0x7800, builder = 0x7700, cb_addr = 0x7900;
+
+    invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x100, 0x100, 0);
+    assert(invoke("nvnBufferInitialize", buf, builder, 0, 0, 0) == 1);
+
+    /* 1. First BufferMap misses and populates TLS; second BufferMap/GetAddress/Flush hits lock-free. */
+    t_w27_buf_hits = t_w27_buf_misses = 0;
+    const u64 map1 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(map1 == STORAGE + 0x100 && t_w27_buf_misses == 1 && t_w27_buf_hits == 0);
+    const u64 map2 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    const u64 addr2 = invoke("nvnBufferGetAddress", buf, 0, 0, 0, 0);
+    invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    assert(map2 == map1 && addr2 != 0 && t_w27_buf_hits == 3 && t_w27_buf_misses == 1);
+
+    /* 2. Buffer re-init bumps seqlock and invalidates TLS immediately. */
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x200, 0x100, 0);
+    assert(invoke("nvnBufferInitialize", buf, builder, 0, 0, 0) == 1);
+    const u64 map3 = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(map3 == STORAGE + 0x200 && t_w27_buf_misses == 2 && t_w27_buf_hits == 3);
+    assert(invoke("nvnBufferMap", buf, 0, 0, 0, 0) == map3 && t_w27_buf_hits == 4);
+
+    /* 3. Texture bake TLS cache: first EndRecording populates, second hits lock-free, reinit invalidates. */
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    t_w27_tex_hits = t_w27_tex_misses = 0;
+    const uint64_t tseq0 = nvn_objtab_tex_seq_read(&objs);
+    assert(!(tseq0 & 1u));
+    for (int pass = 0; pass < 2; pass++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+        invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+        u64 h = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+        assert(h != 0);
+        const NvnOpList* pl = nvn_list_find(&lists, h);
+        assert(pl && pl->asagiri_flat.tex_gens_baked == 1);
+        nvn_list_unref(&lists, h);
+    }
+    assert(t_w27_tex_misses >= 1 && t_w27_tex_hits >= 1);
+    const uint64_t hits_before = t_w27_tex_hits, misses_before = t_w27_tex_misses;
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    assert(nvn_objtab_tex_seq_read(&objs) > tseq0);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_reinit = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_reinit != 0 && t_w27_tex_misses > misses_before && t_w27_tex_hits == hits_before);
+    nvn_list_unref(&lists, h_reinit);
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_rehit = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_rehit != 0 && t_w27_tex_hits > hits_before);
+    nvn_list_unref(&lists, h_rehit);
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+
+    /* 4. Concurrent mutation invalidation + lock-free reader stress (ASan/TSan). */
+    W27ObjsStressCtx sctx = {buf, MEMORY, 0};
+    w27_objs_concurrent = 1;
+#ifdef _WIN32
+    HANDLE mut_th = CreateThread(NULL, 0, w27_objs_mutator, &sctx, 0, NULL);
+    assert(mut_th != NULL);
+#else
+    pthread_t mut_th;
+    assert(!pthread_create(&mut_th, NULL, w27_objs_mutator, &sctx));
+#endif
+    for (int i = 0; i < 400; i++) {
+        const u64 m = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+        assert(m == STORAGE + 0x100 || m == STORAGE + 0x200);
+        const u64 a = invoke("nvnBufferGetAddress", buf, 0, 0, 0, 0);
+        assert(a != 0);
+        invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    WaitForSingleObject(mut_th, INFINITE);
+    CloseHandle(mut_th);
+#else
+    assert(!pthread_join(mut_th, NULL));
+#endif
+    w27_objs_concurrent = 0;
+
+    /* 5. Explicit rollback to 0 bypasses TLS cache cleanly. */
+    g_nvn_w27_objs_cache = 0;
+    const uint64_t bh_before = t_w27_buf_hits, bm_before = t_w27_buf_misses;
+    const u64 m_off = invoke("nvnBufferMap", buf, 0, 0, 0, 0);
+    assert(m_off == STORAGE + 0x100 || m_off == STORAGE + 0x200);
+    invoke("nvnBufferFlushMappedRange", buf, 0, 0x40, 0, 0);
+    assert(t_w27_buf_hits == bh_before && t_w27_buf_misses == bm_before);
+
+    invoke("nvnBufferFinalize", buf, 0, 0, 0, 0);
+    g_nvn_w27_objs_cache = saved_objs;
+    g_nvn_asagiri_native = saved_native;
+}
+
+static u64 w27_disp_handler_hits;
+static void w27_disp_dummy_handler(CPU* c, u64 entry) {
+    w27_disp_handler_hits++;
+    c->x[0] = entry ^ UINT64_C(0x5A5A);
+}
+
+static void test_w27_dispatch_fast(void) {
+    const int saved_disp = g_nvn_w27_dispatch_fast;
+    const int saved_measure = g_settings.nvn_measure;
+    const uint32_t saved_diag = __atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE);
+    const u32 saved_nslots = nslots;
+    NativeSlot* saved_slots = malloc(sizeof slots);
+    assert(saved_slots != NULL);
+    memcpy(saved_slots, slots, sizeof slots);
+
+    memset(slots, 0, sizeof slots);
+    nslots = 0;
+    nvn_native_reset_caches();
+    nvn_diag_set_bit(NVN_DIAG_GT | NVN_DIAG_W23 | NVN_DIAG_MEASURE | NVN_DIAG_P2, 0);
+    g_settings.nvn_measure = 0;
+    g_nvn_w27_dispatch_fast = 1;
+
+    /* 1. Register 64 distinct NVN entries (> 16, <= 128) and call via native_call fast path. */
+    u64 addrs[64];
+    for (u32 i = 0; i < 64; i++) {
+        addrs[i] = 0x71000000ull + (u64)i * 16u;
+        u32 idx = slot_hash(addrs[i]);
+        while (slots[idx].addr) idx = (idx + 1u) & (NATIVE_SLOTS - 1u);
+        slots[idx].addr = addrs[i];
+        slots[idx].handler = w27_disp_dummy_handler;
+        nslots++;
+    }
+    w27_disp_handler_hits = 0;
+    for (u32 pass = 0; pass < 2; pass++) {
+        for (u32 i = 0; i < 64; i++) {
+            CPU cpu = {0};
+            cpu.x[30] = 0x80000000ull + i * 4u;
+            native_call(&cpu, addrs[i]);
+            assert(cpu.x[0] == (addrs[i] ^ UINT64_C(0x5A5A)));
+            assert(cpu.pc == cpu.x[30]);
+        }
+    }
+    assert(w27_disp_handler_hits == 128);
+    const uint64_t gen0 = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    u32 live_tls = 0;
+    for (u32 i = 0; i < NATIVE_SLOT_TLS_SLOTS_W27; i++)
+        if (t_native_slot_tls_w27[i].gen == gen0 && t_native_slot_tls_w27[i].slot) live_tls++;
+    assert(live_tls == 64);
+
+    /* 2. Reset invalidates 128-slot TLS via g_native_slots_gen. */
+    nvn_native_reset_caches();
+    const uint64_t gen1 = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+    assert(gen1 > gen0);
+    CPU cpu = {0};
+    cpu.x[30] = 0x81234560ull;
+    native_call(&cpu, addrs[0]);
+    assert(cpu.x[0] == (addrs[0] ^ UINT64_C(0x5A5A)) && cpu.pc == 0x81234560ull);
+    assert(t_native_slot_tls_w27[w27_native_slot_tls_idx(addrs[0])].gen == gen1);
+
+    /* 3. GT profile toggle sets NVN_DIAG_GT and routes native_call through slow path. */
+    nvn_gt_profile_set(1, plat_ns());
+    assert((__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) & NVN_DIAG_GT) != 0);
+    NvnGtProfile gt = {0};
+    nvn_gt_profile_take(&gt, plat_ns());
+    native_call(&cpu, addrs[1]);
+    nvn_gt_profile_take(&gt, plat_ns());
+    assert(gt.calls >= 1);
+    nvn_gt_profile_set(0, 0);
+    assert((__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) & NVN_DIAG_GT) == 0);
+
+    /* 4. nvn_measure toggle sets NVN_DIAG_MEASURE and counts measure_calls on the slot. */
+    g_settings.nvn_measure = 1;
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, 1);
+    NativeSlot* s2 = slot_find(addrs[2]);
+    assert(s2 && s2->measure_calls == 0);
+    native_call(&cpu, addrs[2]);
+    assert(s2->measure_calls == 1);
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, 0);
+    g_settings.nvn_measure = 0;
+
+    /* 5. W23 and P2 bits set g_nvn_diag_any and clear cleanly back to 0. */
+    nvn_diag_set_bit(NVN_DIAG_W23, 1);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == NVN_DIAG_W23);
+    nvn_diag_set_bit(NVN_DIAG_P2, 1);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == (NVN_DIAG_W23 | NVN_DIAG_P2));
+    nvn_diag_set_bit(NVN_DIAG_W23 | NVN_DIAG_P2, 0);
+    assert(__atomic_load_n(&g_nvn_diag_any, __ATOMIC_ACQUIRE) == 0);
+
+    /* Fast path resumes cleanly with g_nvn_diag_any == 0. */
+    s2->measure_calls = 0;
+    native_call(&cpu, addrs[2]);
+    assert(s2->measure_calls == 0 && cpu.x[0] == (addrs[2] ^ UINT64_C(0x5A5A)));
+
+    /* 6. Explicit rollback to 0 keeps native_call dispatching cleanly through the 16-slot path. */
+    g_nvn_w27_dispatch_fast = 0;
+    cpu.x[0] = 0;
+    cpu.x[30] = 0x82222220ull;
+    native_call(&cpu, addrs[2]);
+    assert(cpu.x[0] == (addrs[2] ^ UINT64_C(0x5A5A)) && cpu.pc == 0x82222220ull);
+
+    memcpy(slots, saved_slots, sizeof slots);
+    free(saved_slots);
+    nslots = saved_nslots;
+    nvn_native_reset_caches();
+    __atomic_store_n(&g_nvn_diag_any, saved_diag, __ATOMIC_RELEASE);
+    g_settings.nvn_measure = saved_measure;
+    g_nvn_w27_dispatch_fast = saved_disp;
+}
+
+typedef struct {
+    int stop;
+} W27DeferDrainCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w27_defer_drainer_thread(LPVOID arg)
+#else
+static void* w27_defer_drainer_thread(void* arg)
+#endif
+{
+    W27DeferDrainCtx* ctx = (W27DeferDrainCtx*)arg;
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        NvnPendingFrame empty = {0};
+        release_frame_lists(&empty);
+    }
+    w27_defer_unref_drain();
+    return 0;
+}
+
+static void test_w27_defer_unref(void) {
+    const int saved_defer = g_nvn_w27_defer_unref;
+    w27_defer_unref_drain();
+    g_nvn_w27_defer_unref = 1;
+    const u64 cb_addr = 0x7A00;
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    const uint32_t live0 = nvn_list_live(&lists);
+
+    /* 1. AddControlMemory defers list unrefs off the RW thread onto the bounded queue. */
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 4u);
+    const uint64_t pushed0 = __atomic_load_n(&w27_defer_unref_pushed, __ATOMIC_RELAXED);
+    const uint64_t drained0 = __atomic_load_n(&w27_defer_unref_drained, __ATOMIC_RELAXED);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 4u);
+    assert(__atomic_load_n(&w27_defer_unref_pushed, __ATOMIC_RELAXED) == pushed0 + 4u);
+    assert(nvn_list_live(&lists) == live0 + 4u);
+
+    /* 2. GPU release_frame_lists drains deferred handles and frees all 4 lists. */
+    NvnPendingFrame empty = {0};
+    release_frame_lists(&empty);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(__atomic_load_n(&w27_defer_unref_drained, __ATOMIC_RELAXED) >= drained0 + 4u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 3. Cap overflow falls back immediately so memory stays strictly bounded. */
+    uint64_t pad[W27_DEFER_UNREF_CHUNK];
+    for (uint32_t i = 0; i < W27_DEFER_UNREF_CHUNK; i++) pad[i] = UINT64_MAX;
+    uint32_t filled = 0;
+    while (filled < W27_DEFER_UNREF_CAP - 2u) {
+        const uint32_t want = (W27_DEFER_UNREF_CAP - 2u) - filled;
+        const uint32_t step = want < W27_DEFER_UNREF_CHUNK ? want : W27_DEFER_UNREF_CHUNK;
+        assert(w27_defer_unref_push(pad, step) == step);
+        filled += step;
+    }
+    for (int i = 0; i < 5; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 5u);
+    const uint64_t fb0 = __atomic_load_n(&w27_defer_unref_fallbacks, __ATOMIC_RELAXED);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == W27_DEFER_UNREF_CAP);
+    assert(__atomic_load_n(&w27_defer_unref_fallbacks, __ATOMIC_RELAXED) == fb0 + 3u);
+    assert(nvn_list_live(&lists) == live0 + 2u);
+    w27_defer_unref_drain();
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 4. Concurrent producer (AddControlMemory) + GPU drainer stress under ASan + TSan. */
+    W27DeferDrainCtx dctx = {0};
+#ifdef _WIN32
+    HANDLE dt = CreateThread(NULL, 0, w27_defer_drainer_thread, &dctx, 0, NULL);
+    assert(dt != NULL);
+#else
+    pthread_t dt;
+    assert(!pthread_create(&dt, NULL, w27_defer_drainer_thread, &dctx));
+#endif
+    for (int round = 0; round < 120; round++) {
+        for (int k = 0; k < 3; k++) {
+            invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+            assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+        }
+        invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    }
+    __atomic_store_n(&dctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(dt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(dt);
+#else
+    assert(!pthread_join(dt, NULL));
+#endif
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 5. Shutdown/reset drain cleans pending deferred lists cleanly. */
+    for (int i = 0; i < 2; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 2u);
+    nvn_native_reset_caches();
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    /* 6. Explicit rollback to 0 drops owned lists immediately without queuing. */
+    g_nvn_w27_defer_unref = 0;
+    for (int i = 0; i < 2; i++) {
+        invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+        assert(invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0) != 0);
+    }
+    assert(nvn_list_live(&lists) == live0 + 2u);
+    invoke("nvnCommandBufferAddControlMemory", cb_addr, 0x2000, 0x1000, 0, 0);
+    assert(__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE) == 0u);
+    assert(nvn_list_live(&lists) == live0);
+
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+    g_nvn_w27_defer_unref = saved_defer;
+}
+
+typedef struct {
+    u64 buf_addr;
+    u64 pool_addr;
+    u64 tex_addr;
+    int stop;
+} W28ObjsStressCtx;
+
+#ifdef _WIN32
+static DWORD WINAPI w28_objs_mutator(LPVOID arg)
+#else
+static void* w28_objs_mutator(void* arg)
+#endif
+{
+    W28ObjsStressCtx* ctx = (W28ObjsStressCtx*)arg;
+    const u64 builder = 0x7E00;
+    for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) && i < 200; i++) {
+        invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+        invoke("nvnBufferBuilderSetStorage", builder, ctx->pool_addr, (u64)((i & 1) ? 0x100 : 0x200), 0x100, 0);
+        assert(invoke("nvnBufferInitialize", ctx->buf_addr, builder, 0, 0, 0) == 1);
+        if ((i & 7) == 0) {
+            objs_lock_take();
+            nvn_objtab_native_reinit(&objs, ctx->tex_addr, NVN_OBJ_TEXTURE);
+            pm_unlock(&objs_lock);
+            invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, ctx->tex_addr, 0, 0);
+        }
+    }
+    return 0;
+}
+
+static void test_w28_objs_striped(void) {
+    int bad = 0;
+    assert(nvn_w28_flag_parse(NULL, &bad) == 1 && !bad);
+    assert(nvn_w28_flag_parse("0", &bad) == 0 && !bad);
+    assert(nvn_w28_flag_parse("1", &bad) == 1 && !bad);
+    assert(nvn_w28_flag_parse("", &bad) == 0 && bad == 1);
+    assert(nvn_w28_flag_parse("2", &bad) == 0 && bad == 1);
+    assert(nvn_w28_flag_parse("01", &bad) == 0 && bad == 1);
+
+    const int saved_objs = g_nvn_w27_objs_cache, saved_w28 = g_nvn_w28_objs_striped;
+    const int saved_native = g_nvn_asagiri_native;
+    g_nvn_w27_objs_cache = 1;
+    g_nvn_w28_objs_striped = 1;
+    g_nvn_asagiri_native = 1;
+
+    const u64 builder = 0x7D00;
+    const u64 buf_a = 0x8000;
+    u64 buf_other = 0x8040;
+    while (nvn_objtab_buf_stripe(buf_other) == nvn_objtab_buf_stripe(buf_a)) buf_other += 0x40;
+
+    invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x100, 0x80, 0);
+    assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
+
+    /* 1. Warm buf_a TLS and verify GetSize/GetMemoryPool/GetMemoryOffset hit lock-free. */
+    t_w27_buf_hits = t_w27_buf_misses = 0;
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x100);
+    assert(t_w27_buf_misses == 1 && t_w27_buf_hits == 0);
+    assert(invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0) == 0x80);
+    assert(invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0) == MEMORY);
+    assert(invoke("nvnBufferGetMemoryOffset", buf_a, 0, 0, 0, 0) == 0x100);
+    assert(t_w27_buf_hits == 3 && t_w27_buf_misses == 1);
+
+    /* 2. Transient builder + brand-new buffer + reinit in another stripe do NOT flush buf_a TLS. */
+    invoke("nvnBufferBuilderSetDefaults", builder, 0, 0, 0, 0);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x200, 0x40, 0);
+    assert(invoke("nvnBufferInitialize", buf_other, builder, 0, 0, 0) == 1);
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x240, 0x40, 0);
+    assert(invoke("nvnBufferInitialize", buf_other, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x100);
+    assert(invoke("nvnBufferGetAddress", buf_a, 0, 0, 0, 0) != 0);
+    assert(t_w27_buf_hits == 5 && t_w27_buf_misses == 1);
+
+    /* 3. Overwriting buf_a itself bumps its stripe and invalidates buf_a TLS immediately. */
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x180, 0x60, 0);
+    assert(invoke("nvnBufferInitialize", buf_a, builder, 0, 0, 0) == 1);
+    assert(invoke("nvnBufferMap", buf_a, 0, 0, 0, 0) == STORAGE + 0x180);
+    assert(t_w27_buf_misses == 2 && t_w27_buf_hits == 5);
+    assert(invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0) == 0x60 && t_w27_buf_hits == 6);
+
+    /* 4. Lock-free BindTexture + bulk BindTextures survive unrelated buffer mutations, invalidate on tex reinit. */
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    const u64 cb_addr = 0x8200;
+    assert(invoke("nvnCommandBufferInitialize", cb_addr, 0, 0, 0, 0));
+    t_w28_tex_resolve_hits = t_w28_tex_resolve_misses = 0;
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    assert(t_w28_tex_resolve_misses == 1 && t_w28_tex_resolve_hits == 0);
+    /* Unrelated buffer init bumps objs.epoch but must NOT flush t_tex_resolve_cache. */
+    invoke("nvnBufferBuilderSetStorage", builder, MEMORY, 0x280, 0x40, 0);
+    assert(invoke("nvnBufferInitialize", buf_other, builder, 0, 0, 0) == 1);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 1, (u64)INDEX, 0);
+    assert(t_w28_tex_resolve_hits == 1 && t_w28_tex_resolve_misses == 1);
+    const u64 h_arr = HANDLES + 0x200;
+    for (u32 i = 0; i < 4; i++) gw64(h_arr + (u64)i * 8u, (u64)INDEX);
+    invoke("nvnCommandBufferBindTextures", cb_addr, 0, 2, 4, h_arr);
+    assert(t_w28_tex_resolve_hits == 5 && t_w28_tex_resolve_misses == 1);
+    /* Texture reinit invalidates immediately. */
+    assert(nvn_objtab_native_reinit(&objs, TEXTURE, NVN_OBJ_TEXTURE));
+    invoke("nvnTexturePoolRegisterTexture", POOL_B, INDEX, TEXTURE, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 6, (u64)INDEX, 0);
+    assert(t_w28_tex_resolve_misses == 2 && t_w28_tex_resolve_hits == 5);
+    u64 h_rec = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_rec != 0);
+    nvn_list_unref(&lists, h_rec);
+
+    /* 5. 16-slot CMD_HOLD_W28_TLS_SLOTS handles 8 distinct CBs cleanly. */
+    u64 cbs[8];
+    for (u32 i = 0; i < 8; i++) {
+        cbs[i] = 0x8400 + (u64)i * 0x100;
+        assert(invoke("nvnCommandBufferInitialize", cbs[i], 0, 0, 0, 0));
+        invoke("nvnCommandBufferBeginRecording", cbs[i], 0, 0, 0, 0);
+    }
+    for (u32 i = 0; i < 8; i++) {
+        u64 h = invoke("nvnCommandBufferEndRecording", cbs[i], 0, 0, 0, 0);
+        assert(h != 0);
+        nvn_list_unref(&lists, h);
+        invoke("nvnCommandBufferFinalize", cbs[i], 0, 0, 0, 0);
+    }
+
+    /* 6. Concurrent buffer + texture mutator vs lock-free reader stress (ASan + TSan). */
+    W28ObjsStressCtx sctx = {buf_a, MEMORY, TEXTURE, 0};
+    w27_objs_concurrent = 1;
+#ifdef _WIN32
+    HANDLE mut_th = CreateThread(NULL, 0, w28_objs_mutator, &sctx, 0, NULL);
+    assert(mut_th != NULL);
+#else
+    pthread_t mut_th;
+    assert(!pthread_create(&mut_th, NULL, w28_objs_mutator, &sctx));
+#endif
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    for (int i = 0; i < 300; i++) {
+        const u64 m = invoke("nvnBufferMap", buf_a, 0, 0, 0, 0);
+        assert(m == STORAGE + 0x100 || m == STORAGE + 0x200 || m == STORAGE + 0x180);
+        const u64 sz = invoke("nvnBufferGetSize", buf_a, 0, 0, 0, 0);
+        assert(sz == 0x100 || sz == 0x60);
+        const u64 mp = invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0);
+        assert(mp == MEMORY);
+        invoke("nvnBufferFlushMappedRange", buf_a, 0, 0x40, 0, 0);
+        invoke("nvnCommandBufferBindTexture", cb_addr, 0, (u64)(i & 7), (u64)INDEX, 0);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(mut_th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mut_th);
+#else
+    assert(!pthread_join(mut_th, NULL));
+#endif
+    w27_objs_concurrent = 0;
+    u64 h_stress = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_stress != 0);
+    nvn_list_unref(&lists, h_stress);
+    /* 7. Explicit rollback g_nvn_w28_objs_striped=0 falls back to W27 global seq + locked BindTexture. */
+    g_nvn_w28_objs_striped = 0;
+    const uint64_t th_off = t_w28_tex_resolve_hits, tm_off = t_w28_tex_resolve_misses;
+    invoke("nvnCommandBufferBeginRecording", cb_addr, 0, 0, 0, 0);
+    invoke("nvnCommandBufferSetTexturePool", cb_addr, POOL_B, 0, 0, 0);
+    invoke("nvnCommandBufferBindTexture", cb_addr, 0, 0, (u64)INDEX, 0);
+    u64 h_off = invoke("nvnCommandBufferEndRecording", cb_addr, 0, 0, 0, 0);
+    assert(h_off != 0 && t_w28_tex_resolve_hits == th_off && t_w28_tex_resolve_misses == tm_off);
+    nvn_list_unref(&lists, h_off);
+    assert(invoke("nvnBufferGetMemoryPool", buf_a, 0, 0, 0, 0) == MEMORY);
+
+    invoke("nvnCommandBufferFinalize", cb_addr, 0, 0, 0, 0);
+    invoke("nvnBufferFinalize", buf_a, 0, 0, 0, 0);
+    invoke("nvnBufferFinalize", buf_other, 0, 0, 0, 0);
+
+    g_nvn_w28_objs_striped = saved_w28;
+    g_nvn_w27_objs_cache = saved_objs;
+    g_nvn_asagiri_native = saved_native;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--pin")) assert(nvn_list_enable_pin(&lists));
     g_mem = guest;
@@ -2236,10 +3049,16 @@ int main(int argc, char** argv) {
     test_wave20_lists_state_and_gt_cat();
     g_nvn_defer_free = g_nvn_op_inline = g_nvn_call_one = 0;
     test_5090_text_write_and_watch();
+    test_w27_sync_flag_scan();
+    test_w27_objs_cache();
+    test_w28_objs_striped();
+    test_w27_dispatch_fast();
+    test_w27_defer_unref();
     invoke("nvnCommandBufferFinalize", CB, 0, 0, 0, 0);
     const int pin = lists.pins != NULL;
     nvn_list_store_free(&lists);
     if (pin) test_pin_race();
+    test_w27_multi_pin();
     nvn_objtab_free(&objs);
     state_stripes_free();
     cb_stripes_free();

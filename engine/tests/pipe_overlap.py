@@ -506,6 +506,8 @@ static int nvn_buffer_index_pool_set(NvnBufferIndexMap* map, u64 pool, u32 gener
     return 1;
 }
 static void objs_epoch_bump(void) {}
+static void nvn_objtab_seq_begin(NvnObjTab* tab) { (void)tab; }
+static void nvn_objtab_seq_end(NvnObjTab* tab) { (void)tab; }
 static void fatal(const char* fmt, ...) { (void)fmt; abort(); }
 static int object_changed_calls, object_removed_calls;
 static u32 last_object_generation;

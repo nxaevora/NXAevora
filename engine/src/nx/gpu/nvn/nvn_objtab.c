@@ -46,13 +46,28 @@ static int grow(NvnObjTab* t) {
     return 1;
 }
 
+static int kind_touches_pool(uint32_t kind) {
+    return kind == (uint32_t)NVN_OBJ_MEMORY_POOL || kind == (uint32_t)NVN_OBJ_TEXTURE_POOL;
+}
+
 void nvn_objtab_free(NvnObjTab* t) {
+    nvn_objtab_seq_begin(t);
+    nvn_objtab_tex_seq_begin(t);
+    nvn_objtab_pool_seq_begin(t);
+    for (uint32_t s = 0; s < NVN_OBJTAB_BUF_STRIPES; s++)
+        if (!t->buf_seq_depth[s]++) __atomic_fetch_add(&t->buf_seq[s], 1u, __ATOMIC_RELEASE);
     if (t->hooks.release) t->hooks.release(t->hooks.ctx);
     for (uint32_t i = 0; i < t->capacity; i++) free(t->slot[i].data);
     free(t->slot);
     t->slot = NULL;
     t->capacity = t->used = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    for (uint32_t s = 0; s < NVN_OBJTAB_BUF_STRIPES; s++)
+        if (!--t->buf_seq_depth[s]) __atomic_fetch_add(&t->buf_seq[s], 1u, __ATOMIC_RELEASE);
+    nvn_objtab_pool_seq_end(t);
+    nvn_objtab_tex_seq_end(t);
+    nvn_objtab_seq_end(t);
 }
 
 NvnObj* nvn_objtab_find(const NvnObjTab* t, uint64_t addr) {
@@ -70,10 +85,12 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
     if (!addr || kind == NVN_OBJ_NONE) return NULL;
     void* data = calloc(1, size ? size : 1);
     if (!data) return NULL;
+    nvn_objtab_seq_begin(t);
     NvnObj* o = probe(t, addr);
     if (!o) {
         if (!t->capacity || (t->used + 1) * OBJTAB_MAX_LOAD_DEN > t->capacity * OBJTAB_MAX_LOAD_NUM) {
             if (!grow(t)) {
+                nvn_objtab_seq_end(t);
                 free(data);
                 return NULL;
             }
@@ -85,6 +102,12 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
         t->used++;
     }
     const uint32_t prev_kind = o->kind;
+    const int touch_tex = prev_kind == NVN_OBJ_TEXTURE || kind == NVN_OBJ_TEXTURE;
+    const int touch_pool = kind_touches_pool(prev_kind) || kind_touches_pool((uint32_t)kind);
+    const int touch_buf = prev_kind == NVN_OBJ_BUFFER;
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
+    if (touch_pool) nvn_objtab_pool_seq_begin(t);
+    if (touch_buf) nvn_objtab_buf_seq_begin(t, addr);
     if (prev_kind != NVN_OBJ_NONE && t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, prev_kind, o->data);
     free(o->data);
     o->data = data;
@@ -93,8 +116,13 @@ NvnObj* nvn_objtab_put(NvnObjTab* t, uint64_t addr, NvnObjKind kind, size_t size
     o->native_epoch = take_native_epoch(t);
     o->native_finalized = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (prev_kind == NVN_OBJ_TEXTURE || kind == NVN_OBJ_TEXTURE)
+    if (touch_buf) nvn_objtab_buf_seq_end(t, addr);
+    if (touch_pool) nvn_objtab_pool_seq_end(t);
+    if (touch_tex) {
         __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return o;
 }
 
@@ -102,6 +130,13 @@ int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o) return 0;
     const uint32_t prev_kind = o->kind;
+    const int touch_tex = prev_kind == NVN_OBJ_TEXTURE;
+    const int touch_pool = kind_touches_pool(prev_kind);
+    const int touch_buf = prev_kind == NVN_OBJ_BUFFER;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
+    if (touch_pool) nvn_objtab_pool_seq_begin(t);
+    if (touch_buf) nvn_objtab_buf_seq_begin(t, addr);
     if (t->hooks.forget) t->hooks.forget(t->hooks.ctx, addr, prev_kind, o->data);
     free(o->data);
     o->data = NULL;
@@ -109,7 +144,13 @@ int nvn_objtab_remove(NvnObjTab* t, uint64_t addr) {
     o->native_finalized = 1;
     o->generation = ++t->next_generation; /* a recorded handle to the removed record no longer matches */
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (prev_kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_buf) nvn_objtab_buf_seq_end(t, addr);
+    if (touch_pool) nvn_objtab_pool_seq_end(t);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 
@@ -154,19 +195,45 @@ int nvn_objtab_native_descriptor_pool_valid(const NvnObjTab* t, uint64_t pool, N
 int nvn_objtab_native_reinit(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o || o->kind != (uint32_t)kind) return 0;
+    const int touch_tex = kind == NVN_OBJ_TEXTURE;
+    const int touch_pool = kind_touches_pool((uint32_t)kind);
+    const int touch_buf = kind == NVN_OBJ_BUFFER;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
+    if (touch_pool) nvn_objtab_pool_seq_begin(t);
+    if (touch_buf) nvn_objtab_buf_seq_begin(t, addr);
     o->native_epoch = take_native_epoch(t);
     o->native_finalized = 0;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_buf) nvn_objtab_buf_seq_end(t, addr);
+    if (touch_pool) nvn_objtab_pool_seq_end(t);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 
 int nvn_objtab_native_finalize(NvnObjTab* t, uint64_t addr, NvnObjKind kind) {
     NvnObj* o = nvn_objtab_find(t, addr);
     if (!o || o->kind != (uint32_t)kind || o->native_finalized) return 0;
+    const int touch_tex = kind == NVN_OBJ_TEXTURE;
+    const int touch_pool = kind_touches_pool((uint32_t)kind);
+    const int touch_buf = kind == NVN_OBJ_BUFFER;
+    nvn_objtab_seq_begin(t);
+    if (touch_tex) nvn_objtab_tex_seq_begin(t);
+    if (touch_pool) nvn_objtab_pool_seq_begin(t);
+    if (touch_buf) nvn_objtab_buf_seq_begin(t, addr);
     o->native_finalized = 1;
     __atomic_fetch_add(&t->epoch, 1u, __ATOMIC_RELAXED);
-    if (kind == NVN_OBJ_TEXTURE) __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+    if (touch_buf) nvn_objtab_buf_seq_end(t, addr);
+    if (touch_pool) nvn_objtab_pool_seq_end(t);
+    if (touch_tex) {
+        __atomic_fetch_add(&t->tex_epoch, 1u, __ATOMIC_RELEASE);
+        nvn_objtab_tex_seq_end(t);
+    }
+    nvn_objtab_seq_end(t);
     return 1;
 }
 
@@ -177,6 +244,11 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind) {
 }
 
 int g_nvn_asagiri_live, g_nvn_gt_profile_on;
+uint32_t g_nvn_diag_any;
+void nvn_diag_set_bit(uint32_t bit, int on) {
+    if (on) __atomic_fetch_or(&g_nvn_diag_any, bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g_nvn_diag_any, ~bit, __ATOMIC_RELEASE);
+}
 static uint64_t g_nvn_gt_cmd_ticks, g_nvn_gt_end_ticks, g_nvn_gt_state_ticks, g_nvn_gt_calls;
 static uint64_t g_nvn_gt_cmd_cat_ticks[NVN_GT_CAT_COUNT];
 typedef struct {
@@ -298,8 +370,12 @@ void nvn_gt_reset_threads(void) {
 
 void nvn_gt_profile_set(int on, uint64_t now_ns) {
     __atomic_store_n(&g_nvn_gt_profile_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    nvn_diag_set_bit(NVN_DIAG_GT, on);
     discard_uncalibrated = 0;
-    if (!on && w_gpu) __atomic_store_n(&w_gpu->on, 0, __ATOMIC_RELAXED);
+    if (!on && w_gpu) {
+        __atomic_store_n(&w_gpu->on, 0, __ATOMIC_RELAXED);
+        nvn_diag_set_bit(NVN_DIAG_W23, 0);
+    }
     if (g_nvn_svc_profile_set) g_nvn_svc_profile_set(on ? 1 : 0);
     g_nvn_gt_cal_ns = now_ns;
     g_nvn_gt_cal_tsc = on ? nvn_gt_ticks_now() : 0;

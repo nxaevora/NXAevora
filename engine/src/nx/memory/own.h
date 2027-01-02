@@ -119,6 +119,10 @@ typedef struct {
 } OwnWatchProfile;
 void own_watch_profile_set(int on);
 void own_watch_profile_take(OwnWatchProfile* out);
+extern int g_w27_watch_fast;
+void own_watch_w27_fast_set(int on);
+extern int g_w28_watch_single_tier;
+void own_watch_w28_single_tier_set(int on);
 extern int g_own_watch_any;
 void own_watch_acquire(u64 cpu, u64 size);
 int own_watch_acquire_bulk(u64 cpu, u64 size, OwnWatchAcquireBulkFn bulk_fn, void* bulk_ctx, u64 req_gva, u64 req_len);

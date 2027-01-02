@@ -277,6 +277,13 @@ snx_test_target(snx-test-llvm-fp-fast 11)
 target_link_libraries(snx-test-llvm-fp-fast PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
 add_test(NAME llvm_fp_fast COMMAND snx-test-llvm-fp-fast)
 
+add_executable(snx-test-llvm-fp-exact llvm_fp_exact.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-fp-exact 11)
+snx_cpu_helpers_flags(snx-test-llvm-fp-exact)
+target_link_libraries(snx-test-llvm-fp-exact PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_fp_exact COMMAND snx-test-llvm-fp-exact)
+
 add_executable(snx-test-a64-fp-arithmetic a64_fp_arithmetic_test.c
     "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
 snx_test_target(snx-test-a64-fp-arithmetic 11)

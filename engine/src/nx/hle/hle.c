@@ -97,6 +97,7 @@ Hle g_hle;
 HleHost g_host;
 /* Host-only kernel spin switch and core-wait telemetry (GB3: defined in hle.c for all kernel tests). */
 int g_kernel_spin;
+int g_w27_svc_fast;
 int g_kernel_sync_profile_on;
 u64 g_core_wait_calls, g_core_spin_hits, g_core_wait_ns;
 

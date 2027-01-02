@@ -63,6 +63,8 @@ typedef struct {
     NvnObjTabReleaseFn release;
 } NvnObjTabHooks;
 
+#define NVN_OBJTAB_BUF_STRIPES 64u
+
 typedef struct {
     NvnObj* slot;
     uint32_t capacity; /* a power of two, or 0 before the first record */
@@ -71,11 +73,64 @@ typedef struct {
     uint32_t next_native_epoch; /* native epochs start at 1; 0 never names one */
     uint32_t epoch; /* bumped when record liveness, a generation or indexed data changes */
     uint64_t tex_epoch; /* atomic counter bumped on every NVN_OBJ_TEXTURE put/remove/reinit/finalize */
+    uint64_t seq; /* even/odd seqlock bumped around any table or record mutation */
+    uint64_t tex_seq; /* even/odd seqlock bumped around NVN_OBJ_TEXTURE mutations */
+    uint64_t pool_seq; /* even/odd seqlock bumped around MEMORY_POOL / TEXTURE_POOL mutations */
+    uint64_t buf_seq[NVN_OBJTAB_BUF_STRIPES]; /* striped even/odd seqlocks for BUFFER overwrite/finalize */
+    uint32_t seq_depth;
+    uint32_t tex_seq_depth;
+    uint32_t pool_seq_depth;
+    uint32_t buf_seq_depth[NVN_OBJTAB_BUF_STRIPES];
     NvnObjTabHooks hooks;
 } NvnObjTab;
 
+static inline uint32_t nvn_objtab_buf_stripe(uint64_t addr) {
+    return (uint32_t)(((addr >> 4) * 2654435761u) & (NVN_OBJTAB_BUF_STRIPES - 1u));
+}
 static inline uint64_t nvn_objtab_tex_epoch(const NvnObjTab* t) {
     return t ? __atomic_load_n(&t->tex_epoch, __ATOMIC_ACQUIRE) + 1u : 1u;
+}
+/* Caller holds exclusive table lock. seq stays odd while any mutation is active. */
+static inline void nvn_objtab_seq_begin(NvnObjTab* t) {
+    if (t && !t->seq_depth++) __atomic_fetch_add(&t->seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_seq_end(NvnObjTab* t) {
+    if (t && !--t->seq_depth) __atomic_fetch_add(&t->seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_tex_seq_begin(NvnObjTab* t) {
+    if (t && !t->tex_seq_depth++) __atomic_fetch_add(&t->tex_seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_tex_seq_end(NvnObjTab* t) {
+    if (t && !--t->tex_seq_depth) __atomic_fetch_add(&t->tex_seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_pool_seq_begin(NvnObjTab* t) {
+    if (t && !t->pool_seq_depth++) __atomic_fetch_add(&t->pool_seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_pool_seq_end(NvnObjTab* t) {
+    if (t && !--t->pool_seq_depth) __atomic_fetch_add(&t->pool_seq, 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_buf_seq_begin(NvnObjTab* t, uint64_t addr) {
+    if (!t) return;
+    const uint32_t s = nvn_objtab_buf_stripe(addr);
+    if (!t->buf_seq_depth[s]++) __atomic_fetch_add(&t->buf_seq[s], 1u, __ATOMIC_RELEASE);
+}
+static inline void nvn_objtab_buf_seq_end(NvnObjTab* t, uint64_t addr) {
+    if (!t) return;
+    const uint32_t s = nvn_objtab_buf_stripe(addr);
+    if (!--t->buf_seq_depth[s]) __atomic_fetch_add(&t->buf_seq[s], 1u, __ATOMIC_RELEASE);
+}
+/* Non-zero even snapshot when quiescent; odd when an exclusive mutation is in progress. */
+static inline uint64_t nvn_objtab_seq_read(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE) + 2u : 2u;
+}
+static inline uint64_t nvn_objtab_tex_seq_read(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->tex_seq, __ATOMIC_ACQUIRE) + 2u : 2u;
+}
+static inline uint64_t nvn_objtab_pool_seq_read(const NvnObjTab* t) {
+    return t ? __atomic_load_n(&t->pool_seq, __ATOMIC_ACQUIRE) + 2u : 2u;
+}
+static inline uint64_t nvn_objtab_buf_seq_read(const NvnObjTab* t, uint64_t addr) {
+    return t ? __atomic_load_n(&t->buf_seq[nvn_objtab_buf_stripe(addr)], __ATOMIC_ACQUIRE) + 2u : 2u;
 }
 
 void nvn_objtab_free(NvnObjTab* t); /* frees every record's data */
@@ -111,6 +166,15 @@ uint32_t nvn_objtab_count(const NvnObjTab* t, NvnObjKind kind);
 extern int g_nvn_asagiri_live;
 /* Opt-in game-thread NVN timing counters, gated on SNX_ARCEUS_ASAGIRI_PROFILE=1 (zero-QPC TSC on x86_64). */
 extern int g_nvn_gt_profile_on;
+/* Unified diagnostic bitmask (W27-R3e) so native_call() collapses all profiling checks to one load. */
+enum {
+    NVN_DIAG_GT = 1u << 0,
+    NVN_DIAG_W23 = 1u << 1,
+    NVN_DIAG_MEASURE = 1u << 2,
+    NVN_DIAG_P2 = 1u << 3,
+};
+extern uint32_t g_nvn_diag_any;
+void nvn_diag_set_bit(uint32_t bit, int on);
 enum {
     NVN_GT_CAT_OTHER = 0,
     NVN_GT_CAT_BUF = 1,

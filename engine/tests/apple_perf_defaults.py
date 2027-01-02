@@ -18,6 +18,14 @@ settings += main[main.index("        int uma_own_bad;"):main.index("        cons
 start = main.rindex("        {\n", 0, main.index("            g_nvn_defer_free ="))
 settings += main[start:main.index("        const char* patch_hash =", start)]
 settings += main[main.index("    int aff_bad;"):main.index("    kernel_init();")]
+w27_settings = main[main.index("    kernel_init();") + len("    kernel_init();"):main.index("    kernel_profile_name =")]
+w28_marker = "    nvn_gt_profile_register_svc(kernel_sync_profile_set, kernel_sync_profile_take);"
+w27_settings += main[main.index(w28_marker) + len(w28_marker):main.index("    dispatch_init();")]
+w27_keys = (
+    "W27_SVC_FAST", "W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE",
+    "W27_WATCH_FAST", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
+    "W28_OBJS_STRIPED", "W28_CALL_BATCH", "W28_WATCH_SINGLE_TIER",
+)
 # (Apple default, highest valid mode). These settings also use the Apple value on other platforms.
 shared = {
     "KERNEL_SPIN", "ASAGIRI_NATIVE", "ASAGIRI_ASYNC_PRESENT", "ASAGIRI_LAZY_WATCH",
@@ -25,6 +33,7 @@ shared = {
     "PERF_OWN_PUBLISH_BATCH", "PERF_GUEST_READ_GPU", "PERF_RELEASE_MASK",
     "PERF_COPYABLE_FAST", "PERF_PEND_BITMAP", "PERF_ALIAS_SKIP", "PERF_WRITE_SUBPAGE",
     "PERF_STAGE_HASH_SKIP", "PERF_TEX_BIND_FAST", "PERF_BIND_DEDUPE",
+    *w27_keys,
 }
 modes = {
     "PERF_DESC_RECYCLE": (0, 1),
@@ -72,6 +81,16 @@ modes = {
     "PERF_ALIAS_SKIP": (1, 1),
     "PERF_PEND_BITMAP": (1, 1),
     "PERF_UMA_OWN": (2, 2),
+    "W27_SVC_FAST": (1, 1),
+    "W27_SYNC_FLAG": (1, 1),
+    "W27_MULTI_PIN": (1, 1),
+    "W27_OBJS_CACHE": (1, 1),
+    "W27_WATCH_FAST": (1, 1),
+    "W27_DISPATCH_FAST": (1, 1),
+    "W27_DEFER_UNREF": (1, 1),
+    "W28_OBJS_STRIPED": (1, 1),
+    "W28_CALL_BATCH": (1, 1),
+    "W28_WATCH_SINGLE_TIER": (1, 1),
 }
 keys = [*modes, "PERF_SUBMIT_US", "PERF_FRAMES"]
 prefix = "SNX_ARCEUS_"
@@ -89,6 +108,7 @@ headers = """
 #define plat_affinity_init test_affinity_init
 #define LOG(...) ((void)0)
 #define SNX_HAVE_ASAGIRI 1
+#define SNX_ASAGIRI_WATCH 1
 #include "nx/gpu/nvn/nvn_cmdlist.h"
 #include "nx/gpu/nvn/nvn_replay_fast.h"
 #include "nx/gpu/vk/perf_small.h"
@@ -133,6 +153,15 @@ headers = """
 """ + atlas_parse + "\n"
 program = """
 int g_kernel_spin;
+int g_w27_svc_fast;
+int g_nvn_w27_sync_flag, g_nvn_w27_multi_pin, g_nvn_w27_objs_cache;
+int g_nvn_w27_dispatch_fast, g_nvn_w27_defer_unref;
+int g_nvn_w28_objs_striped, g_nvn_w28_call_batch;
+static int g_w27_watch_fast = -1;
+static void own_watch_w27_fast_set(int on) { g_w27_watch_fast = on; }
+static int g_w28_watch_single_tier = -1;
+static void own_watch_w28_single_tier_set(int on) { g_w28_watch_single_tier = on; }
+static int g_w27_logs = 0;
 int g_nvn_oplist_marks, g_nvn_asagiri_ww_buffers;
 int g_nvn_defer_free, g_nvn_call_one, g_nvn_op_inline;
 int g_nvn_asagiri_native, g_nvn_asagiri_async_present, g_nvn_asagiri_lazy_watch;
@@ -164,12 +193,22 @@ int main(void) {
     int g_vk_recycle_prewait;
     uint64_t g_perf_submit_ns;
 """ + settings + """
+#undef LOG
+#define LOG(...) (g_w27_logs++)
+""" + w27_settings + """
+#undef LOG
+#define LOG(...) ((void)0)
 """
 # Keep each output paired with its setting instead of maintaining parallel positional lists.
 for key in modes:
     field = "g_" + key.lower() if key.startswith("PERF_") else "g_perf_" + key.lower()
     if key.startswith("ASAGIRI_") or key in ("CALL_ONE", "OP_INLINE"):
         field = "g_nvn_" + key.lower()
+    if key in ("W27_SYNC_FLAG", "W27_MULTI_PIN", "W27_OBJS_CACHE", "W27_DISPATCH_FAST", "W27_DEFER_UNREF",
+               "W28_OBJS_STRIPED", "W28_CALL_BATCH"):
+        field = "g_nvn_" + key.lower()
+    if key in ("W27_SVC_FAST", "W27_WATCH_FAST", "W28_WATCH_SINGLE_TIER"):
+        field = "g_" + key.lower()
     if key == "LISTS_DEFER_FREE":
         field = "g_nvn_defer_free"
     if key == "KERNEL_SPIN":
@@ -178,7 +217,7 @@ for key in modes:
         field = "g_gpu_capture_counts"
     program += f'    printf("%d ", {field});\n'
 program += """
-    printf("%llu %u %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait);
+    printf("%llu %u %d %d", (unsigned long long)g_perf_submit_ns, g_vk_frames, g_vk_recycle_prewait, g_w27_logs);
     return g_nvn_asagiri_ww_buffers || g_macro_instances != !!(g_perf_replay_fast & NVN_REPLAY_FAST_MACRO_INST);
 }
 """
@@ -188,12 +227,13 @@ def check(overrides, expected):
     run_env = env.copy()
     run_env.update({prefix + name: value for name, value in overrides.items()})
     actual = list(map(int, subprocess.check_output([exe], env=run_env, text=True).split()))
-    names = keys + ["prewait"]
+    names = keys + ["prewait", "w27_logs"]
+    expected_full = dict(expected, w27_logs=sum(1 for k in w27_keys if overrides.get(k) in ("0", "1")))
     if len(actual) != len(names):
         raise AssertionError(actual)
     for name, value in zip(names, actual):
-        if value != expected[name]:
-            raise AssertionError((apple, overrides, name, expected[name], value))
+        if value != expected_full[name]:
+            raise AssertionError((apple, overrides, name, expected_full[name], value))
 
 
 with tempfile.TemporaryDirectory() as tmp:

@@ -202,7 +202,7 @@ static void core_release_nl(KThread* t) {
 /* after t took a core: its host thread moves to the core's share of the host CPUs, if it was on another one. Fewer
    host CPUs than cores leave nothing to share out */
 static void core_pin(KThread* t) {
-    int k = t->on_core;
+    int k = __atomic_load_n(&t->on_core, __ATOMIC_RELAXED);
     if (k == t->pinned) return;
     t->pinned = k;
 #ifdef _WIN32
@@ -223,8 +223,12 @@ static void core_pin(KThread* t) {
 void core_enter(KThread* t) {
     if (!t) return;
     const int prof = __atomic_load_n(&g_kernel_sync_profile_on, __ATOMIC_RELAXED);
-    const int slot = prof ? kernel_profile_slot(t) : -1;
     const int diag = w_kernel ? W_LOAD(w_kernel->on) : 0;
+    if (!prof && !diag && w27_svc_fast_on() && __atomic_load_n(&t->on_core, __ATOMIC_RELAXED) >= 0) {
+        core_pin(t);
+        return;
+    }
+    const int slot = prof ? kernel_profile_slot(t) : -1;
     const u64 start = (diag == 1 || diag == 2) && w_edge ? w_kernel->now() : 0;
     WRow* cv = diag == W_CV_ONLY ? &w_kernel->rows[kt_ix(t) - 1u] : NULL;
     WEvent* landing = cv && cv->landing.gen ? &cv->landing : NULL;

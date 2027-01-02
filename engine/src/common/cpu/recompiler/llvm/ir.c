@@ -90,6 +90,7 @@ int snx_ir_init(char* error, size_t error_size) {
         snx_ir_host.sha_ni = has_feature(f, "sha");
         snx_ir_host.gfni = has_feature(f, "gfni");
         snx_ir_host.fma = has_feature(f, "fma");
+        snx_ir_host.f16c = has_feature(f, "avx") && has_feature(f, "f16c");
         snx_ir_host.avx2 = has_feature(f, "avx2");
         snx_ir_host.avx512bw = has_feature(f, "avx512bw");
         snx_ir_host.avx512vl = has_feature(f, "avx512vl");
@@ -243,6 +244,8 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
     LLVMSetTarget(ir->mod, triple);
     LLVMTargetDataRef data = LLVMCreateTargetDataLayout(ir->tm);
     ir->big_endian = LLVMByteOrder(data) == LLVMBigEndian;
+    ir->inline_cas128 = !ir->big_endian && ((!strncmp(triple, "x86_64", 6) && has_feature(features, "cx16")) ||
+                                           !strncmp(triple, "aarch64", 7) || !strncmp(triple, "arm64-", 6));
     char* layout = LLVMCopyStringRepOfTargetData(data);
     LLVMSetDataLayout(ir->mod, layout);
     LLVMDisposeMessage(layout);

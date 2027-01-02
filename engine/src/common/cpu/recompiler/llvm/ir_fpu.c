@@ -314,7 +314,8 @@ static V fast_sqrt(SnxIr* ir, unsigned width, V a, V* ok, V* inexact) {
 static V fast_fma(SnxIr* ir, unsigned width, V add, V n, V m, V* ok) {
     V r = as_bits(ir, fma3(ir, as_float(ir, n, width), as_float(ir, m, width), as_float(ir, add, width)), width);
     V zero_product = either(ir, is_zero(ir, width, n), is_zero(ir, width, m));
-    V result = either(ir, roomy(ir, width, r), both(ir, is_zero(ir, width, r), zero_product));
+    V cancel = fma_cancel(ir, width, magnitude(ir, width, add), n, m);
+    V result = either(ir, roomy(ir, width, r), both(ir, is_zero(ir, width, r), either(ir, zero_product, cancel)));
     V operands = both(ir, unflushed(ir, width, add), both(ir, unflushed(ir, width, n), unflushed(ir, width, m)));
     *ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)), both(ir, operands, result));
     return r;
@@ -415,7 +416,18 @@ static void fp_sqrt(SnxIr* ir, const SnxA64Args* a) {
 static void fp_round(SnxIr* ir, const SnxA64Args* a, int rm, unsigned exact) {
     unsigned width = width_of(a->esz);
     V mode = rm < 0 ? fpcr_rmode(ir) : ir_i32(ir, (SnxU32)rm);
-    set_fp_reg(ir, (unsigned)a->rd, call_round(ir, fp_reg(ir, (unsigned)a->rn, width), width, mode, exact));
+    V n = fp_reg(ir, (unsigned)a->rn, width), r;
+    if (width != 16 && !exact && rm >= 0 && rm < 4 && host_round(ir)) {
+        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc"};
+        V f = as_float(ir, n, width);
+        V rounded = ir_intrinsic(ir, names[rm], LLVMTypeOf(f), &f, 1);
+        V ok = both(ir, LLVMBuildNot(B, is_nan(ir, width, n), ""), unflushed(ir, width, n));
+        Split s;
+        split_begin(ir, ok, as_bits(ir, rounded, width), NULL, &s);
+        r = split_end(ir, &s, call_round(ir, n, width, mode, exact));
+    } else
+        r = call_round(ir, n, width, mode, exact);
+    set_fp_reg(ir, (unsigned)a->rd, r);
 }
 
 /* FRINT32Z, FRINT32X, FRINT64Z, FRINT64X (rm < 0: FPCR's) */
@@ -430,7 +442,12 @@ static void fp_round_int(SnxIr* ir, const SnxA64Args* a, int rm, unsigned intsiz
    above the smallest normal, or the double was a zero */
 static void fp_convert(SnxIr* ir, const SnxA64Args* a, unsigned from, unsigned to) {
     V n = fp_reg(ir, (unsigned)a->rn, from), r;
-    if (from == 32 && to == 64) {
+    if (ir->features->f16c && ((from == 16 && to == 32) || (from == 32 && to == 16))) {
+        Split s;
+        V ok, inexact, fast = f16c_convert(ir, n, from, &ok, &inexact);
+        split_begin(ir, ok, fast, inexact, &s);
+        r = split_end(ir, &s, call_convert(ir, n, from, to, fpcr_rmode(ir)));
+    } else if (from == 32 && to == 64) {
         V ok = both(ir, LLVMBuildNot(B, is_nan(ir, 32, n), ""), unflushed(ir, 32, n)), fast;
         Split s;
         fast = as_bits(ir, widen(ir, as_float(ir, n, 32)), 64);

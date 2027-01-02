@@ -37,6 +37,26 @@ No key is read. An encrypted dump is refused with `SNX_EXIT_GAME_FILES` by `snx_
 
 A 32-bit program takes `snx_build_module_arm` and `snx_module_arm()` instead. The ARM blocks are in `engine/src/common/cpu/arm/`.
 
+### Inline A64 operations
+
+On little-endian AArch64 and x86-64 with CX16, the LLVM emitter uses a 16-byte atomic compare-and-swap
+for 64-bit register pairs. CASP takes the observed pair. STXP and STLXP check the exclusive monitor and
+use the success bit for status. Other targets keep the runtime helper.
+
+For positive normal FP32 inputs, FRECPE and FRSQRTE use integer lookup tables. Reciprocals with a
+subnormal result still use the helper. The emitter also handles scalar FRINTN, FRINTP, FRINTM and FRINTZ
+on hosts with native rounding. The fast paths preserve FPSR flags. A fused result that rounds to zero
+can still signal underflow, so an uncertain cancellation goes to the helper.
+
+On x86 with AVX and F16C, FCVT and FCVTL widen finite IEEE halves exactly, including subnormals.
+FCVT and FCVTN narrow signed zeros and single-precision magnitudes from 2^-14 through 65504 when
+the guest rounds to nearest-even. The instruction selects that mode independently of the host.
+Discarded fraction bits set the guest inexact flag. Other inputs use the conversion helper, as does
+the whole vector if any lane needs it.
+
+CNTPCT_EL0 and CNTVCT_EL0 call the same runtime clock without spilling promoted guest registers.
+Both read zero if the clock is absent.
+
 ### The output
 
 | Path | Contents |

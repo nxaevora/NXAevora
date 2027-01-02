@@ -66,7 +66,9 @@ static uint64_t g_tex_resolve_gen = 1;
 /* Single-device depth_mode fast cache: 0=unset, device addr=single, UINT64_MAX=multi-device fallback. */
 static uint64_t g_depth_mode_device;
 static uint32_t g_depth_mode_val;
+static void w27_defer_unref_drain(void);
 static void nvn_native_reset_caches(void) {
+    w27_defer_unref_drain();
     __atomic_fetch_add(&g_objs_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_cb_reset_gen, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_native_slots_gen, 1u, __ATOMIC_RELEASE);
@@ -141,7 +143,9 @@ static PMutex virtual_map_lock = PMUTEX_INIT;
 static PMutex dispatch_scratch_lock = PMUTEX_INIT;
 /* Bumps the object table epoch after an in-place write of data that the buffer resolve cache reads. */
 static void objs_epoch_bump(void) {
+    nvn_objtab_seq_begin(&objs);
     __atomic_fetch_add(&objs.epoch, 1u, __ATOMIC_RELAXED);
+    nvn_objtab_seq_end(&objs);
 }
 /* The time this thread's handlers waited for objs_lock, which native_call leaves out of the nvn_measure guest time.
    Only objs_lock_take and objs_lock_take_shared write it, and only while nvn_measure is on. */
@@ -1080,6 +1084,7 @@ static void pool_unmap_ranges(const MemoryPoolRec* p) {
 static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
     pm_lock(&virtual_map_lock);
     objs_lock_take();
+    nvn_objtab_seq_begin(&objs);
     MemoryPoolRec replaced = {0};
     int has_replaced = 0;
     const NvnObj* old = nvn_objtab_find(&objs, pool);
@@ -1103,6 +1108,7 @@ static int pool_record_put(u64 pool, const MemoryPoolRec* rec) {
         ok = 0;
     }
     objs_epoch_bump();
+    nvn_objtab_seq_end(&objs);
     pm_unlock(&objs_lock);
     if (old_kind != NVN_OBJ_NONE) nvn_asagiri_object_removed(old_kind, pool, old_gen);
     if (has_replaced) {
@@ -1726,6 +1732,104 @@ static MemoryPoolRec* buffer_pool(u64 addr, const char* operation, const BufferR
     *out = b;
     return o->data;
 }
+
+#define W27_OBJS_TLS_SLOTS 32u
+#define W28_OBJS_TLS_SLOTS 256u
+typedef struct {
+    u64 addr, pool, map_base, gpu_addr, bl_addr, offset, size;
+    uint64_t seq, buf_seq, pool_seq, reset_gen;
+} W27BufTls;
+static _Thread_local W27BufTls t_w27_buf_tls[W28_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w27_buf_hits, t_w27_buf_misses;
+
+typedef struct {
+    u64 texture;
+    uint32_t epoch, gen;
+    uint64_t tex_seq, reset_gen;
+} W27TexTls;
+static _Thread_local W27TexTls t_w27_tex_tls[W28_OBJS_TLS_SLOTS];
+static _Thread_local uint64_t t_w27_tex_hits, t_w27_tex_misses;
+
+static inline uint32_t w27_objs_slot_masked(u64 addr, uint32_t mask) {
+    return (uint32_t)(((addr >> 4) * 2654435761u) & mask);
+}
+static inline uint32_t w27_objs_slot(u64 addr) {
+    const uint32_t mask = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED)
+                              ? (W28_OBJS_TLS_SLOTS - 1u)
+                              : (W27_OBJS_TLS_SLOTS - 1u);
+    return w27_objs_slot_masked(addr, mask);
+}
+
+static int w28_buf_tls_try_hit(u64 addr, W27BufTls* out) {
+    if (g_settings.nvn_measure || p2_current()) return 0;
+    const uint32_t idx = w27_objs_slot_masked(addr, W28_OBJS_TLS_SLOTS - 1u);
+    const uint64_t bs1 = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps1 = nvn_objtab_pool_seq_read(&objs);
+    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    if ((bs1 & 1u) || (ps1 & 1u)) return 0;
+    const W27BufTls* e = &t_w27_buf_tls[idx];
+    if (e->buf_seq != bs1 || e->pool_seq != ps1 || e->reset_gen != rg || e->addr != addr) return 0;
+    *out = *e;
+    if (nvn_objtab_buf_seq_read(&objs, addr) != bs1 || nvn_objtab_pool_seq_read(&objs) != ps1 ||
+        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) != rg)
+        return 0;
+    t_w27_buf_hits++;
+    return 1;
+}
+
+/* Lock-free seqlock TLS lookup for a live buffer + pool; falls back to shared objs_lock on miss or mutation. */
+static int w27_buf_lookup(u64 addr, const char* operation, W27BufTls* out) {
+    const int use_tls = !g_settings.nvn_measure && !p2_current();
+    const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
+    const uint32_t idx = w27_objs_slot_masked(addr, striped ? (W28_OBJS_TLS_SLOTS - 1u) : (W27_OBJS_TLS_SLOTS - 1u));
+    if (use_tls) {
+        if (striped) {
+            if (w28_buf_tls_try_hit(addr, out)) return 1;
+        } else {
+            const uint64_t s1 = nvn_objtab_seq_read(&objs);
+            const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+            if (!(s1 & 1u)) {
+                const W27BufTls* e = &t_w27_buf_tls[idx];
+                if (e->seq == s1 && e->reset_gen == rg && e->addr == addr) {
+                    *out = *e;
+                    if (nvn_objtab_seq_read(&objs) == s1 &&
+                        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == rg) {
+                        t_w27_buf_hits++;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    t_w27_buf_misses++;
+    objs_lock_take_shared();
+    const uint64_t snap = nvn_objtab_seq_read(&objs);
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    const BufferRec* b = NULL;
+    const MemoryPoolRec* pool = buffer_pool(addr, operation, &b);
+    int ok = 0;
+    if (pool) {
+        *out = (W27BufTls){
+            .addr = addr,
+            .pool = b->pool,
+            .map_base = nvn_memory_pool_map(pool->flags, pool->storage),
+            .gpu_addr = pool->gpu_address,
+            .bl_addr = pool->block_linear_address,
+            .offset = b->offset,
+            .size = b->size,
+            .seq = snap,
+            .buf_seq = bs,
+            .pool_seq = ps,
+            .reset_gen = rg,
+        };
+        if (use_tls && (striped ? (!(bs & 1u) && !(ps & 1u)) : !(snap & 1u))) t_w27_buf_tls[idx] = *out;
+        ok = 1;
+    }
+    pm_unlock_shared(&objs_lock);
+    return ok;
+}
 static void h_buffer_builder_set_device(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
@@ -1811,10 +1915,13 @@ static int buffer_initialize(u64 addr, uint32_t native_epoch, BufferRec* r, cons
 static void h_buffer_initialize(CPU* c, u64 entry) {
     (void)entry;
     objs_lock_take();
+    nvn_objtab_seq_begin(&objs);
     BufferBuilderRec b = *buffer_builder(c->x[1]);
     u64 addr = c->x[0];
+    const int existed = nvn_objtab_find(&objs, addr) != NULL;
+    if (existed) nvn_objtab_buf_seq_begin(&objs, addr);
     BufferRec* r = rec_get(addr, NVN_OBJ_BUFFER, sizeof *r);
-    nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_BUFFER);
+    if (existed) nvn_objtab_native_reinit(&objs, addr, NVN_OBJ_BUFFER);
     nvn_buffer_index_remove(&buffer_index_map, r->pool, r->pool_generation, addr);
     memset(r, 0, sizeof *r);
     objs_epoch_bump();
@@ -1822,6 +1929,8 @@ static void h_buffer_initialize(CPU* c, u64 entry) {
     int ok = o ? buffer_initialize(addr, o->native_epoch, r, &b) : 0;
     if (!ok) nvn_objtab_remove(&objs, addr); /* later calls must not find a half-made buffer */
     c->x[0] = ok;
+    if (existed) nvn_objtab_buf_seq_end(&objs, addr);
+    nvn_objtab_seq_end(&objs);
     pm_unlock(&objs_lock);
 }
 /* The library's function is one `ret`: the object stays readable, so the host keeps its record (U1 decision 2). The
@@ -1870,25 +1979,42 @@ static void h_buffer_flush_mapped_range(CPU* c, u64 entry) {
     const u64 offset = c->x[1], size = c->x[2];
     if (!size) return;
     u64 cpu = 0, gpu_addr = 0, bl_addr = 0;
-    objs_lock_take();
-    const BufferRec* b = NULL;
-    const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
-    if (pool && nvn_pool_range_fits(b->size, offset, size)) {
-        const u64 pool_offset = b->offset + offset;
-        const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
-        if (base) cpu = base + pool_offset;
-        if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
-            gpu_addr = pool->gpu_address + pool_offset;
-        if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
-            bl_addr = pool->block_linear_address + pool_offset;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        if (w27_buf_lookup(c->x[0], "BufferFlushMappedRange", &info) &&
+            nvn_pool_range_fits(info.size, offset, size)) {
+            const u64 pool_offset = info.offset + offset;
+            if (info.map_base) cpu = info.map_base + pool_offset;
+            if (info.gpu_addr && pool_offset <= UINT64_MAX - info.gpu_addr) gpu_addr = info.gpu_addr + pool_offset;
+            if (info.bl_addr && pool_offset <= UINT64_MAX - info.bl_addr) bl_addr = info.bl_addr + pool_offset;
+        }
+    } else {
+        objs_lock_take();
+        const BufferRec* b = NULL;
+        const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferFlushMappedRange", &b);
+        if (pool && nvn_pool_range_fits(b->size, offset, size)) {
+            const u64 pool_offset = b->offset + offset;
+            const u64 base = nvn_memory_pool_map(pool->flags, pool->storage);
+            if (base) cpu = base + pool_offset;
+            if (pool->gpu_address && pool_offset <= UINT64_MAX - pool->gpu_address)
+                gpu_addr = pool->gpu_address + pool_offset;
+            if (pool->block_linear_address && pool_offset <= UINT64_MAX - pool->block_linear_address)
+                bl_addr = pool->block_linear_address + pool_offset;
+        }
+        pm_unlock(&objs_lock);
     }
-    pm_unlock(&objs_lock);
     if (cpu) gpu_mem_written_cpu(cpu, size);
     if (gpu_addr) nvn_asagiri_range_need_write(gpu_addr, size);
     if (bl_addr) nvn_asagiri_range_need_write(bl_addr, size);
 }
 static void h_buffer_map(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        const int ok = w27_buf_lookup(c->x[0], "BufferMap", &info);
+        c->x[0] = (ok && info.map_base) ? info.map_base + info.offset : 0;
+        return;
+    }
     objs_lock_take_shared();
     const BufferRec* b = NULL;
     const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferMap", &b);
@@ -1898,33 +2024,87 @@ static void h_buffer_map(CPU* c, u64 entry) {
 }
 static void h_buffer_get_address(CPU* c, u64 entry) {
     (void)entry;
+    if (__atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED)) {
+        W27BufTls info;
+        c->x[0] = w27_buf_lookup(c->x[0], "BufferGetAddress", &info) ? info.gpu_addr + info.offset : 0;
+        return;
+    }
     objs_lock_take_shared();
     const BufferRec* b = NULL;
     const MemoryPoolRec* pool = buffer_pool(c->x[0], "BufferGetAddress", &b);
     c->x[0] = pool ? pool->gpu_address + b->offset : 0;
     pm_unlock_shared(&objs_lock);
 }
+static void w28_buf_tls_seed_locked(u64 addr, const BufferRec* b) {
+    if (!b || g_settings.nvn_measure || p2_current()) return;
+    const NvnObj* po = nvn_objtab_find(&objs, b->pool);
+    if (!po || po->kind != (uint32_t)NVN_OBJ_MEMORY_POOL || po->generation != b->pool_generation || !po->data) return;
+    const uint64_t bs = nvn_objtab_buf_seq_read(&objs, addr);
+    const uint64_t ps = nvn_objtab_pool_seq_read(&objs);
+    if ((bs & 1u) || (ps & 1u)) return;
+    const MemoryPoolRec* pool = po->data;
+    t_w27_buf_tls[w27_objs_slot_masked(addr, W28_OBJS_TLS_SLOTS - 1u)] = (W27BufTls){
+        .addr = addr,
+        .pool = b->pool,
+        .map_base = nvn_memory_pool_map(pool->flags, pool->storage),
+        .gpu_addr = pool->gpu_address,
+        .bl_addr = pool->block_linear_address,
+        .offset = b->offset,
+        .size = b->size,
+        .seq = nvn_objtab_seq_read(&objs),
+        .buf_seq = bs,
+        .pool_seq = ps,
+        .reset_gen = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE),
+    };
+}
 static void h_buffer_get_size(CPU* c, u64 entry) {
     (void)entry;
+    const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
+    if (striped) {
+        W27BufTls info;
+        if (w28_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.size;
+            return;
+        }
+    }
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetSize", c->x[0]);
+    else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->size : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_pool(CPU* c, u64 entry) {
     (void)entry;
+    const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
+    if (striped) {
+        W27BufTls info;
+        if (w28_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.pool;
+            return;
+        }
+    }
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryPool", c->x[0]);
+    else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->pool : 0;
     pm_unlock_shared(&objs_lock);
 }
 static void h_buffer_get_memory_offset(CPU* c, u64 entry) {
     (void)entry;
+    const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
+    if (striped) {
+        W27BufTls info;
+        if (w28_buf_tls_try_hit(c->x[0], &info)) {
+            c->x[0] = info.offset;
+            return;
+        }
+    }
     objs_lock_take_shared();
     const BufferRec* b = known_record(c->x[0], NVN_OBJ_BUFFER);
     if (!b) buffer_lost("BufferGetMemoryOffset", c->x[0]);
+    else if (striped) w28_buf_tls_seed_locked(c->x[0], b);
     c->x[0] = b ? b->offset : 0;
     pm_unlock_shared(&objs_lock);
 }
@@ -3800,6 +3980,7 @@ typedef struct {
 static uint32_t command_conflicts;
 static _Thread_local unsigned handler_category;
 #define CMD_HOLD_TLS_SLOTS 4u
+#define CMD_HOLD_W28_TLS_SLOTS 16u
 typedef struct {
     u64 addr;
     CommandBufferRec* cb;
@@ -3807,6 +3988,7 @@ typedef struct {
     uint64_t reset_gen;
 } CmdHoldTlsEntry;
 static _Thread_local CmdHoldTlsEntry t_cmd_hold_tls[CMD_HOLD_TLS_SLOTS];
+static _Thread_local CmdHoldTlsEntry t_cmd_hold_w28_tls[CMD_HOLD_W28_TLS_SLOTS];
 
 /* Holds the command buffer's stripe lock exclusively, taking shared objs_lock only when need_objs != 0. */
 static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* operation, int need_objs, int is_end,
@@ -3827,26 +4009,38 @@ static CommandBufferRec* command_hold_ex(CommandHold* h, u64 addr, const char* o
     p2_enter(P2_LOOKUP);
     const uint32_t ep = __atomic_load_n(&h->stripe->tab.epoch, __ATOMIC_RELAXED);
     const uint64_t rgen = __atomic_load_n(&g_cb_reset_gen, __ATOMIC_ACQUIRE);
+    const int w28_cb = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
     CommandBufferRec* cb = NULL;
     if (ep != 0) {
-        for (uint32_t i = 0; i < CMD_HOLD_TLS_SLOTS; i++) {
-            if (t_cmd_hold_tls[i].addr == addr && t_cmd_hold_tls[i].epoch == ep &&
-                t_cmd_hold_tls[i].reset_gen == rgen) {
-                cb = t_cmd_hold_tls[i].cb;
-                if (i != 0) {
-                    const CmdHoldTlsEntry hit = t_cmd_hold_tls[i];
-                    for (uint32_t j = i; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
-                    t_cmd_hold_tls[0] = hit;
+        if (w28_cb) {
+            const uint32_t slot = (uint32_t)(((addr >> 4) * 2654435761u) & (CMD_HOLD_W28_TLS_SLOTS - 1u));
+            const CmdHoldTlsEntry* e = &t_cmd_hold_w28_tls[slot];
+            if (e->addr == addr && e->epoch == ep && e->reset_gen == rgen) cb = e->cb;
+        } else {
+            for (uint32_t i = 0; i < CMD_HOLD_TLS_SLOTS; i++) {
+                if (t_cmd_hold_tls[i].addr == addr && t_cmd_hold_tls[i].epoch == ep &&
+                    t_cmd_hold_tls[i].reset_gen == rgen) {
+                    cb = t_cmd_hold_tls[i].cb;
+                    if (i != 0) {
+                        const CmdHoldTlsEntry hit = t_cmd_hold_tls[i];
+                        for (uint32_t j = i; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+                        t_cmd_hold_tls[0] = hit;
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
     if (!cb) {
         cb = cb_stripe_find_locked(h->stripe, addr, operation);
         if (cb && ep != 0) {
-            for (uint32_t j = CMD_HOLD_TLS_SLOTS - 1; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
-            t_cmd_hold_tls[0] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
+            if (w28_cb) {
+                const uint32_t slot = (uint32_t)(((addr >> 4) * 2654435761u) & (CMD_HOLD_W28_TLS_SLOTS - 1u));
+                t_cmd_hold_w28_tls[slot] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
+            } else {
+                for (uint32_t j = CMD_HOLD_TLS_SLOTS - 1; j > 0; j--) t_cmd_hold_tls[j] = t_cmd_hold_tls[j - 1];
+                t_cmd_hold_tls[0] = (CmdHoldTlsEntry){addr, cb, ep, rgen};
+            }
         }
     }
     if (!cb && p2_current()) p2_current()->failed++;
@@ -3882,8 +4076,72 @@ static void command_unhold(CommandHold* h) {
         else nvn_gt_profile_add_cmd_cat_ticks(h->cat, dt);
     }
 }
+/* Bounded deferred-unref queue (W27-R4). Leaf lock: never nests with lists_lock or objs_lock. */
+#define W27_DEFER_UNREF_CAP 4096u
+#define W27_DEFER_UNREF_CHUNK 256u
+typedef struct {
+    SNX_CACHELINE_ALIGN PMutex lock;
+    uint32_t count;
+    uint64_t handles[W27_DEFER_UNREF_CAP];
+} W27DeferUnrefQueue;
+static W27DeferUnrefQueue w27_defer_unref = {.lock = PMUTEX_INIT};
+static uint32_t w27_defer_unref_queued;
+static uint64_t w27_defer_unref_pushed, w27_defer_unref_drained, w27_defer_unref_fallbacks;
+
+static uint32_t w27_defer_unref_push(const uint64_t* handles, uint32_t n) {
+    if (!n) return 0;
+    pm_lock(&w27_defer_unref.lock);
+    const uint32_t room = W27_DEFER_UNREF_CAP - w27_defer_unref.count;
+    const uint32_t take = n < room ? n : room;
+    if (take) {
+        memcpy(&w27_defer_unref.handles[w27_defer_unref.count], handles, (size_t)take * sizeof *handles);
+        w27_defer_unref.count += take;
+        __atomic_store_n(&w27_defer_unref_queued, w27_defer_unref.count, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&w27_defer_unref.lock);
+    if (take) __atomic_fetch_add(&w27_defer_unref_pushed, take, __ATOMIC_RELAXED);
+    return take;
+}
+
+static uint32_t w27_defer_unref_pop(uint64_t* out, uint32_t cap) {
+    if (!cap || !__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE)) return 0;
+    pm_lock(&w27_defer_unref.lock);
+    const uint32_t take = w27_defer_unref.count < cap ? w27_defer_unref.count : cap;
+    if (take) {
+        w27_defer_unref.count -= take;
+        memcpy(out, &w27_defer_unref.handles[w27_defer_unref.count], (size_t)take * sizeof *out);
+        __atomic_store_n(&w27_defer_unref_queued, w27_defer_unref.count, __ATOMIC_RELEASE);
+    }
+    pm_unlock(&w27_defer_unref.lock);
+    return take;
+}
+
+static void w27_defer_unref_drain(void) {
+    uint64_t buf[W27_DEFER_UNREF_CHUNK];
+    uint32_t n;
+    while ((n = w27_defer_unref_pop(buf, W27_DEFER_UNREF_CHUNK)) != 0) {
+        NvnFreeBatch batch;
+        batch.count = 0;
+        list_lock_ex(&lists_lock);
+        for (uint32_t i = 0; i < n; i++) nvn_list_unref_batch(&lists, buf[i], &batch);
+        list_unlock_ex(&lists_lock);
+        nvn_free_drain(&batch);
+        __atomic_fetch_add(&w27_defer_unref_drained, n, __ATOMIC_RELAXED);
+    }
+}
+
+static void command_buffer_drop_immediate(const uint64_t* handles, uint32_t n) {
+    if (!n) return;
+    NvnFreeBatch batch;
+    batch.count = 0;
+    list_lock_ex(&lists_lock);
+    for (uint32_t i = 0; i < n; i++) nvn_list_unref_batch(&lists, handles[i], &batch);
+    list_unlock_kind(&lists_lock, GT_DROP);
+    nvn_free_drain(&batch);
+}
+
 static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const OwnedList*, uint64_t, uint64_t),
-                                      uint64_t begin, uint64_t end) {
+                                      uint64_t begin, uint64_t end, int allow_defer) {
     uint32_t first_drop = cb->owned_count;
     for (uint32_t i = 0; i < cb->owned_count; i++) {
         if (test(&cb->owned[i], begin, end)) {
@@ -3893,6 +4151,34 @@ static void command_buffer_drop_owned(CommandBufferRec* cb, int (*test)(const Ow
     }
     if (first_drop == cb->owned_count) return;
     uint32_t kept = first_drop;
+    if (allow_defer) {
+        uint64_t drop_buf[W27_DEFER_UNREF_CHUNK];
+        uint32_t drop_n = 0;
+        for (uint32_t i = first_drop; i < cb->owned_count; i++) {
+            if (test(&cb->owned[i], begin, end)) {
+                drop_buf[drop_n++] = cb->owned[i].handle;
+                if (drop_n == W27_DEFER_UNREF_CHUNK) {
+                    const uint32_t pushed = w27_defer_unref_push(drop_buf, drop_n);
+                    if (pushed < drop_n) {
+                        __atomic_fetch_add(&w27_defer_unref_fallbacks, drop_n - pushed, __ATOMIC_RELAXED);
+                        command_buffer_drop_immediate(drop_buf + pushed, drop_n - pushed);
+                    }
+                    drop_n = 0;
+                }
+            } else {
+                cb->owned[kept++] = cb->owned[i];
+            }
+        }
+        if (drop_n) {
+            const uint32_t pushed = w27_defer_unref_push(drop_buf, drop_n);
+            if (pushed < drop_n) {
+                __atomic_fetch_add(&w27_defer_unref_fallbacks, drop_n - pushed, __ATOMIC_RELAXED);
+                command_buffer_drop_immediate(drop_buf + pushed, drop_n - pushed);
+            }
+        }
+        cb->owned_count = kept;
+        return;
+    }
     NvnFreeBatch batch;
     batch.count = 0;
     list_lock_ex(&lists_lock);
@@ -3912,7 +4198,7 @@ static int owned_overlaps(const OwnedList* l, uint64_t begin, uint64_t end) {
 }
 static void command_buffer_release(CommandBufferRec* cb) {
     nvn_oplist_free(&cb->open);
-    command_buffer_drop_owned(cb, owned_any, 0, 0);
+    command_buffer_drop_owned(cb, owned_any, 0, 0, 0);
     free(cb->owned);
     cb->owned = NULL;
     cb->owned_cap = 0;
@@ -3997,7 +4283,8 @@ static void h_command_buffer_add_control_memory(CPU* c, u64 entry) {
         cb->control_end = c->x[1] <= UINT64_MAX - c->x[2] ? c->x[1] + c->x[2] : UINT64_MAX;
         cb->control_adds++;
         const uint64_t u0 = g_perf_probes ? plat_ns() : 0; /* PERF-34: the lists' unref walk, on this thread */
-        command_buffer_drop_owned(cb, owned_overlaps, cb->control_begin, cb->control_end);
+        command_buffer_drop_owned(cb, owned_overlaps, cb->control_begin, cb->control_end,
+                                  __atomic_load_n(&g_nvn_w27_defer_unref, __ATOMIC_RELAXED));
         if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
     }
     command_unhold(&hold);
@@ -4069,6 +4356,35 @@ static int native_tex_gen_lookup(const void* ctx, uint64_t texture, uint32_t epo
     *out_gen = o->generation;
     return 1;
 }
+typedef struct {
+    uint64_t tex_seq, reset_gen;
+} W27TexCtx;
+static int w27_tex_gen_tls_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    if (!epoch) return 0;
+    const W27TexCtx* c = (const W27TexCtx*)ctx;
+    const W27TexTls* e = &t_w27_tex_tls[w27_objs_slot(texture)];
+    if (e->tex_seq == c->tex_seq && e->reset_gen == c->reset_gen && e->texture == texture && e->epoch == epoch &&
+        e->gen && nvn_objtab_tex_seq_read(&objs) == c->tex_seq &&
+        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) == c->reset_gen) {
+        *out_gen = e->gen;
+        t_w27_tex_hits++;
+        return 1;
+    }
+    t_w27_tex_misses++;
+    return 0;
+}
+static int w27_tex_gen_locked_lookup(const void* ctx, uint64_t texture, uint32_t epoch, uint32_t* out_gen) {
+    uint32_t gen = 0;
+    if (!native_tex_gen_lookup(&objs, texture, epoch, &gen)) return 0;
+    const W27TexCtx* c = (const W27TexCtx*)ctx;
+    if (!(c->tex_seq & 1u)) {
+        t_w27_tex_tls[w27_objs_slot(texture)] =
+            (W27TexTls){.texture = texture, .epoch = epoch, .gen = gen, .tex_seq = c->tex_seq,
+                        .reset_gen = c->reset_gen};
+    }
+    *out_gen = gen;
+    return 1;
+}
 static void h_command_buffer_end_recording(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
@@ -4083,9 +4399,29 @@ static void h_command_buffer_end_recording(CPU* c, u64 entry) {
             else nvn_oplist_preserialize_calls(&cb->open);
             if (start) pre = gt_now_ticks() - start;
             if (cb->open.asagiri_flat.has_texture_binds) {
-                objs_lock_take_shared();
-                nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
-                pm_unlock_shared(&objs_lock);
+                const int w27_objs = __atomic_load_n(&g_nvn_w27_objs_cache, __ATOMIC_RELAXED) &&
+                                     !g_settings.nvn_measure && !p2_current();
+                if (w27_objs) {
+                    const uint64_t tseq = nvn_objtab_tex_seq_read(&objs);
+                    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+                    if (!(tseq & 1u)) {
+                        const W27TexCtx tctx = {tseq, rg};
+                        nvn_oplist_bake_tex_gens(&cb->open, w27_tex_gen_tls_lookup, &tctx,
+                                                 nvn_objtab_tex_epoch(&objs));
+                    }
+                    if (!cb->open.asagiri_flat.tex_gens_baked) {
+                        objs_lock_take_shared();
+                        const W27TexCtx tctx = {nvn_objtab_tex_seq_read(&objs),
+                                                __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE)};
+                        nvn_oplist_bake_tex_gens(&cb->open, w27_tex_gen_locked_lookup, &tctx,
+                                                 nvn_objtab_tex_epoch(&objs));
+                        pm_unlock_shared(&objs_lock);
+                    }
+                } else {
+                    objs_lock_take_shared();
+                    nvn_oplist_bake_tex_gens(&cb->open, native_tex_gen_lookup, &objs, nvn_objtab_tex_epoch(&objs));
+                    pm_unlock_shared(&objs_lock);
+                }
                 if (start) bake = gt_now_ticks() - start - pre;
             }
         }
@@ -4166,31 +4502,76 @@ static void native_header_set(NvnNativeHeader* header, uint32_t bytes) {
 /* The texture handle holds the texture index in the 20 bits below the sampler field. */
 #define COMMAND_TEXTURE_INDEX_MASK ((1u << NVN_HANDLE_SAMPLER_SHIFT) - 1u)
 #define COMMAND_BUFFER_RESOLVE_LOG_LIMIT 8u
-/* 64-entry TLS cache of texture handle resolves, invalidated on objs.epoch or g_tex_resolve_gen change. */
+/* 64-entry (256-entry with W28_OBJS_STRIPED) TLS cache of texture handle resolves. */
 #define TEX_RESOLVE_TLS_SLOTS 64u
+#define W28_TEX_RESOLVE_TLS_SLOTS 256u
 typedef struct {
     u64 pool;
     uint32_t pool_epoch;
     uint32_t index;
     uint32_t objs_epoch;
     uint64_t tex_gen;
+    uint64_t tex_seq;
+    uint64_t pool_seq;
+    uint64_t reset_gen;
     u64 texture;
     uint32_t texture_gen;
 } TexResolveTlsEntry;
-static _Thread_local TexResolveTlsEntry t_tex_resolve_cache[TEX_RESOLVE_TLS_SLOTS];
+static _Thread_local TexResolveTlsEntry t_tex_resolve_cache[W28_TEX_RESOLVE_TLS_SLOTS];
+static _Thread_local uint64_t t_w28_tex_resolve_hits, t_w28_tex_resolve_misses;
+
+static int w28_resolve_texture_lockfree(const CommandBufferRec* cb, u64 handle, u64* texture, uint32_t* generation) {
+    if (!texture || !generation) return 0;
+    const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
+    const u64 cur_pool = cb ? cb->texture_pool : 0;
+    const uint32_t cur_pool_epoch = cb ? cb->texture_pool_native_epoch : 0;
+    const uint64_t ts1 = nvn_objtab_tex_seq_read(&objs);
+    const uint64_t ps1 = nvn_objtab_pool_seq_read(&objs);
+    const uint64_t tgen = __atomic_load_n(&g_tex_resolve_gen, __ATOMIC_ACQUIRE);
+    const uint64_t rg = __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE);
+    if ((ts1 & 1u) || (ps1 & 1u)) return 0;
+    const uint32_t slot = (index ^ (uint32_t)(cur_pool >> 6)) & (W28_TEX_RESOLVE_TLS_SLOTS - 1u);
+    const TexResolveTlsEntry* e = &t_tex_resolve_cache[slot];
+    if (e->tex_gen == 0 || e->tex_gen != tgen || e->tex_seq != ts1 || e->pool_seq != ps1 || e->reset_gen != rg ||
+        e->pool != cur_pool || e->pool_epoch != cur_pool_epoch || e->index != index)
+        return 0;
+    const u64 out_tex = e->texture;
+    const uint32_t out_gen = e->texture_gen;
+    if (nvn_objtab_tex_seq_read(&objs) != ts1 || nvn_objtab_pool_seq_read(&objs) != ps1 ||
+        __atomic_load_n(&g_tex_resolve_gen, __ATOMIC_ACQUIRE) != tgen ||
+        __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) != rg)
+        return 0;
+    *texture = out_tex;
+    *generation = out_gen;
+    t_w28_tex_resolve_hits++;
+    return 1;
+}
 
 /* Resolves the texture object named by a bind handle. Caller holds objs_lock. 1 with address and native epoch. */
 static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* texture, uint32_t* generation) {
     if (!texture || !generation) return 0;
+    const int striped = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED);
     const uint32_t index = (uint32_t)handle & COMMAND_TEXTURE_INDEX_MASK;
     const u64 cur_pool = cb ? cb->texture_pool : 0;
     const uint32_t cur_pool_epoch = cb ? cb->texture_pool_native_epoch : 0;
     const uint32_t cur_objs_epoch = __atomic_load_n(&objs.epoch, __ATOMIC_RELAXED);
     const uint64_t cur_tex_gen = __atomic_load_n(&g_tex_resolve_gen, __ATOMIC_ACQUIRE);
-    const uint32_t slot = (index ^ (uint32_t)(cur_pool >> 6)) & (TEX_RESOLVE_TLS_SLOTS - 1u);
+    const uint64_t cur_tex_seq = striped ? nvn_objtab_tex_seq_read(&objs) : 0;
+    const uint64_t cur_pool_seq = striped ? nvn_objtab_pool_seq_read(&objs) : 0;
+    const uint64_t cur_rg = striped ? __atomic_load_n(&g_objs_reset_gen, __ATOMIC_ACQUIRE) : 0;
+    const uint32_t mask = striped ? (W28_TEX_RESOLVE_TLS_SLOTS - 1u) : (TEX_RESOLVE_TLS_SLOTS - 1u);
+    const uint32_t slot = (index ^ (uint32_t)(cur_pool >> 6)) & mask;
     TexResolveTlsEntry* e = &t_tex_resolve_cache[slot];
-    if (e->tex_gen != 0 && e->tex_gen == cur_tex_gen && e->objs_epoch == cur_objs_epoch &&
-        e->pool == cur_pool && e->pool_epoch == cur_pool_epoch && e->index == index) {
+    if (striped) {
+        if (e->tex_gen != 0 && e->tex_gen == cur_tex_gen && !(cur_tex_seq & 1u) && !(cur_pool_seq & 1u) &&
+            e->tex_seq == cur_tex_seq && e->pool_seq == cur_pool_seq && e->reset_gen == cur_rg &&
+            e->pool == cur_pool && e->pool_epoch == cur_pool_epoch && e->index == index) {
+            *texture = e->texture;
+            *generation = e->texture_gen;
+            return 1;
+        }
+    } else if (e->tex_gen != 0 && e->tex_gen == cur_tex_gen && e->objs_epoch == cur_objs_epoch &&
+               e->pool == cur_pool && e->pool_epoch == cur_pool_epoch && e->index == index) {
         *texture = e->texture;
         *generation = e->texture_gen;
         return 1;
@@ -4213,7 +4594,10 @@ static int command_resolve_texture(const CommandBufferRec* cb, u64 handle, u64* 
         return 0;
     *texture = found;
     *generation = texture_generation;
-    *e = (TexResolveTlsEntry){cur_pool, cur_pool_epoch, index, cur_objs_epoch, cur_tex_gen, found, texture_generation};
+    if (!striped || (!(cur_tex_seq & 1u) && !(cur_pool_seq & 1u))) {
+        *e = (TexResolveTlsEntry){cur_pool, cur_pool_epoch, index, cur_objs_epoch, cur_tex_gen,
+                                  cur_tex_seq, cur_pool_seq, cur_rg, found, texture_generation};
+    }
     return 1;
 }
 /* The per-thread cache of buffer resolves. The command handlers record under the shared objs_lock on several
@@ -4566,6 +4950,7 @@ typedef struct {
     const CommandBufferRec* cb;
     const NvnOpBindTexture* op;
     const char* operation;
+    int lock_objs;
 } BindTextureNativeCtx;
 static uint32_t bind_texture_native_produce(void* ctx, void* block, uint32_t cap) {
     if (!block || cap < sizeof(NvnNativeBindTexture)) return 0;
@@ -4576,7 +4961,19 @@ static uint32_t bind_texture_native_produce(void* ctx, void* block, uint32_t cap
     native->resolved = 0;
     u64 texture = 0;
     uint32_t generation = 0;
-    if (command_resolve_texture(produce->cb, produce->op->handle, &texture, &generation)) {
+    int resolved = 0;
+    if (produce->lock_objs) {
+        resolved = w28_resolve_texture_lockfree(produce->cb, produce->op->handle, &texture, &generation);
+        if (!resolved) {
+            t_w28_tex_resolve_misses++;
+            objs_lock_take_shared();
+            resolved = command_resolve_texture(produce->cb, produce->op->handle, &texture, &generation);
+            pm_unlock_shared(&objs_lock);
+        }
+    } else {
+        resolved = command_resolve_texture(produce->cb, produce->op->handle, &texture, &generation);
+    }
+    if (resolved) {
         native->texture = texture;
         native->generation = generation;
         native->resolved = 1;
@@ -4588,9 +4985,9 @@ static uint32_t bind_texture_native_produce(void* ctx, void* block, uint32_t cap
 }
 /* Resolves the texture handle and records one bind with its native object reference. */
 static void command_bind_texture_record(CommandBufferRec* cb, u64 addr, const char* operation,
-                                        const NvnOpBindTexture* op) {
+                                        const NvnOpBindTexture* op, int lock_objs) {
     NvnNativeBindTexture native;
-    BindTextureNativeCtx produce = {cb, op, operation};
+    BindTextureNativeCtx produce = {cb, op, operation, lock_objs};
     command_record_native(cb, addr, operation, NVN_OP_BIND_TEXTURE, op, sizeof *op, bind_texture_native_produce,
                           &produce, &native, (uint32_t)sizeof native);
 }
@@ -4600,7 +4997,10 @@ static void h_command_buffer_bind_texture(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTexture";
-    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
+    const int w28_lockfree = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED) &&
+                             !g_settings.nvn_measure && !p2_current();
+    CommandBufferRec* cb = w28_lockfree ? command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX)
+                                        : command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     NvnOpBindTexture op = {.stage = (u32)c->x[1], .slot = (u32)c->x[2], .handle = c->x[3], .plural = 0};
     if (!cb) {
     } else if (op.stage > NVN_BIND_STAGE_MAX)
@@ -4608,7 +5008,7 @@ static void h_command_buffer_bind_texture(CPU* c, u64 entry) {
     else if (op.slot >= NVN_BIND_SLOT_MAX)
         command_dropped(cb, name, "slot outside the bind slots", op.slot);
     else
-        command_bind_texture_record(cb, c->x[0], name, &op);
+        command_bind_texture_record(cb, c->x[0], name, &op, w28_lockfree);
     command_unhold(&hold);
 }
 /* nvnCommandBufferBindTextures(cb, stage, first, count, handles): one combined texture bind per entry. The handles are
@@ -4617,17 +5017,31 @@ static void h_command_buffer_bind_textures(CPU* c, u64 entry) {
     (void)entry;
     CommandHold hold;
     static const char* const name = "nvnCommandBufferBindTextures";
-    CommandBufferRec* cb = command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
+    const int w28_lockfree = __atomic_load_n(&g_nvn_w28_objs_striped, __ATOMIC_RELAXED) &&
+                             !g_settings.nvn_measure && !p2_current();
+    CommandBufferRec* cb = w28_lockfree ? command_hold_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX)
+                                        : command_hold_objs_cat(&hold, c->x[0], name, NVN_GT_CAT_TEX);
     uint32_t stage = (u32)c->x[1], first = (u32)c->x[2];
     int32_t count = (int32_t)c->x[3];
     u64 array = c->x[4];
     if (cb && count > 0 &&
         command_bind_range_ok(cb, name, stage, first, count, array, NVN_BIND_SLOT_MAX, COMMAND_BIND_TEXTURE_BYTES)) {
         uint64_t handles[NVN_BIND_SLOT_MAX];
-        for (uint32_t i = 0; i < (uint32_t)count; i++) handles[i] = gr64(array + (u64)i * COMMAND_BIND_TEXTURE_BYTES);
+        if (w28_lockfree) {
+            const u8* src = mem_cpu_access(array, (u64)(uint32_t)count * COMMAND_BIND_TEXTURE_BYTES);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            for (uint32_t i = 0; i < (uint32_t)count; i++)
+                handles[i] = snx_ld_le64(src + (size_t)i * COMMAND_BIND_TEXTURE_BYTES);
+#else
+            memcpy(handles, src, (size_t)(uint32_t)count * sizeof *handles);
+#endif
+        } else {
+            for (uint32_t i = 0; i < (uint32_t)count; i++)
+                handles[i] = gr64(array + (u64)i * COMMAND_BIND_TEXTURE_BYTES);
+        }
         for (uint32_t i = 0; i < (uint32_t)count; i++) {
             NvnOpBindTexture op = {.stage = stage, .slot = first + i, .handle = handles[i], .plural = 1};
-            command_bind_texture_record(cb, c->x[0], name, &op);
+            command_bind_texture_record(cb, c->x[0], name, &op, w28_lockfree);
         }
     }
     command_unhold(&hold);
@@ -5750,38 +6164,109 @@ static void h_command_buffer_call_commands(CPU* c, u64 entry) {
             uint64_t stack_handles[64];
             uint64_t* handles = count <= 64u ? stack_handles : malloc((size_t)count * sizeof *handles);
             if (!handles) fatal("nvn-native: out of memory for CallCommands handles\n");
-            for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            const int multi_pin = __atomic_load_n(&g_nvn_w27_multi_pin, __ATOMIC_RELAXED);
+            if (multi_pin) {
+                const u8* src = mem_cpu_access(c->x[2], (u64)count * 8u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                for (u32 i = 0; i < count; i++) handles[i] = snx_ld_le64(src + (size_t)i * 8u);
+#else
+                memcpy(handles, src, (size_t)count * sizeof *handles);
+#endif
+            } else {
+                for (u32 i = 0; i < count; i++) handles[i] = gr64(c->x[2] + (u64)i * 8);
+            }
             uint64_t unref_stack[16];
             uint64_t* unrefs = unref_stack;
             uint32_t unref_count = 0, unref_cap = 16u;
-            list_lock_shared(&lists_lock, W_CALL);
-            for (u32 i = 0; i < count; i++) {
-                NvnOpCall op = {handles[i]};
-                const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
-                if (!target) {
-                    command_dropped(cb, name, "handle is not a live list", op.handle);
-                } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
-                    if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
-                        if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
-                    } else {
-                        command_pool_track(cb, target, 0, 1u);
-                    }
-                } else {
-                    if (unref_count == unref_cap) {
-                        const uint32_t next_cap = unref_cap * 2u;
-                        uint64_t* next = unrefs == unref_stack
-                                             ? malloc((size_t)next_cap * sizeof *next)
-                                             : realloc(unrefs, (size_t)next_cap * sizeof *next);
-                        if (next) {
-                            if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
-                            unrefs = next;
-                            unref_cap = next_cap;
+            int pinned_fast = 0;
+            const int call_batch = __atomic_load_n(&g_nvn_w28_call_batch, __ATOMIC_RELAXED);
+            if (call_batch && multi_pin && g_nvn_asagiri_native && lists.pins) {
+                uint32_t pinned_n = 0;
+                NvnPinBatchSummary summary = {0};
+                if (nvn_list_try_pin_batch(&lists, handles, count, &pinned_n, &summary)) {
+                    if (!nvn_oplist_append_calls_batch(&cb->open, handles, count))
+                        fatal("nvn-native: out of memory for batched CallCommands ops\n");
+                    if (summary.has_pool) command_pool_apply(cb, &summary.last_pool);
+                    pinned_fast = 1;
+                } else if (pinned_n) {
+                    command_rollback_calls(handles, pinned_n);
+                }
+            } else if (multi_pin && g_nvn_asagiri_native && lists.pins) {
+                const NvnOpList* stack_targets[64];
+                const NvnOpList** targets = count <= 64u ? stack_targets : malloc((size_t)count * sizeof *targets);
+                if (targets) {
+                    u32 pinned_n = 0;
+                    int all_pinned = 1;
+                    for (u32 i = 0; i < count; i++) {
+                        const NvnOpList* target = nvn_list_try_pin(&lists, handles[i]);
+                        if (!target) {
+                            all_pinned = 0;
+                            break;
+                        }
+                        targets[pinned_n++] = target;
+                        if (target->call_depth >= NVN_CALL_DEPTH_MAX) {
+                            all_pinned = 0;
+                            break;
                         }
                     }
-                    if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                    if (all_pinned) {
+                        for (u32 i = 0; i < count; i++) {
+                            NvnOpCall op = {handles[i]};
+                            if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                                if (targets[i]->has_texture_pool) command_pool_apply(cb, &targets[i]->last_texture_pool);
+                            } else {
+                                if (unref_count == unref_cap) {
+                                    const uint32_t next_cap = unref_cap * 2u;
+                                    uint64_t* next = unrefs == unref_stack
+                                                         ? malloc((size_t)next_cap * sizeof *next)
+                                                         : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                                    if (next) {
+                                        if (unrefs == unref_stack)
+                                            memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                                        unrefs = next;
+                                        unref_cap = next_cap;
+                                    }
+                                }
+                                if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                            }
+                        }
+                        pinned_fast = 1;
+                    } else if (pinned_n) {
+                        command_rollback_calls(handles, pinned_n);
+                    }
+                    if (targets != stack_targets) free(targets);
                 }
             }
-            pm_unlock_shared(&lists_lock);
+            if (!pinned_fast) {
+                list_lock_shared(&lists_lock, W_CALL);
+                for (u32 i = 0; i < count; i++) {
+                    NvnOpCall op = {handles[i]};
+                    const NvnOpList* target = nvn_list_find_and_ref(&lists, op.handle);
+                    if (!target) {
+                        command_dropped(cb, name, "handle is not a live list", op.handle);
+                    } else if (command_record(cb, c->x[0], name, NVN_OP_CALL, &op, sizeof op)) {
+                        if (g_nvn_asagiri_native && target->call_depth < NVN_CALL_DEPTH_MAX) {
+                            if (target->has_texture_pool) command_pool_apply(cb, &target->last_texture_pool);
+                        } else {
+                            command_pool_track(cb, target, 0, 1u);
+                        }
+                    } else {
+                        if (unref_count == unref_cap) {
+                            const uint32_t next_cap = unref_cap * 2u;
+                            uint64_t* next = unrefs == unref_stack
+                                                 ? malloc((size_t)next_cap * sizeof *next)
+                                                 : realloc(unrefs, (size_t)next_cap * sizeof *next);
+                            if (next) {
+                                if (unrefs == unref_stack) memcpy(next, unref_stack, (size_t)unref_count * sizeof *next);
+                                unrefs = next;
+                                unref_cap = next_cap;
+                            }
+                        }
+                        if (unref_count < unref_cap) unrefs[unref_count++] = op.handle;
+                    }
+                }
+                pm_unlock_shared(&lists_lock);
+            }
             if (unref_count) command_rollback_calls(unrefs, unref_count);
             if (unrefs != unref_stack) free(unrefs);
             if (handles != stack_handles) free(handles);
@@ -8510,13 +8995,18 @@ static int frame_show(const FrameJob* job, const FrameParts* parts) {
     return 1;
 }
 static void release_frame_lists(NvnPendingFrame* frame) {
+    uint64_t defer_buf[W27_DEFER_UNREF_CHUNK];
+    const uint32_t defer_n = w27_defer_unref_pop(defer_buf, W27_DEFER_UNREF_CHUNK);
     NvnFreeBatch batch;
     batch.count = 0;
     list_lock_ex(&lists_lock);
     const uint64_t u0 = g_perf_probes ? plat_ns() : 0;
     nvn_frame_release_batch(frame, &lists, &batch);
+    for (uint32_t i = 0; i < defer_n; i++) nvn_list_unref_batch(&lists, defer_buf[i], &batch);
     list_unlock_ex(&lists_lock);
     nvn_free_drain(&batch);
+    if (defer_n) __atomic_fetch_add(&w27_defer_unref_drained, defer_n, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&w27_defer_unref_queued, __ATOMIC_ACQUIRE)) w27_defer_unref_drain();
     if (u0) perf_wait_note(PW_UNREF, NULL, plat_ns() - u0);
 }
 
@@ -8843,6 +9333,7 @@ static void frame_run(void* arg) {
     static uint32_t frame_jobs, flush_jobs; /* only the GPU thread runs the frame jobs */
     const int flush = job->kind == NVN_FRAME_FLUSH;
     const int measure = g_settings.nvn_measure;
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, measure);
     u64 measure_t0 = measure ? plat_ns() : 0;
     const u64 perf_start = g_perf_times ? plat_ns() : 0;
     if (g_perf_probes) perf_who_set(PTH_GPU); /* PERF-32's label for the GPU thread */
@@ -9104,6 +9595,7 @@ static void queue_scan_op(u64 queue_addr, QueueRec* q, const char* name, uint64_
    reach them. Any other list, and a call's target without its marks, is walked whole as before */
 static void queue_scan_list(u64 queue_addr, QueueRec* q, const char* name, const NvnOpList* list, uint64_t list_handle,
                             uint32_t depth, int* flush, SyncNotifyBatch* notify) {
+    if (__atomic_load_n(&g_nvn_w27_sync_flag, __ATOMIC_RELAXED) && !list->has_sync) return;
     size_t pos = 0;
     NvnOpHeader header;
     const void* payload;
@@ -10106,17 +10598,24 @@ static NativeSlot* slot_find(u64 addr) {
 }
 
 #define NATIVE_SLOT_TLS_SLOTS 16u
+#define NATIVE_SLOT_TLS_SLOTS_W27 128u
 typedef struct {
     u64 entry;
     NativeSlot* slot;
     uint64_t gen;
 } NativeSlotTlsEntry;
 static _Thread_local NativeSlotTlsEntry t_native_slot_tls[NATIVE_SLOT_TLS_SLOTS];
+static _Thread_local NativeSlotTlsEntry t_native_slot_tls_w27[NATIVE_SLOT_TLS_SLOTS_W27];
 
-/* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
-   the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
-   entry, so without this step the caller runs that block again. The handlers do not change x30. */
-static void native_call(CPU* c, u64 entry) {
+static inline u32 w27_native_slot_tls_idx(u64 entry) {
+    return (u32)(((entry >> 2) ^ (entry >> 9)) & (NATIVE_SLOT_TLS_SLOTS_W27 - 1u));
+}
+
+/* Full diagnostic and legacy 16-slot dispatch path. Kept out-of-line so native_call's W27 fast path avoids spills. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void native_call_slow(CPU* c, u64 entry) {
     _Static_assert(NATIVE_SLOTS == 1024, "P2 packed dispatch width");
     if (p2_local.block) p2_begin(&p2_local);
     const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
@@ -10180,6 +10679,32 @@ static void native_call(CPU* c, u64 entry) {
                (unsigned)((entry >> 2) ^ (entry >> 11) ^ (entry >> 19)) & 15u);
     }
     c->pc = lr;
+}
+
+/* The function that g_disp holds for every host handler. A guest function ends with RET, which sets c->pc to x30, and
+   the caller's check_return compares c->pc with its return address. A handler leaves c->pc at the caller's last block
+   entry, so without this step the caller runs that block again. The handlers do not change x30. */
+static void native_call(CPU* c, u64 entry) {
+    if (__atomic_load_n(&g_nvn_w27_dispatch_fast, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g_nvn_diag_any, __ATOMIC_RELAXED)) {
+        const uint64_t gen = __atomic_load_n(&g_native_slots_gen, __ATOMIC_ACQUIRE);
+        NativeSlotTlsEntry* tc = &t_native_slot_tls_w27[w27_native_slot_tls_idx(entry)];
+        NativeSlot* s = (tc->entry == entry && tc->gen == gen) ? tc->slot : NULL;
+        if (!s) {
+            s = slot_find(entry);
+            if (!s)
+                fatal("nvn-native: a host handler runs for an address it never registered (%llx)\n",
+                      (unsigned long long)entry);
+            tc->entry = entry;
+            tc->slot = s;
+            tc->gen = gen;
+        }
+        const u64 lr = c->x[30];
+        s->handler(c, entry);
+        c->pc = lr;
+        return;
+    }
+    native_call_slow(c, entry);
 }
 
 static void missing_handler(CPU* c, u64 entry) {
@@ -10297,6 +10822,12 @@ void nvn_native_init(void) {
     cb_stripes_free();
     nvn_native_reset_caches();
     nvn_native_clear_deferred_init();
+    nvn_diag_set_bit(NVN_DIAG_MEASURE, g_settings.nvn_measure);
+    nvn_diag_set_bit(NVN_DIAG_GT, __atomic_load_n(&g_nvn_gt_profile_on, __ATOMIC_RELAXED));
+    if (w_gpu) {
+        nvn_diag_set_bit(NVN_DIAG_W23, W_LOAD(w_gpu->on) != 0);
+        nvn_diag_set_bit(NVN_DIAG_P2, p2_active(w_gpu) != NULL);
+    }
     const char* perf_ops = getenv("SNX_ARCEUS_PERF_OPS");
     g_perf_ops = perf_ops && !strcmp(perf_ops, "1");
     if (g_settings.nvn_legacy) return;
@@ -10400,6 +10931,7 @@ static void report_measure(void) {
 }
 
 void nvn_native_report(void) {
+    w27_defer_unref_drain();
     if (!active) return;
     pm_lock(&slots_lock);
     u32 missing = 0, called = 0;

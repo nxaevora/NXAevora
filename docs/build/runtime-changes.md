@@ -9,6 +9,11 @@ were patch files before. They are now ordinary commits in the source, and the pa
 
 | Change | What it does |
 | --- | --- |
+| a64-f16c | On x86 with AVX and F16C, scalar and vector conversions between half and single precision use native instructions where the guest result and flags are known. |
+| a64-inline | [A64 code generation](../dev/engine/aot-recompiler.md#inline-a64-operations) uses native pair atomics on supported hosts, computes common floating-point results inline and reads both guest counters through the runtime clock. |
+| wave27/28-clock-svc | Skip unnecessary clock hooks and fast-path SVC dispatch. Set `SNX_ARCEUS_W27_SVC_FAST=0` for normal dispatch, `SNX_ARCEUS_W27_CLOCK_HOOKS=0` to retain clock hooks, or `SNX_ARCEUS_W28_CLOCK_UNHOOK=0` to retain them during timing research. `SNX_ARCEUS_UI_CLOCK_PROBE=1` always requests the read hook. |
+| wave27/28-watch | Use subline and huge-region filters for watch misses. Set `SNX_ARCEUS_W28_WATCH_SINGLE_TIER=0` to restore the middle tier or `SNX_ARCEUS_W27_WATCH_FAST=0` to use the original filters. |
+| wave27/28-nvn | Set individual switches to `0` to disable sync metadata (`SNX_ARCEUS_W27_SYNC_FLAG`), multi-pin (`SNX_ARCEUS_W27_MULTI_PIN`), object caching (`SNX_ARCEUS_W27_OBJS_CACHE`), fast dispatch (`SNX_ARCEUS_W27_DISPATCH_FAST`), deferred releases (`SNX_ARCEUS_W27_DEFER_UNREF`), striped object locking (`SNX_ARCEUS_W28_OBJS_STRIPED`) or batched CALL recording (`SNX_ARCEUS_W28_CALL_BATCH`). |
 | asagiri-wave12 | Segmented serialization references pinned CALL leaves without copying them. The bridge reuses present semaphores only when known to be unsignaled. Write-watch tracks sub-leaf changes and lets disjoint readbacks run concurrently while overlapping reads wait for landing. |
 | victor-wave2 | [Cache Vulkan vertex and index buffers](../dev/engine/nvn-vulkan.md#vertex-and-index-uploads) by guest CPU pages. `SNX_ARCEUS_PERF_VCACHE` defaults to 0. Mode 1 tries coherent host imports with staging fallback, mode 3 forces staging, and mode 2 leaves the cache off. |
 | desc_recycle | The Vulkan recorder can reuse descriptor sets after a frame slot completes. Small native queue submissions then use a local handle array. |

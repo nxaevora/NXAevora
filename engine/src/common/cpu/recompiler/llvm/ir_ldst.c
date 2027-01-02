@@ -285,6 +285,15 @@ static void cas(SnxIr* ir, const SnxA64Args* a) {
    new value Rt:Rt2 if they equal Rs:Rs+1 and else themselves, retried until the compare-and-swap of what was read
    succeeds, so the old value returned is one the location held */
 static void compare_swap128(SnxIr* ir, V address, V cmp_low, V cmp_high, V new_low, V new_high, V* low, V* high) {
+    if (ir->inline_cas128) {
+        /* A strong cmpxchg returns both original halves atomically even on mismatch. Only the
+           helper path below needs a retry to validate its two separate reads. */
+        V pair = ir_cmpxchg128(ir, address, cmp_low, cmp_high, new_low, new_high);
+        V old = LLVMBuildExtractValue(B, pair, 0, "");
+        *low = LLVMBuildTrunc(B, old, ir->t_i64, "");
+        *high = LLVMBuildTrunc(B, LLVMBuildLShr(B, old, LLVMConstInt(ir->t_i128, 64, 0), ""), ir->t_i64, "");
+        return;
+    }
     LLVMTypeRef params[6];
     LLVMBasicBlockRef loop = ir_block(ir, "cas128"), done = ir_block(ir, "cas128_done");
     V next = LLVMBuildAdd(B, address, ir_i64(ir, 8), ""), args[6];

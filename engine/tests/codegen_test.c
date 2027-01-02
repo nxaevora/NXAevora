@@ -617,6 +617,81 @@ static void undefined(CPU* c, u64 pc, u32 w) {
     ++g_traps;
 }
 
+/* Run the same pair operations with the target's normal lowering and with the runtime fallback. */
+static void pair_test(int fallback) {
+    LlvmSteps steps;
+    char error[1024];
+    unsigned i, change;
+    CPU c;
+    RtAPI rt = {0};
+    u64 storage[6];
+    u64* p = storage + (((uintptr_t)storage & 15) != 0);
+    const u64 a = 0x123456789abcdef0ULL, b = 0xfedcba9876543210ULL;
+    rt.undef = undefined;
+    rt.cas128 = snx_runtime_cas128;
+    if (llvm_steps_begin(&steps, 1, 0, error, sizeof(error))) {
+        check(0, error);
+        return;
+    }
+    if (fallback) steps.ir->inline_cas128 = 0;
+    llvm_steps_add(&steps, 0xc87f0861u, 0x1000, 0); /* LDXP X1,X2,[X3] */
+    llvm_steps_add(&steps, 0xc8241865u, 0x1000, 0); /* STXP W4,X5,X6,[X3] */
+    llvm_steps_add(&steps, 0xc8249865u, 0x1000, 0); /* STLXP */
+    for (i = 0; i < 4; ++i) /* CASP{A}{L} X0,X1,X4,X5,[X2] */
+        llvm_steps_add(&steps, 0x48207c44u | ((i & 1) << 15) | ((i >> 1) << 22), 0x1000, SNX_A64_TARGET_MAX);
+    if (steps.ir->inline_cas128) {
+        char* text = LLVMPrintModuleToString(steps.ir->mod);
+        check(strstr(text, "cmpxchg ") && strstr(text, "i128 ") && strstr(text, "seq_cst seq_cst, align 16") &&
+              !strstr(text, "snx_cas128"), "strong aligned inline CAS");
+        LLVMDisposeMessage(text);
+    } else check(LLVMGetNamedFunction(steps.ir->mod, "snx_cas128") != NULL, "pair runtime fallback");
+    if (llvm_steps_load(&steps, error, sizeof(error))) {
+        check(0, error);
+        llvm_steps_end(&steps);
+        return;
+    }
+    memset(&c, 0, sizeof(c));
+    c.rt = &rt;
+    c.mem = (u8*)p;
+    for (i = 1; i <= 2; ++i) {
+        for (change = 0; change < 6; ++change) {
+            p[0] = p[2] = SNX_GUEST64(a);
+            p[1] = p[3] = SNX_GUEST64(b);
+            c.x[3] = 0;
+            steps.steps[0](&c);
+            check(c.x[1] == a && c.x[2] == b && c.excl_on, "pair load");
+            c.x[5] = ~a;
+            c.x[6] = ~b;
+            if (change == 1 || change == 2) p[change - 1] ^= 1;
+            if (change == 3) c.x[3] = 16;
+            if (change == 4) c.excl_on = 0;
+            if (change == 5) c.excl_size = 3;
+            steps.steps[i](&c);
+            check(c.x[4] == (change != 0) && !c.excl_on && p[2] == SNX_GUEST64(a) && p[3] == SNX_GUEST64(b) &&
+                  p[0] == (SNX_GUEST64(change ? a : ~a) ^ (change == 1)) &&
+                  p[1] == (SNX_GUEST64(change ? b : ~b) ^ (change == 2)), "exclusive status and both halves");
+            c.x[3] = 0;
+            steps.steps[0](&c);
+            steps.steps[i](&c);
+            check(!c.x[4] && !c.excl_on && p[0] == SNX_GUEST64(~a) && p[1] == SNX_GUEST64(~b), "pair retry");
+        }
+    }
+    for (i = 3; i < 7; ++i) {
+        for (change = 0; change < 4; ++change) {
+            p[0] = SNX_GUEST64(a);
+            p[1] = SNX_GUEST64(b);
+            c.x[0] = a ^ (change & 1);
+            c.x[1] = b ^ (change >> 1);
+            c.x[2] = 0;
+            c.x[4] = ~a;
+            c.x[5] = ~b;
+            check(steps.steps[i](&c) == 0x1004 && c.x[0] == a && c.x[1] == b &&
+                  p[0] == SNX_GUEST64(change ? a : ~a) && p[1] == SNX_GUEST64(change ? b : ~b), "CASP result");
+        }
+    }
+    llvm_steps_end(&steps);
+}
+
 /* each word's LLVM step from its starting state under each host rounding mode (the generated code must not depend
    on it), against the expected end: registers, flags, FPSR, memory, where it went and the UNDEF of case 17 */
 static void semantics_test(void) {
@@ -736,6 +811,8 @@ int main(void) {
     address_taken_test();
     address_taken_shifted_test();
     large_range_test();
+    pair_test(0);
+    pair_test(1);
     semantics_test();
     poll_test();
     printf("Native codegen: %s\n", failures ? "FAILED" : "passed");

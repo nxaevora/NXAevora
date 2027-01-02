@@ -375,6 +375,97 @@ static void test_ring_consumer(void) {
 }
 static uint64_t test_clock(void) { static uint64_t n; return ++n; }
 
+typedef struct {
+    KThread* t;
+    int rounds;
+    int stop;
+} W27StressCtx;
+
+static void* w27_prio_stressor(void* arg) {
+    W27StressCtx* ctx = (W27StressCtx*)arg;
+    for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE); i++)
+        core_set_prio(ctx->t, (i & 1) ? 43 : 44);
+    return NULL;
+}
+
+static void test_w27_svc_fast(void) {
+    int bad = 0;
+    CHECK(w27_svc_fast_parse(NULL, &bad) == 1 && !bad, "parse NULL default ON");
+    CHECK(w27_svc_fast_parse("0", &bad) == 0 && !bad, "parse 0");
+    CHECK(w27_svc_fast_parse("1", &bad) == 1 && !bad, "parse 1");
+    const char* const invalid[] = {"", "2", "01", "1 ", "true", "-1"};
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        CHECK(w27_svc_fast_parse(invalid[i], &bad) == 0 && bad == 1, "parse invalid %s", invalid[i]);
+    }
+
+    __atomic_store_n(&g_w27_svc_fast, 0, __ATOMIC_RELEASE);
+    for (u32 imm = 0; imm < 0x80u; imm++)
+        CHECK(!w27_svc_ring_quiet(imm), "ring quiet off imm=%x", imm);
+
+    __atomic_store_n(&g_w27_svc_fast, 1, __ATOMIC_RELEASE);
+    for (u32 imm = 0; imm < 0x80u; imm++) {
+        const int expect = imm >= 0x1Au && imm <= 0x1Du;
+        CHECK(w27_svc_ring_quiet(imm) == expect, "ring quiet on imm=%x", imm);
+    }
+
+    reset();
+    KThread* t0 = thread(0, 44, 0, 7);
+    __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_w27_svc_fast, 0, __ATOMIC_RELEASE);
+    w_kernel = NULL;
+
+    /* Initial acquisition (on_core == -1) takes core_lk even with W27_SVC_FAST=1. */
+    __atomic_store_n(&g_w27_svc_fast, 1, __ATOMIC_RELEASE);
+    unlocks = 0;
+    core_enter(t0);
+    CHECK(t0->on_core == 0 && unlocks == 1, "cold core_enter locks core_lk: core=%d unlocks=%d", t0->on_core, unlocks);
+
+    /* Repeated core_enter while already holding core skips core_lk completely when ON. */
+    unlocks = 0;
+    core_enter(t0);
+    core_enter(t0);
+    CHECK(t0->on_core == 0 && unlocks == 0, "warm core_enter fast path: core=%d unlocks=%d", t0->on_core, unlocks);
+
+    /* With W27_SVC_FAST=0, warm core_enter retains original core_lk path. */
+    __atomic_store_n(&g_w27_svc_fast, 0, __ATOMIC_RELEASE);
+    unlocks = 0;
+    core_enter(t0);
+    CHECK(t0->on_core == 0 && unlocks == 1, "off mode takes core_lk: unlocks=%d", unlocks);
+
+    /* Profiling or diagnostics force core_lk even when W27_SVC_FAST=1. */
+    __atomic_store_n(&g_w27_svc_fast, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_kernel_sync_profile_on, 1, __ATOMIC_RELEASE);
+    unlocks = 0;
+    core_enter(t0);
+    CHECK(unlocks == 1, "prof forces core_lk: unlocks=%d", unlocks);
+    __atomic_store_n(&g_kernel_sync_profile_on, 0, __ATOMIC_RELEASE);
+
+    memset(&diag, 0, sizeof diag);
+    diag.on = 1;
+    diag.now = plat_ns;
+    w_kernel = &diag;
+    unlocks = 0;
+    core_enter(t0);
+    CHECK(unlocks == 1, "diag forces core_lk: unlocks=%d", unlocks);
+    w_kernel = NULL;
+
+    /* Concurrent core_set_prio while t0 loops fast-path core_enter and core_leave/re-enter (TSan check). */
+    W27StressCtx sctx = {t0, 2000, 0};
+    pthread_t sth;
+    CHECK(!pthread_create(&sth, NULL, w27_prio_stressor, &sctx), "spawn w27 stressor");
+    for (int r = 0; r < sctx.rounds; r++) {
+        core_enter(t0);
+        if ((r & 63) == 0) {
+            core_leave(t0);
+            core_enter(t0);
+        }
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(sth, NULL);
+    core_leave(t0);
+    __atomic_store_n(&g_w27_svc_fast, 0, __ATOMIC_RELEASE);
+}
+
 int main(void) {
     hle_init();
     g_hle.svcmem.core_mask = 7; /* cores 0 to 2, as an application's npdm gives */
@@ -844,6 +935,7 @@ int main(void) {
     }
 
     test_worker_identity();
+    test_w27_svc_fast();
     printf("%u checks, %u failed\n", checks, failures);
     return failures != 0;
 }

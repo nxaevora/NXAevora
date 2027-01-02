@@ -429,15 +429,6 @@ static void barrier(SnxIr* ir, unsigned types) {
 /* op0:op1:CRn:CRm:op2 as helpers/integer.c's snx_mrs and snx_msr take them (op0 3) */
 #define SYSREG(op1, crn, crm, op2) ((1u << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2))
 
-static V mrs_helper(SnxIr* ir, SnxU32 key) {
-    LLVMTypeRef params[2];
-    V args[2];
-    params[0] = ir->t_ptr;
-    params[1] = ir->t_i32;
-    args[0] = ir->c;
-    args[1] = ir_i32(ir, key);
-    return ir_call(ir, ir_extern(ir, "snx_mrs", ir->t_i64, params, 2), args, 2);
-}
 static void msr_helper(SnxIr* ir, SnxU32 key, V value) {
     LLVMTypeRef params[3];
     V args[3];
@@ -470,7 +461,7 @@ static V read_sysreg(SnxIr* ir, SnxU32 key) {
         case SYSREG(3, 14, 0, 0): return ir_i64(ir, SWITCH_CNTFRQ);
         case SYSREG(3, 14, 0, 1): /* CNTPCT_EL0, the SDK's system tick */
         case SYSREG(3, 14, 0, 2): /* CNTVCT_EL0 */
-            return mrs_helper(ir, key);
+            return ir_call_helper(ir, SNX_IR_TICKS, &ir->c, 1);
         default: return NULL;
     }
 }

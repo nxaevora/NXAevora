@@ -238,6 +238,19 @@ static inline int kernel_spin_parse(const char* text, int* bad) {
     }
     return v;
 }
+/* Default-ON W27-R2: lock-free core_enter when already holding a core, quiet sync SVC ring (0x1a..0x1d). */
+extern int g_w27_svc_fast;
+static inline int w27_svc_fast_on(void) { return __atomic_load_n(&g_w27_svc_fast, __ATOMIC_RELAXED) != 0; }
+static inline int w27_svc_fast_parse(const char* text, int* bad) {
+    if (bad) *bad = 0;
+    if (!text) return 1;
+    if (text[0] == '0' && !text[1]) return 0;
+    if (text[0] == '1' && !text[1]) return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
+static inline int w27_svc_ring_quiet(u32 imm) { return w27_svc_fast_on() && imm >= 0x1Au && imm <= 0x1Du; }
+
 /* Host-only thread handle table helpers (GB1: never stored inside serialized struct KThread). */
 void kthread_set_self_handle(KThread* t, u32 handle);
 void kthread_rebuild_self_handles(void);

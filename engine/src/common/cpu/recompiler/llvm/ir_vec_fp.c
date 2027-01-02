@@ -330,7 +330,8 @@ static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* 
 static void fast_fma(SnxIr* ir, unsigned width, V add, V n, V m, Fast* f) {
     V r = as_bits(ir, fma3(ir, as_float(ir, n, width), as_float(ir, m, width), as_float(ir, add, width)), width);
     V zero_product = either(ir, is_zero(ir, width, n), is_zero(ir, width, m));
-    V result = either(ir, roomy(ir, width, r), both(ir, is_zero(ir, width, r), zero_product));
+    V cancel = fma_cancel(ir, width, magnitude(ir, width, add), n, m);
+    V result = either(ir, roomy(ir, width, r), both(ir, is_zero(ir, width, r), either(ir, zero_product, cancel)));
     V operands = both(ir, unflushed(ir, width, add), both(ir, unflushed(ir, width, n), unflushed(ir, width, m)));
     f->value = r;
     f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)), both(ir, operands, ir_vec_all(ir, result)));
@@ -346,11 +347,11 @@ static void fast_step(SnxIr* ir, unsigned width, unsigned rsqrt, V a, V b, Fast*
     V r = fma3(ir, fa, as_float(ir, b, width), KF(ir, width, lanes, rsqrt ? 3.0 : 2.0));
     if (rsqrt) r = LLVMBuildFMul(B, r, KF(ir, width, lanes, 0.5), "");
     f->value = as_bits(ir, r, width);
-    f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)),
-                 both(ir, both(ir, unflushed(ir, width, a), unflushed(ir, width, b)),
-                      ir_vec_all(ir, roomy(ir, width, f->value))));
+    V result = both(ir, ixc_set(ir), ir_vec_all(ir, roomy(ir, width, f->value)));
+    f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), result),
+                 both(ir, unflushed(ir, width, a), unflushed(ir, width, b)));
     f->inexact = NULL;
-    f->quick = NULL;
+    f->quick = both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), result);
 }
 
 static void fast_sqrt(SnxIr* ir, unsigned width, V a, Fast* f) {
@@ -444,9 +445,76 @@ static V minmax(SnxIr* ir, unsigned width, unsigned minimum, unsigned numeric, V
     return map(ir, &o, n, m, NULL, width);
 }
 
+/* The low eight bits of RecipEstimate and RecipSqrtEstimate. Generate each private
+   table once per module using the integer definitions from fp_arithmetic.c. */
+static V estimate_table(SnxIr* ir, int root) {
+    const char* name = root ? "snx_rsqrte8" : "snx_recpe8";
+    V table = LLVMGetNamedGlobal(ir->mod, name);
+    if (!table) {
+        V values[384];
+        unsigned count = root ? 384 : 256;
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned b;
+            if (root) {
+                unsigned a = 128 + i;
+                unsigned scaled = a < 256 ? 2 * a + 1 : 2 * (a & ~1u) + 2;
+                unsigned lo = 512, hi = 1024;
+                while (lo + 1 < hi) {
+                    b = (lo + hi) >> 1;
+                    if (scaled * b * b < (1u << 28)) lo = b;
+                    else hi = b;
+                }
+                b = lo;
+            } else {
+                b = (1u << 19) / (2 * (256 + i) + 1);
+            }
+            values[i] = ir_i8(ir, ((b + 1) >> 1) & 255);
+        }
+        table = LLVMAddGlobal(ir->mod, LLVMArrayType(ir->t_i8, count), name);
+        LLVMSetLinkage(table, LLVMPrivateLinkage);
+        LLVMSetUnnamedAddress(table, LLVMGlobalUnnamedAddr);
+        LLVMSetGlobalConstant(table, 1);
+        LLVMSetInitializer(table, LLVMConstArray(ir->t_i8, values, count));
+    }
+    return table;
+}
+
+/* One to four positive normal singles. The index is in bounds even for lanes
+   rejected by the guard. Reciprocal exponents 253 and 254 need gradual underflow or FZ. */
+static V estimate(SnxIr* ir, int root, V a, V* ok) {
+    V table = estimate_table(ir, root);
+    V exp = LLVMBuildLShr(B, a, ir_vec_like(ir, a, 23), "");
+    V index = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, 15), ""), ir_vec_like(ir, a, 255), "");
+    V fraction = LLVMGetUndef(LLVMTypeOf(a));
+    V biased = LLVMBuildSub(B, exp, ir_vec_like(ir, a, 1), "");
+    *ok = ir_vec_all(ir, LLVMBuildICmp(B, LLVMIntULT, biased, ir_vec_like(ir, a, root ? 254 : 252), ""));
+    if (root) {
+        V odd = LLVMBuildTrunc(B, exp, LLVMVectorType(ir->t_i1, ir_vec_count(a)), "");
+        index = LLVMBuildSelect(B, odd, LLVMBuildLShr(B, index, ir_vec_like(ir, a, 1), ""),
+                                LLVMBuildAdd(B, index, ir_vec_like(ir, a, 128), ""), "");
+        exp = LLVMBuildLShr(B, LLVMBuildSub(B, ir_vec_like(ir, a, 380), exp, ""), ir_vec_like(ir, a, 1), "");
+    } else {
+        exp = LLVMBuildSub(B, ir_vec_like(ir, a, 253), exp, "");
+    }
+    for (unsigned i = 0; i < ir_vec_count(a); ++i) {
+        V lane = ir_i32(ir, i), at = LLVMBuildExtractElement(B, index, lane, "");
+        V ptr = LLVMBuildInBoundsGEP2(B, ir->t_i8, table, &at, 1, "");
+        V byte = LLVMBuildLoad2(B, ir->t_i8, ptr, "");
+        fraction = LLVMBuildInsertElement(B, fraction, ir_u32(ir, byte), lane, "");
+    }
+    return LLVMBuildOr(B, LLVMBuildShl(B, exp, ir_vec_like(ir, a, 23), ""),
+                       LLVMBuildShl(B, fraction, ir_vec_like(ir, a, 15), ""), "");
+}
+
 static V unary(SnxIr* ir, unsigned op, unsigned width, V a) {
     LaneOp o = op_simple(H_UNARY, width);
     o.op = op;
+    if (width == 32 && (op == SNX_FP_RECPE || op == SNX_FP_RSQRTE)) {
+        V ok, fast = estimate(ir, op == SNX_FP_RSQRTE, a, &ok);
+        Split s;
+        split_begin(ir, NULL, ok, fast, NULL, &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, width));
+    }
     if (op == SNX_FP_SQRT && width != 16 && host_native(ir)) {
         Fast f;
         Split s;
@@ -579,6 +647,12 @@ static V convert(SnxIr* ir, unsigned from, unsigned to, int odd, V a) {
     unsigned lanes = ir_vec_count(a);
     o.p1 = to;
     o.rm = odd ? ir_i32(ir, 5) : fpcr_rmode(ir);
+    if (ir->features->f16c && !odd && ((from == 16 && to == 32) || (from == 32 && to == 16))) {
+        Split s;
+        V ok, inexact, fast = f16c_convert(ir, a, from, &ok, &inexact);
+        split_begin(ir, NULL, ok, fast, inexact, &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
+    }
     if (from == 32 && to == 64) {
         Split s;
         V wide = as_bits(ir, widen_f(ir, as_float(ir, a, 32)), 64);

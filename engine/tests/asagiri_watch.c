@@ -1491,6 +1491,210 @@ static void pending_radix(void) {
     free(r);
 }
 
+typedef struct {
+    int stop;
+    u64 hit_count;
+} W27WatchStressCtx;
+
+static int w27_stress_land(void* ctx, u64 gva, u64 cpu, u64 size) {
+    (void)ctx;
+    (void)gva;
+    (void)cpu;
+    (void)size;
+    return 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI w27_watch_mutator_thread(LPVOID arg)
+#else
+static void* w27_watch_mutator_thread(void* arg)
+#endif
+{
+    W27WatchStressCtx* ctx = (W27WatchStressCtx*)arg;
+    for (int i = 0; !__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE); i++) {
+        /* The tail stays watched as the prefix is restored and trimmed away. */
+        own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
+        own_watch_acquire(0xB10000u, 7168u);
+        const u64 base = 0xB20000u + (u64)((i & 3) * 0x1000u);
+        own_watch_write(base + 0x000u, 512u, 0x10000000u + base, w27_stress_land, NULL);
+        own_watch_write(base + 0x100u, 512u, 0x10000000u + base + 0x100u, w27_stress_land, NULL);
+        own_watch_acquire(base + 0x040u, 128u);
+        own_watch_drop_exact(base + 0x100u, 512u, 0x10000000u + base + 0x100u, 0);
+    }
+    return 0;
+}
+
+static void wave27_watch_fast_and_overlaps(void) {
+    own_watch_flush();
+    assert(!g_own_watch_any && !g_w27_watch_fast);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    /* 1. Default-OFF: 512 B read on shared 4 KiB page falls through to ranges lock (acq_fp > 0). */
+    w16_land_calls = 0;
+    own_watch_write(0xB00000u, 16u, 0x10B00000u, w16_land, NULL);
+    own_watch_acquire(0xB00400u, 512u);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 1 && wp.acq_fp_wide_read == 1);
+
+    /* 2. Enable W27-R3d while a watch is ALREADY live: rebuilds subline/huge tables safely. */
+    own_watch_w27_fast_set(1);
+    assert(g_w27_watch_fast == 1);
+    assert(own_watch_overlaps(0xB00000u, 16u) == 1);
+    assert(own_watch_overlaps(0xB00400u, 512u) == 0);
+    assert(own_watch_overlaps(0xB08000u, 4096u) == 0);
+
+    /* 3. 257 B .. 4096 B non-overlapping reads on same/adjacent 4 KiB page stay lock-free (acq_fp == 0). */
+    const u64 sizes[] = {257u, 512u, 1024u, 2048u, 3072u, 4096u};
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        own_watch_acquire(0xB00400u, sizes[i]);
+        assert(own_watch_overlaps(0xB00400u, sizes[i]) == 0);
+    }
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0);
+    /* Overlapping 512 B read MUST still hit and land the 16 B watch. */
+    own_watch_acquire(0xB00000u, 512u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB00000u && w16_last_size == 16u);
+    own_watch_flush();
+
+    /* 4. Medium watch (512 B, > 256 B and <= 4096 B): disjoint read fast-misses; overlapping read lands. */
+    w16_land_calls = 0;
+    own_watch_write(0xB04000u, 512u, 0x10B04000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+    own_watch_acquire(0xB04400u, 8u);
+    own_watch_acquire(0xB04400u, 1024u);
+    assert(own_watch_overlaps(0xB04400u, 1024u) == 0);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0);
+    assert(own_watch_overlaps(0xB041F0u, 64u) == 1);
+    own_watch_acquire(0xB041F8u, 32u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB041F8u && w16_last_size == 8u);
+    own_watch_flush();
+
+    /* 5. Huge watch (8192 B > 4096 B): overlapping read at +6000 MUST hit via live_huge_region. */
+    w16_land_calls = 0;
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w16_land, NULL);
+    assert(own_watch_overlaps(0xB11770u, 16u) == 1);
+    own_watch_acquire(0xB11770u, 16u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xB11770u && w16_last_size == 16u);
+    own_watch_flush();
+
+    /* 6. Concurrent add/remove/trim/acquire/overlap stress under ASan + TSan. */
+    W27WatchStressCtx sctx = {0, 0};
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
+    /* Keep a permanent sentinel watch at 0xB30000..0xB30200 that mutator never touches. */
+    own_watch_write(0xB30000u, 512u, 0x10B30000u, w27_stress_land, NULL);
+#ifdef _WIN32
+    HANDLE mt = CreateThread(NULL, 0, w27_watch_mutator_thread, &sctx, 0, NULL);
+    assert(mt != NULL);
+#else
+    pthread_t mt;
+    assert(!pthread_create(&mt, NULL, w27_watch_mutator_thread, &sctx));
+#endif
+    for (int i = 0; i < 600; i++) {
+        /* Sentinel must NEVER be missed while concurrent mutations run. */
+        assert(own_watch_overlaps(0xB30100u, 256u) == 1);
+        /* Disjoint subline on sentinel page must never spuriously report overlap. */
+        assert(own_watch_overlaps(0xB30800u, 512u) == 0);
+        own_watch_acquire(0xB30800u, 512u);
+        assert(own_watch_overlaps(0xB11C00u, 512u));
+        (void)own_watch_overlaps(0xB20000u + (u64)((i & 3) * 0x1000u), 512u);
+        own_watch_acquire(0xB20800u + (u64)((i & 3) * 0x1000u), 512u);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(mt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mt);
+#else
+    assert(!pthread_join(mt, NULL));
+#endif
+    own_watch_flush();
+    own_watch_w27_fast_set(0);
+    own_watch_profile_set(0);
+    assert(!g_own_watch_any && !g_w27_watch_fast);
+}
+
+static void wave28_watch_single_tier(void) {
+    own_watch_flush();
+    assert(!g_own_watch_any && !g_w27_watch_fast && !g_w28_watch_single_tier);
+    own_watch_profile_set(1);
+    OwnWatchProfile wp = {0};
+    own_watch_profile_take(&wp);
+
+    own_watch_w27_fast_set(1);
+    own_watch_w28_single_tier_set(1);
+    assert(g_w27_watch_fast == 1 && g_w28_watch_single_tier == 1);
+
+    /* 1. Small (16 B), medium (512 B), and huge (8192 B) watches: disjoint fast-miss, overlapping lands. */
+    w16_land_calls = 0;
+    own_watch_write(0xC00000u, 16u, 0x10C00000u, w16_land, NULL);
+    own_watch_write(0xC04000u, 512u, 0x10C04000u, w16_land, NULL);
+    own_watch_write(0xC10000u, 8192u, 0x10C10000u, w16_land, NULL);
+    own_watch_profile_take(&wp);
+
+    /* Non-overlapping 8 B .. 4096 B reads on small/medium pages stay lock-free (acq_fp == 0). */
+    own_watch_acquire(0xC00400u, 8u);
+    own_watch_acquire(0xC00400u, 1024u);
+    own_watch_acquire(0xC04400u, 2048u);
+    assert(own_watch_overlaps(0xC00400u, 1024u) == 0);
+    assert(own_watch_overlaps(0xC04400u, 2048u) == 0);
+    own_watch_profile_take(&wp);
+    assert(w16_land_calls == 0 && wp.acq_fp == 0);
+
+    /* Overlapping reads MUST land across all three sizes. */
+    assert(own_watch_overlaps(0xC00000u, 16u) == 1);
+    own_watch_acquire(0xC00008u, 8u);
+    assert(w16_land_calls == 1 && w16_last_cpu == 0xC00008u && w16_last_size == 8u);
+
+    assert(own_watch_overlaps(0xC041F0u, 64u) == 1);
+    own_watch_acquire(0xC041F8u, 32u);
+    assert(w16_land_calls == 2 && w16_last_cpu == 0xC041F8u && w16_last_size == 8u);
+
+    assert(own_watch_overlaps(0xC11770u, 16u) == 1);
+    own_watch_acquire(0xC11770u, 16u);
+    assert(w16_land_calls == 3 && w16_last_cpu == 0xC11770u && w16_last_size == 16u);
+
+    /* 2. Disable single-tier while watches are still live: rebuilds middle filter safely (no underflow or miss). */
+    own_watch_w28_single_tier_set(0);
+    assert(own_watch_overlaps(0xC00000u, 8u) == 1);
+    assert(own_watch_overlaps(0xC10000u, 64u) == 1);
+    own_watch_flush();
+
+    /* 3. Concurrent stress with single-tier active under ASan + TSan. */
+    own_watch_w28_single_tier_set(1);
+    W27WatchStressCtx sctx = {0, 0};
+    own_watch_write(0xB10000u, 8192u, 0x10B10000u, w27_stress_land, NULL);
+    own_watch_write(0xC30000u, 512u, 0x10C30000u, w27_stress_land, NULL);
+#ifdef _WIN32
+    HANDLE mt = CreateThread(NULL, 0, w27_watch_mutator_thread, &sctx, 0, NULL);
+    assert(mt != NULL);
+#else
+    pthread_t mt;
+    assert(!pthread_create(&mt, NULL, w27_watch_mutator_thread, &sctx));
+#endif
+    for (int i = 0; i < 600; i++) {
+        assert(own_watch_overlaps(0xC30100u, 256u) == 1);
+        assert(own_watch_overlaps(0xC30800u, 512u) == 0);
+        own_watch_acquire(0xC30800u, 512u);
+        assert(own_watch_overlaps(0xB11C00u, 512u));
+        (void)own_watch_overlaps(0xB20000u + (u64)((i & 3) * 0x1000u), 512u);
+        own_watch_acquire(0xB20800u + (u64)((i & 3) * 0x1000u), 512u);
+    }
+    __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    assert(WaitForSingleObject(mt, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(mt);
+#else
+    assert(!pthread_join(mt, NULL));
+#endif
+    own_watch_flush();
+    own_watch_w28_single_tier_set(0);
+    own_watch_w27_fast_set(0);
+    own_watch_profile_set(0);
+    assert(!g_own_watch_any && !g_w27_watch_fast && !g_w28_watch_single_tier);
+}
+
 int main(void) {
     pending_radix();
     w_watch = &diag;
@@ -1521,6 +1725,8 @@ int main(void) {
     wave14_bridge_own_watch();
     wave16_line_filter_and_landing();
     wave17_16b_line_filter_and_fp_split();
+    wave27_watch_fast_and_overlaps();
+    wave28_watch_single_tier();
     bridge_report();
     return 0;
 }
