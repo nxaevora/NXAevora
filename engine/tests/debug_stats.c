@@ -126,25 +126,45 @@ static void test_commit_mb(void) {
     check(used == 123 && total == 456, "commit NULL total output writes nothing");
 }
 
+static void test_vram_converters(void) {
+    const uint64_t mb = 1ull << 20;
+    check(debug_stats_bytes_to_mb(0) == 0, "VRAM 0 bytes is 0 MB");
+    check(debug_stats_bytes_to_mb(mb) == 1, "VRAM 1 MiB is 1 MB");
+    check(debug_stats_bytes_to_mb(1536ull * mb) == 1536, "VRAM 1536 MiB is 1536 MB");
+    check(debug_stats_bytes_to_mb(((uint64_t)INT_MAX + 5) * mb) == INT_MAX, "VRAM bytes clamp to INT_MAX");
+    check(debug_stats_u32_to_int(0) == 0, "VRAM u32 0 is 0");
+    check(debug_stats_u32_to_int(42) == 42, "VRAM u32 42 is 42");
+    check(debug_stats_u32_to_int(INT_MAX) == INT_MAX, "VRAM u32 INT_MAX is INT_MAX");
+    check(debug_stats_u32_to_int(UINT32_MAX) == INT_MAX, "VRAM u32 UINT32_MAX clamps to INT_MAX");
+}
+
+static int vram_unknown(const DebugStats* s) {
+    return s->vram_rt_count == -1 && s->vram_rt_mb == -1 && s->vram_rt_parked == -1 && s->vram_tex_count == -1 &&
+           s->vram_tex_mb == -1 && s->vram_buf_count == -1 && s->vram_buf_mb == -1 && s->vram_trimmed_mb == -1;
+}
+
 static void test_stats(void) {
     DebugStats s;
     uint64_t now = 1000000000ull;
     int i;
     g_fake_cpu_ns = 1000000;
+    debug_stats_get(&s);
+    check(vram_unknown(&s), "VRAM fields start unknown");
     /* the first present latches the clock; plat_ns() is 0 there and moves after */
     g_fake_ns = 0;
-    debug_stats_frame(now, 0, 0, 0);
+    debug_stats_frame(now, 0, 0, 0, NULL);
     debug_stats_get(&s);
     check(s.uptime_s == 0.0f, "uptime before the clock moves");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields start unknown");
     check(s.commit_used_mb == -1 && s.commit_total_mb == -1, "commit fields start unknown");
+    check(vram_unknown(&s), "VRAM fields stay unknown with NULL");
     g_fake_ns = 2500000000ull;
     debug_stats_get(&s);
     check(s.uptime_s == 2.5f, "uptime after a zero first plat_ns");
     check(s.frame_count == 0, "no record from the first frame");
     check(!strcmp(s.commit, "test"), "commit is the test one");
     /* zero frame deltas: the mean is 0, so cpu_percent is -1 */
-    for (i = 0; i < 5; ++i) debug_stats_frame(now, 0, 0, 0);
+    for (i = 0; i < 5; ++i) debug_stats_frame(now, 0, 0, 0, NULL);
     debug_stats_get(&s);
     check(s.frame_count == 5, "five zero-delta frames");
     check(s.fps == -1.0f, "fps is -1 with a zero span");
@@ -153,11 +173,11 @@ static void test_stats(void) {
     /* 130 more frames: the first 10 are 20 ms and the other 120 are 10 ms */
     for (i = 0; i < 10; ++i) {
         now += 20000000ull;
-        debug_stats_frame(now, 0, 0, 0);
+        debug_stats_frame(now, 0, 0, 0, NULL);
     }
     for (i = 0; i < 120; ++i) {
         now += 10000000ull;
-        debug_stats_frame(now, 0, 0, 0);
+        debug_stats_frame(now, 0, 0, 0, NULL);
     }
     g_fake_ns = 10000000000ull;
     debug_stats_get(&s);
@@ -172,11 +192,12 @@ static void test_stats(void) {
     check(!strcmp(s.commit, "test"), "commit is the test one");
     check(s.gpu_clock_mhz == -1 && s.gpu_load == -1, "machine fields stay unknown without a poll");
     check(s.commit_used_mb == -1 && s.commit_total_mb == -1, "commit fields stay unknown without a poll");
+    check(vram_unknown(&s), "VRAM fields stay unknown with NULL");
     /* prep_ms, pipeline_wait_ms and texture_uploads read the latest record; cpu_ms is the mean over the
        last AVERAGED_FRAMES (60) records because GetProcessTimes is too coarse for a single frame */
     now += 10000000ull;
     g_fake_cpu_ns += 2000000ull;
-    debug_stats_frame(now, 3000000ull, 10, 4);
+    debug_stats_frame(now, 3000000ull, 10, 4, NULL);
     debug_stats_get(&s);
     check(s.prep_ms == 3.0f, "prep_ms is the frame's prep time");
     /* cpu_ms: 59 zero records + one 2.0 record over 60 = 2.0/60 */
@@ -185,7 +206,7 @@ static void test_stats(void) {
     check(s.texture_uploads == 4.0f, "texture_uploads is the frame's uploads");
     now += 10000000ull;
     g_fake_cpu_ns += 5000000ull;
-    debug_stats_frame(now, 7000000ull, 25, 9);
+    debug_stats_frame(now, 7000000ull, 25, 9, NULL);
     debug_stats_get(&s);
     check(s.prep_ms == 7.0f, "prep_ms is the latest frame's");
     /* cpu_ms: 58 zero records + 2.0 + 5.0 over 60 = 7.0/60 */
@@ -194,16 +215,50 @@ static void test_stats(void) {
     check(s.texture_uploads == 5.0f, "texture_uploads is the latest frame's delta");
     /* a frame with no CPU reading stores -1; the mean skips it and averages the remaining valid records */
     g_fake_cpu_ns = 0;
-    debug_stats_frame(now, 0, 25, 9);
+    debug_stats_frame(now, 0, 25, 9, NULL);
     debug_stats_get(&s);
     /* cpu_ms: 57 zero records + 2.0 + 5.0 over 59 valid = 7.0/59 (the -1 record is skipped) */
     check(float_near(s.cpu_ms, 7.0f / 59.0f), "cpu_ms mean skips the negative record");
+    /* the engine's VRAM pools: a zero snapshot updates all eight fields immediately */
+    DebugStatsVramPools pools = {0};
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, &pools);
+    debug_stats_get(&s);
+    check(s.vram_rt_count == 0 && s.vram_rt_mb == 0 && s.vram_rt_parked == 0 && s.vram_tex_count == 0 &&
+              s.vram_tex_mb == 0 && s.vram_buf_count == 0 && s.vram_buf_mb == 0 && s.vram_trimmed_mb == 0,
+          "zero VRAM snapshot updates all eight fields");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* a non-zero snapshot converts each field: counts clamp to INT_MAX, bytes to whole MiB */
+    const uint64_t mb = 1ull << 20;
+    pools.rt_count = 12;
+    pools.rt_bytes = 256ull * mb;
+    pools.rt_parked = 3;
+    pools.tex_count = 40;
+    pools.tex_bytes = 1536ull * mb;
+    pools.buf_count = 8;
+    pools.buf_bytes = 7ull * mb + mb - 1;
+    pools.trimmed_bytes = 2048ull * mb;
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, &pools);
+    debug_stats_get(&s);
+    check(s.vram_rt_count == 12 && s.vram_rt_mb == 256 && s.vram_rt_parked == 3 && s.vram_tex_count == 40 &&
+              s.vram_tex_mb == 1536 && s.vram_buf_count == 8 && s.vram_buf_mb == 7 && s.vram_trimmed_mb == 2048,
+          "non-zero VRAM snapshot updates all eight fields");
+    check(!strcmp(s.commit, "test"), "commit is the test one");
+    /* a NULL snapshot keeps the last VRAM values */
+    now += 10000000ull;
+    debug_stats_frame(now, 0, 25, 9, NULL);
+    debug_stats_get(&s);
+    check(s.vram_rt_count == 12 && s.vram_rt_mb == 256 && s.vram_rt_parked == 3 && s.vram_tex_count == 40 &&
+              s.vram_tex_mb == 1536 && s.vram_buf_count == 8 && s.vram_buf_mb == 7 && s.vram_trimmed_mb == 2048,
+          "NULL VRAM snapshot keeps the last values");
 }
 
 int main(void) {
     test_lows();
     test_cpu_percent();
     test_commit_mb();
+    test_vram_converters();
     test_stats();
     puts("debug_stats: ok");
     return 0;

@@ -365,6 +365,39 @@ void FormatFallback() {
     assert(std::strcmp(out, "01:01:01") == 0);
 }
 
+void FormatVramPools() {
+    const char* const dash = "\xE2\x80\x94";
+    char out[64];
+    debug_overlay::FormatMbSize(out, sizeof out, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatMbSize(out, sizeof out, 0);
+    assert(std::strcmp(out, "0 MB") == 0);
+    debug_overlay::FormatMbSize(out, sizeof out, 512);
+    assert(std::strcmp(out, "512 MB") == 0);
+    debug_overlay::FormatMbSize(out, sizeof out, 1024);
+    assert(std::strcmp(out, "1.0 GB") == 0);
+    debug_overlay::FormatMbSize(out, sizeof out, 1536);
+    assert(std::strcmp(out, "1.5 GB") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatMbSize(nullptr, sizeof out, 512);
+    debug_overlay::FormatMbSize(out, 0, 512);
+    assert(out[0] == 'x');
+    debug_overlay::FormatPoolValue(out, sizeof out, -1, 10);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPoolValue(out, sizeof out, 10, -1);
+    assert(std::strcmp(out, dash) == 0);
+    debug_overlay::FormatPoolValue(out, sizeof out, 0, 0);
+    assert(std::strcmp(out, "0 (0 MB)") == 0);
+    debug_overlay::FormatPoolValue(out, sizeof out, 12, 256);
+    assert(std::strcmp(out, "12 (256 MB)") == 0);
+    debug_overlay::FormatPoolValue(out, sizeof out, 40, 1536);
+    assert(std::strcmp(out, "40 (1.5 GB)") == 0);
+    out[0] = 'x';
+    debug_overlay::FormatPoolValue(nullptr, sizeof out, 12, 256);
+    debug_overlay::FormatPoolValue(out, 0, 12, 256);
+    assert(out[0] == 'x');
+}
+
 void BoundBadgeRules() {
     assert(std::strcmp(debug_overlay::BoundBadge(45, 41), "CPU-bound") == 0);
     assert(std::strcmp(debug_overlay::BoundBadge(10, 90), "GPU-bound") == 0);
@@ -595,6 +628,7 @@ int main() {
     MinimalStandardPlacement();
     PerfCardMetrics();
     FormatFallback();
+    FormatVramPools();
     MemoryUsageFractionRules();
     BoundBadgeRules();
     GpuEstimateMsRules();

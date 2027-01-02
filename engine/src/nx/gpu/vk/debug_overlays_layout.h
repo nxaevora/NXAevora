@@ -102,6 +102,10 @@ void FormatDashedInt(char* out, size_t size, int value, const char* format);
 void FormatDashedTenths(char* out, size_t size, float value, const char* unit);
 // Formats megabytes as "%.1f GB", or an em dash when negative.
 void FormatGbTenths(char* out, size_t size, int megabytes);
+// Formats megabytes as "%d MB" below 1024 MiB and "%.1f GB" at or above, or an em dash when negative.
+void FormatMbSize(char* out, size_t size, int megabytes);
+// Formats a pool count and its megabytes as "%d (%s)" with FormatMbSize, or an em dash when either is negative.
+void FormatPoolValue(char* out, size_t size, int count, int megabytes);
 // Formats a used/total megabyte pair as "%.1f GB / %.1f GB", or an em dash.
 void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes);
 // The used fraction in 0..1 of a used/total megabyte pair, or 0 when either

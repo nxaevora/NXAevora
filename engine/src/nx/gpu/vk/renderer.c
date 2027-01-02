@@ -900,13 +900,29 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
         last_present_ns = now_ns;
         g_vk_present++;
         vk_temporal_gputime_present(); /* SNX_ARCEUS_TEMPORAL_GPUTIME: its window is counted in presents, here */
-        debug_stats_frame(now_ns, now_ns - show_start_ns, is[3], is[6]);
         nvn_measure_present(now_ns);
         vk_mem_present();
         if (g_last) vk_surf_touch(g_last); /* what screenshots read stays */
         vk_tex_frame();
         vk_buf_frame();
         vk_mem_trim(0, 0);
+        {
+            u32 nrt, ntex, nbuf, parked, none;
+            u64 brt, btex, bbuf;
+            DebugStatsVramPools vram;
+            vk_surf_stats(VK_LRU_RT, &nrt, &brt, &parked);
+            vk_surf_stats(VK_LRU_TEX, &ntex, &btex, &none);
+            vk_buf_stats(&nbuf, &bbuf);
+            vram = (DebugStatsVramPools){.rt_count = nrt,
+                                         .rt_parked = parked,
+                                         .tex_count = ntex,
+                                         .buf_count = nbuf,
+                                         .rt_bytes = brt,
+                                         .tex_bytes = btex,
+                                         .buf_bytes = bbuf,
+                                         .trimmed_bytes = vk_mem_trimmed()};
+            debug_stats_frame(now_ns, now_ns - show_start_ns, is[3], is[6], &vram);
+        }
         if (g_vk_present % PRESENT_REPORT_FRAMES == 0) {
             if (g_perf_barrier_coalesce) barrier_line();
             if (g_macro_instances && (g_perf_times || g_macro_instances == 2)) {

@@ -20,6 +20,7 @@ namespace {
 const char kMiddleDot[] = "\xC2\xB7";
 const char* const kUnknownValue = "\xE2\x80\x94"; // em dash
 constexpr double kMiBPerGiB = 1024.0;
+constexpr size_t kSizeTextMax = 32;
 constexpr char kCutMark[] = "...";
 constexpr size_t kCutMarkLength = sizeof(kCutMark) - 1;
 constexpr size_t kHudItemMax = 127;
@@ -282,6 +283,29 @@ void FormatGbTenths(char* out, size_t size, int megabytes) {
         return;
     }
     std::snprintf(out, size, "%.1f GB", static_cast<double>(megabytes) / kMiBPerGiB);
+}
+
+void FormatMbSize(char* out, size_t size, int megabytes) {
+    if (out == nullptr || size == 0) return;
+    if (megabytes < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    if (static_cast<double>(megabytes) < kMiBPerGiB)
+        std::snprintf(out, size, "%d MB", megabytes);
+    else
+        std::snprintf(out, size, "%.1f GB", static_cast<double>(megabytes) / kMiBPerGiB);
+}
+
+void FormatPoolValue(char* out, size_t size, int count, int megabytes) {
+    if (out == nullptr || size == 0) return;
+    if (count < 0 || megabytes < 0) {
+        std::snprintf(out, size, "%s", kUnknownValue);
+        return;
+    }
+    char size_text[kSizeTextMax];
+    FormatMbSize(size_text, sizeof size_text, megabytes);
+    std::snprintf(out, size, "%d (%s)", count, size_text);
 }
 
 void FormatGbPair(char* out, size_t size, int used_megabytes, int total_megabytes) {

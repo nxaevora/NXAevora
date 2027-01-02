@@ -39,7 +39,12 @@ static uint64_t g_first_ns; /* plat_ns of the first present, under g_lock */
 static int g_first_set;     /* under g_lock */
 static DebugStats g_hw; /* only the machine's fields are kept here, under g_lock */
 static int g_hw_init;   /* under g_lock: 1 once g_hw holds unknown_machine(), not zeros */
+static struct {
+    int rt_count, rt_mb, rt_parked, tex_count, tex_mb, buf_count, buf_mb, trimmed_mb;
+} g_vram; /* the latest engine VRAM snapshot, under g_lock */
+static int g_vram_init; /* under g_lock: 1 once g_vram holds unknown_vram(), not zeros */
 static DebugStats unknown_machine(void);
+static void unknown_vram(void);
 static int g_demand;       /* the window is open: atomic */
 static int g_thread_tried; /* under g_lock: the thread is started once, and a failure is not tried again */
 static uint8_t g_gpu_uuid[UUID_BYTES];
@@ -93,9 +98,30 @@ void debug_stats_commit_mb(uint64_t total_pagefile_bytes, uint64_t avail_pagefil
     *total_mb = total > (uint64_t)INT_MAX ? INT_MAX : (int)total;
 }
 
-void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads) {
+int debug_stats_bytes_to_mb(uint64_t bytes) {
+    uint64_t megabytes = bytes / MB;
+    return megabytes > (uint64_t)INT_MAX ? INT_MAX : (int)megabytes;
+}
+
+int debug_stats_u32_to_int(uint32_t value) {
+    return value > (uint32_t)INT_MAX ? INT_MAX : (int)value;
+}
+
+void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
+                       const DebugStatsVramPools* vram) {
     uint64_t cpu = snx_process_cpu_ns();
     pm_lock(&g_lock);
+    if (vram) {
+        g_vram.rt_count = debug_stats_u32_to_int(vram->rt_count);
+        g_vram.rt_mb = debug_stats_bytes_to_mb(vram->rt_bytes);
+        g_vram.rt_parked = debug_stats_u32_to_int(vram->rt_parked);
+        g_vram.tex_count = debug_stats_u32_to_int(vram->tex_count);
+        g_vram.tex_mb = debug_stats_bytes_to_mb(vram->tex_bytes);
+        g_vram.buf_count = debug_stats_u32_to_int(vram->buf_count);
+        g_vram.buf_mb = debug_stats_bytes_to_mb(vram->buf_bytes);
+        g_vram.trimmed_mb = debug_stats_bytes_to_mb(vram->trimmed_bytes);
+        g_vram_init = 1;
+    }
     if (!g_first_set) {
         g_first_ns = plat_ns();
         g_first_set = 1;
@@ -155,6 +181,10 @@ void debug_stats_get(DebugStats* out) {
         g_hw = unknown_machine();
         g_hw_init = 1;
     }
+    if (!g_vram_init) {
+        unknown_vram();
+        g_vram_init = 1;
+    }
     n = g_count;
     graph = n < DEBUG_STATS_FRAMES ? n : DEBUG_STATS_FRAMES;
     out->frame_count = graph;
@@ -199,6 +229,14 @@ void debug_stats_get(DebugStats* out) {
     out->game_ram_mb = g_hw.game_ram_mb;
     out->commit_used_mb = g_hw.commit_used_mb;
     out->commit_total_mb = g_hw.commit_total_mb;
+    out->vram_rt_count = g_vram.rt_count;
+    out->vram_rt_mb = g_vram.rt_mb;
+    out->vram_rt_parked = g_vram.rt_parked;
+    out->vram_tex_count = g_vram.tex_count;
+    out->vram_tex_mb = g_vram.tex_mb;
+    out->vram_buf_count = g_vram.buf_count;
+    out->vram_buf_mb = g_vram.buf_mb;
+    out->vram_trimmed_mb = g_vram.trimmed_mb;
     pm_unlock(&g_lock);
     out->cpu_percent = debug_stats_cpu_percent(cpu_win, ms_win, wn);
     debug_stats_lows(ring_ms, n, &low_1pct, &low_01pct);
@@ -368,6 +406,12 @@ static DebugStats unknown_machine(void) {
     s.cpu_load = s.cpu_temp = s.cpu_power = s.ram_used_mb = s.ram_total_mb = s.game_ram_mb = -1;
     s.commit_used_mb = s.commit_total_mb = -1;
     return s;
+}
+
+static void unknown_vram(void) {
+    g_vram.rt_count = g_vram.rt_mb = g_vram.rt_parked = -1;
+    g_vram.tex_count = g_vram.tex_mb = -1;
+    g_vram.buf_count = g_vram.buf_mb = g_vram.trimmed_mb = -1;
 }
 
 static void machine_thread(void* arg) {

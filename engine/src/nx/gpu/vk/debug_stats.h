@@ -38,8 +38,18 @@ typedef struct {
     int cpu_load, cpu_temp, cpu_power;
     int ram_used_mb, ram_total_mb, game_ram_mb;
     int commit_used_mb, commit_total_mb; /* system page-file commit in MiB, -1 when unknown */
+    /* the engine's VRAM pools (MiB) and the bytes trimmed for the budget, -1 when unknown */
+    int vram_rt_count, vram_rt_mb, vram_rt_parked;
+    int vram_tex_count, vram_tex_mb;
+    int vram_buf_count, vram_buf_mb, vram_trimmed_mb;
     const char* commit; /* the engine commit of build_info.h, not owned */
 } DebugStats;
+
+/* the engine's VRAM pool counters for one present: the surface, buffer and trim producers' outputs */
+typedef struct {
+    uint32_t rt_count, rt_parked, tex_count, buf_count;
+    uint64_t rt_bytes, tex_bytes, buf_bytes, trimmed_bytes;
+} DebugStatsVramPools;
 
 /* the mean of the worst max(1, floor(n * 0.01)) and max(1, floor(n * 0.001)) of ms[0..n-1], the largest ms;
    -1 when n < 2. Pure: the array is not changed */
@@ -54,9 +64,17 @@ float debug_stats_cpu_percent(const float* cpu_ms, const float* ms, int n);
    file; each output is -1 when unknown. Null outputs are not written. Pure */
 void debug_stats_commit_mb(uint64_t total_pagefile_bytes, uint64_t avail_pagefile_bytes, int* used_mb, int* total_mb);
 
+/* bytes as whole MiB clamped to INT_MAX. Pure */
+int debug_stats_bytes_to_mb(uint64_t bytes);
+
+/* a u32 counter clamped to INT_MAX. Pure */
+int debug_stats_u32_to_int(uint32_t value);
+
 /* a game's present at now_ns: prep_ns is the time from the start of showing it; the two counters are the renderer's
-   totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). Under vk_lock */
-void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads);
+   totals so far (vk_pipeline_stats' wait in ms, vk_tex_stats' uploads). vram is the engine's pool counters after this
+   present's trim, or NULL to keep the last values (all -1 before the first non-NULL one). Under vk_lock */
+void debug_stats_frame(uint64_t now_ns, uint64_t prep_ns, uint64_t pipeline_wait_ms, uint64_t texture_uploads,
+                       const DebugStatsVramPools* vram);
 void debug_stats_get(DebugStats* out); /* any thread */
 /* the window is open (called at every frame it draws): poll the machine once a second. gpu_uuid is the rendering
    Vulkan device's UUID (16 bytes), which picks the NVIDIA device. NULL when the window is closed: the polling stops */
